@@ -18,15 +18,15 @@ Dependency kinds: `runtime` (a live turn), `startup` (plugin load), `data` (a st
 | Contract | Provider | Consumers | Needs answered | Kind |
 | --- | --- | --- | --- | --- |
 | Capability check | `PluginContext.has_capability("delegated_runtime") -> bool` | `__init__.register` | Checked before `register_provider`. An ungranted plugin returns without registering a profile | startup |
-| Session surface | `PluginContext.session_surface` callable (already public) | `__init__.register`, `approval_policy.admit` | Callable stored at register and invoked per turn inside `admit`. With `session_source()`, decides local interactive vs remote | startup, runtime |
-| `ProviderProfile` publish | `providers.register_provider` (Hermes, already public) | `__init__.register` | Profile `name="hermes-agy"`, `api_mode="agy_acp_delegated"`, `display_name="Antigravity (ACP)"`, `auth_type="external_process"`, `aliases=()`, `env_vars=()`, no `catalog_credential_files` | startup |
+| Session surface | `PluginContext.session_surface` callable (already public) | `__init__.register` | Callable stored at register and not called there. v0.1.1 admission does not refuse on surface. `LOCAL_SURFACES` includes `local` and `web` | startup |
+| `ProviderProfile` publish | `providers.register_provider` (Hermes, already public) | `__init__.register` | Profile `name="hermes-agy"`, `api_mode="agy_acp_delegated"`, `display_name="Antigravity (ACP)"`, `description="Delegated Antigravity CLI provider over local ACP stdio"`, `auth_type="oauth_external"`, `base_url="agy://local"`, `aliases=()`, `env_vars=()`, `supports_streaming=True`, `supports_health_check=False`, `supports_model_listing=True`, `account_card`, `account_status=agy_account_status`, `picker_catalog=fetch_picker_models`, no `catalog_credential_files`. Register passes the callables and does not invoke them | startup |
 | Provider unpublish | `providers.unregister_provider("hermes-agy", expected=profile)` | `__init__` unload | Same profile object that was registered. Does not unload DirectSDK | startup |
 | Delegated runtime registration | `ctx.register_delegated_runtime(DelegatedRuntimeSpec)` | `__init__.register` | Spec fields in the LLD. Tracks and unregisters the runtime on unload. Raises `PermissionError` if `delegated_runtime` is not granted. The grant lives in `<HERMES_HOME>/config.yaml` at `plugins.entries.hermes-agy.granted_capabilities`, not in `plugin.yaml` | startup |
 | Turn envelope | Hermes `_delegated_runtime_turn` | `runtime.run_turn` | Calls `run_turn(agent, user_message, original_user_message, messages, effective_task_id, should_review_memory, turn_id)`. Issues and revokes the 256-bit lease around the call. Reads `error`, `interrupted`, and `messages` for the epilogue | runtime |
 | Fallback predicate | `agent.turn_recovery.activate_delegated_runtime_fallback` (already public) | Hermes core, after `run_turn` | True only when `classify_api_error` yields a `_RATE_LIMIT_REASONS` value: `rate_limit`, `billing`, `upstream_rate_limit`. `overloaded` is a transport reason and does not activate fallback unless the text itself classifies as one of those three. Plugin refusal strings stay outside that set and do not contain `429`, `rate`, `quota`, `billing`, or `overloaded` | runtime |
 | Interrupt hooks | `agent.interrupt_control.register_delegated_interrupt_hooks(agent, *, request_interrupt=None, request_steer=None) -> disposer` (already public) | `runtime.run_turn` | `request_interrupt` cancels the ACP prompt. `request_steer` requeues on Hermes. Disposer runs in `finally`. No `session/steer` RPC | runtime |
-| Caller kind | `agent.delegated_mcp_scope.derive_caller_kind(agent) -> str` (fork symbol) | `approval_policy.admit` | Closed set `operator`, `subagent`, `fork`, `cron`, `oneshot`. Probe errors are `oneshot`. Admit continues with the local-surface checks below | runtime |
-| Session source | `hermes_cli.plugin_session.session_source() -> str` (already public) | `approval_policy.admit` | Webhook and remote sources refuse even when the session row is missing and `derive_caller_kind` would otherwise say `operator` | runtime |
+| Caller kind | `agent.delegated_mcp_scope.derive_caller_kind(agent) -> str` (fork symbol) | `approval_policy.is_ephemeral_turn` | Closed set `operator`, `subagent`, `fork`, `cron`, `oneshot`. Probe errors are `oneshot`. `admit` accepts every single-user kind and surface. `oneshot`, `fork`, and `cron` are ephemeral | runtime |
+| Ephemeral turn | `approval_policy.is_ephemeral_turn(agent) -> bool` | `runtime.run_turn` | True for a blank session id, `_persist_disabled`, `_oneshot_session`, `HERMES_SINGLE_QUERY_SESSION`, `finite_turn_required() is True`, or caller kind `oneshot`/`fork`/`cron`. `run_turn` then reaps `agy acp` in `finally`. A subagent with a real session id stays live until Hermes closes it | runtime |
 | Listener | `agent.transports.delegated_mcp_uds.acquire_listener() -> bool`, `release_listener()` (fork symbols) | `mcp_attach` | Matched 1:1. `False` means degraded attach: still one `mcpServers[0]` entry, env has `HERMES_HOME` and `PYTHONPATH` only, no bridge vars, no `register_child`. Each `True` is released once, including when `register_child` raises | runtime |
 | Bridge path | `agent.transports.delegated_mcp_uds.bridge_path() -> path` (fork symbol) | `mcp_attach` | Socket path used only as `HERMES_DELEGATED_MCP_SOCKET` when the listener was acquired | runtime |
 | Child bootstrap | `register_child(agent) -> str`, `unregister_child(agent)` (fork symbols) | `mcp_attach`, `session_proc.close_session` | Called only when `acquire_listener()` is true. Secret is process-local. Never logged or stored in the binding. Fork review should scope `register_child` to `delegated_runtime`-granted callers | runtime |
@@ -42,10 +42,12 @@ Dependency kinds: `runtime` (a live turn), `startup` (plugin load), `data` (a st
 | MCP entry | `mcp_attach.attachment(agent) -> Attachment` | `session_proc.ensure` | `{degraded, entry, add_dirs_argv, listener_acquired}`. `entry` is always the `hermes-tools` object. Env is `[{name, value}]` with no `type`. Degraded env omits both bridge variables | runtime |
 | Directory list | `project_dirs.additional_directories(cwd) -> list[str]` | `session_proc.ensure` | Read-only snapshot of the single project that owns `cwd`, using `Path.relative_to`. Drops `""`, ancestors, `/`, and `$HOME`. Cap 128 | runtime |
 | Turn-1 seed | `history_seed.seed_turn(user_message, messages) -> str` | `runtime.run_turn` only when `session_proc` marks a new ACP session | Fenced transcript, ≤ 32,000 chars, `redact_sensitive_text` plus live secret replacement. Drops a trailing copy of `user_message`. Returns `""` when no prior turns remain. Does not mutate inputs or `state.db` | runtime |
-| Model rows | `model_catalog.list_models() -> list[CatalogRow]` | operator model picker / `session_proc` selection | `agy models` with `env = os.environ.copy()` then the three pops. Parent `os.environ` is not mutated. Zero ACP. Zero credential reads | runtime |
-| Process owner | `session_proc` | `runtime.run_turn`, `runtime.close_session`, unload, `atexit` | Sole writer of the process map and of `model_config["hermes_agy_acp"]` via public session-store methods. Spawn uses a copied env | runtime, data |
-| Binding record | `sessions.model_config["hermes_agy_acp"]` | `session_proc` (read and write) | `{session_id, cwd, dirs_fingerprint, agy_version}`. No secrets. Survives `close_session`. `session_id` is a bearer handle inside the shared OS `HOME` store: not an info-log field, and resume accepts only an id read from this profile's binding. Read with `get_model_config_value` / `get_session_model_config_value`. Write with `patch_model_config` / `patch_session_model_config` | data |
-| Process map | in-memory `(realpath(get_hermes_home()), session_id) -> Proc` | `session_proc` only | One `agy acp` per Hermes session per profile. Per-key `RLock`. `Proc.listener_acquired` tracks a 1:1 release | runtime |
+| Model rows | `model_catalog.list_models() -> list[CatalogRow]` | `fetch_picker_models`, `session_proc` selection | `agy models` with `env = os.environ.copy()` then the three pops. Parent `os.environ` is not mutated. Zero ACP. Zero credential reads | runtime |
+| Account status | `model_catalog.agy_account_status() -> dict` | `ProviderProfile.account_status` | Subprocess-free and network-free. `shutil.which("agy")` only. Found: `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, empty `token_preview`. Missing: `logged_in=False` and the `agy auth login` install error. No home directory in the label | runtime |
+| Picker catalog | `model_catalog.fetch_picker_models(force_refresh=False) -> list[str] \| None` | `ProviderProfile.picker_catalog` | Ignores `force_refresh`. `list_models(timeout=15.0)`. Model ids, or `None` on `AgyNotFoundError`, `OSError`, `SubprocessError`, or an empty listing | runtime |
+| Process owner | `session_proc` | `runtime.run_turn`, `runtime.close_session`, unload, `atexit` | Sole writer of the process map and of `model_config["hermes_agy_acp"]` via public session-store methods. Spawn uses a copied env. Ephemeral turns are reaped from `run_turn`'s `finally` | runtime, data |
+| Binding record | `sessions.model_config["hermes_agy_acp"]` | `session_proc` (read and write) | `{session_id, cwd, dirs_fingerprint, agy_version}`. No secrets. Survives `close_session` for a persistent session. Skipped entirely when the Hermes session id is blank or `_persist_disabled` is true, so those turns cannot read or overwrite another session's binding. `session_id` is a bearer handle inside the shared OS `HOME` store: not an info-log field, and resume accepts only an id read from this profile's binding. Read with `get_model_config_value` / `get_session_model_config_value`. Write with `patch_model_config` / `patch_session_model_config` | data |
+| Process map | in-memory `(realpath(get_hermes_home()), session_id) -> Proc` | `session_proc` only | One `agy acp` per Hermes session per profile. A blank session id keys `ephemeral:<id(agent)>` so concurrent oneshots do not share `(home, "")`. Per-key `RLock`. Closing an ephemeral key drops it from `_LOCKS` when no holder remains. `Proc.listener_acquired` tracks a 1:1 release | runtime |
 | Plugin manifest | `plugin.yaml` | Hermes plugin loader, `hermes plugins validate` | `manifest_version: 2`, `kind: standalone`, `capabilities: [delegated_runtime]`, `external_dependencies: [{command: agy}]`. No token env. No `granted_capabilities` key | deploy |
 | Catalog metadata | `catalog-entry.yaml` | `scripts/validate_plugin_catalog.py` | Schema keys in the LLD. `tier: community`, `category: models`. Disclosure covers official `agy`, personal OAuth terms, zero token access, and the local stdio bridge | deploy |
 | Fork public API | `hermes_cli/data/plugin_api.json` twelve entries | `hermes plugins validate` Rule 9 | The six groups listed below. No other fork edit in this chunk | deploy |
@@ -58,9 +60,17 @@ ProviderProfile(
     name: str,                  # "hermes-agy"
     api_mode: str,              # "agy_acp_delegated"
     display_name: str,          # "Antigravity (ACP)"
-    auth_type: str,             # "external_process"
+    description: str,           # "Delegated Antigravity CLI provider over local ACP stdio"
+    auth_type: str,             # "oauth_external"
+    base_url: str,              # "agy://local"
     aliases: tuple[str, ...],   # ()
     env_vars: tuple[str, ...],  # ()
+    supports_streaming: bool,   # True
+    supports_health_check: bool,# False
+    supports_model_listing: bool,  # True
+    account_card: dict,         # name, flow="external", cli_command="agy auth login"
+    account_status: Callable[[], dict],       # agy_account_status
+    picker_catalog: Callable[[bool], list | None],  # fetch_picker_models
     # catalog_credential_files is omitted or empty. Never an Antigravity token path.
 )
 
@@ -105,9 +115,6 @@ def resolve_agent_cwd(agent: Any) -> str: ...
 # agent.redact — already public. Does not open credential files.
 def redact_sensitive_text(text: str) -> str: ...
 
-# hermes_cli.plugin_session — already public
-def session_source() -> str: ...
-
 # fork symbols (plugin_api.json) — twelve names, six groups
 def acquire_listener() -> bool: ...
 def release_listener() -> None: ...
@@ -142,7 +149,12 @@ def patch_model_config(session, patch: dict) -> None: ...
 def patch_session_model_config(db, session_id: str, patch: dict) -> None: ...
 
 # plugin
-def admit(agent: Any) -> None: ...
+def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -> None: ...
+# Admits every single-user caller. Does not raise. on_refuse_close is for a
+# monkeypatched admit that still wants to reap before CallerKindRefusedError.
+def is_ephemeral_turn(agent: Any) -> bool: ...
+def agy_account_status() -> dict: ...
+def fetch_picker_models(force_refresh: bool = False) -> list[str] | None: ...
 def decide(
     tool_name: str,
     reason: str,
@@ -170,9 +182,11 @@ def run_turn(
 # success keys: final_response, messages, api_calls, interrupted, usage
 # messages: shallow copy of the input list with the assistant reply appended.
 # The caller's list is not mutated.
-# refusal keys: final_response, messages (input copy, no assistant row),
+# Calls admit(agent, on_refuse_close=close_proc) before spawn.
+# Computes is_ephemeral_turn at start. finally: dispose(); if ephemeral, close_proc
+# (teardown errors suppressed so they do not mask the turn).
+# A monkeypatched admit may still return before spawn:
 #   error="caller_kind_refused:<kind>", api_calls=0, interrupted=False
-#   <kind> is cron|subagent|fork|oneshot|non_local_surface
 # rate-limit keys: error in {rate_limit, billing, upstream_rate_limit}, api_calls=1
 
 def close_session(agent: Any) -> None: ...
@@ -197,7 +211,7 @@ Twelve symbols, six groups. Spellings are `module:Name`.
 | `tools.thread_context` | `propagate_context_to_thread` |
 | `gateway.session_finite` | `finite_turn_required` |
 
-Already public, not part of this fork edit: `providers`, `providers.base` (`ProviderProfile`), `agent.delegated_runtime:DelegatedRuntimeSpec`, `agent.turn_recovery:activate_delegated_runtime_fallback`, `agent.interrupt_control:register_delegated_interrupt_hooks`, `hermes_constants` (`get_hermes_home`), `agent.runtime_cwd:resolve_agent_cwd`, `agent.redact:redact_sensitive_text`, `hermes_cli.plugin_session:session_source`, `PluginContext.session_surface`.
+Already public, not part of this fork edit: `providers`, `providers.base` (`ProviderProfile`), `agent.delegated_runtime:DelegatedRuntimeSpec`, `agent.turn_recovery:activate_delegated_runtime_fallback`, `agent.interrupt_control:register_delegated_interrupt_hooks`, `hermes_constants` (`get_hermes_home`), `agent.runtime_cwd:resolve_agent_cwd`, `agent.redact:redact_sensitive_text`, `PluginContext.session_surface`. v0.1.1 does not import `hermes_cli.plugin_session:session_source`.
 
 Not imported: `hermes_cli.providers`, `tools.approval_context`, `hermes_home_key`.
 
@@ -261,12 +275,12 @@ Permission `options[].kind` is `allow_once` or `reject_once` when agy sends the 
 ## Cycle check
 
 - `register` depends on Hermes provider and delegated-runtime APIs. Those APIs do not import this plugin.
-- `runtime` depends on `session_proc`, `approval_policy`, `history_seed`, and interrupt hooks. None of those import `runtime.run_turn` at module level. `session_proc` calls `approval_policy.admit`, `mcp_attach`, `project_dirs`, `acp_client`, and `model_catalog`. Those four do not import `session_proc`. `admit` may call `session_proc.close_session` only to reap a stale child. That call does not re-enter `admit`.
-- `approval_policy` depends on fork approval, `derive_caller_kind`, `session_source`, and `redact_sensitive_text`. It does not start `agy`.
+- `runtime` depends on `session_proc`, `approval_policy`, `history_seed`, and interrupt hooks. None of those import `runtime.run_turn` at module level. `session_proc` calls `approval_policy.decide`, `mcp_attach`, `project_dirs`, `acp_client`, and `model_catalog`. Those do not import `session_proc`. `admit` does not call `session_proc`. `run_turn` calls `close_proc` after an ephemeral turn, which does not re-enter `admit`.
+- `approval_policy` depends on fork approval, `derive_caller_kind`, `finite_turn_required`, and `redact_sensitive_text`. It does not start `agy` and it does not read session source.
 - `mcp_attach` depends on the UDS module, including `bridge_path`. The UDS module does not import the plugin. `release_listener` is paired with each successful `acquire_listener`.
 - `project_dirs` depends on the filesystem, SQLite, and `get_hermes_home`.
 - `history_seed` depends on its arguments and `redact_sensitive_text`.
-- `model_catalog` depends on a short-lived `agy models` process started from a copied env. It does not open an ACP session and does not call `session_proc`.
+- `model_catalog.list_models` and `fetch_picker_models` may start a short-lived `agy models` process from a copied env. `agy_account_status` does not spawn, and it does not read a token or a home path. Neither opens an ACP session or calls `session_proc`. `register` does not call either helper.
 - The fork JSON is a deploy-time list. It does not load the plugin.
 - Core lease issue/revoke wraps `run_turn` and does not call back into `mcp_attach`.
 

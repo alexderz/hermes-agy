@@ -19,7 +19,9 @@ from errors import (
     AgyNotFoundError,
     AgyPromptTimeoutError,
     AuthRequiredError,
+    CallerKindRefusedError,
 )
+from gateway.session_finite import finite_turn_scope
 from fakes import FallbackAgent
 from fakes_proc import Agent
 import runtime
@@ -78,6 +80,12 @@ def test_refusal_returns_before_spawn(monkeypatch) -> None:
     def ensure(*_args, **_kwargs):
         raise AssertionError("ensure ran after refusal")
 
+    def refuse(agent, *, on_refuse_close=None):
+        del agent
+        assert on_refuse_close is runtime.close_proc
+        raise CallerKindRefusedError("cron")
+
+    monkeypatch.setattr(runtime, "admit", refuse)
     monkeypatch.setattr(runtime, "ensure", ensure)
     agent = Agent(platform="cron", session_id="sess-cron")
     messages = [{"role": "user", "content": "keep"}]
@@ -90,7 +98,79 @@ def test_refusal_returns_before_spawn(monkeypatch) -> None:
     assert "assistant" not in {row.get("role") for row in result["messages"]}
     _clean(result["final_response"])
     assert "cron" in result["final_response"]
+    assert "oauth-personal" in result["final_response"]
     assert getattr(agent, "_delegated_interrupt_hooks", None) is None
+
+
+def test_ephemeral_turns_reap_and_persistent_turns_stay(monkeypatch) -> None:
+    closed: list[object] = []
+    real_close = runtime.close_proc
+
+    def spy(agent):
+        closed.append(agent)
+        return real_close(agent)
+
+    _passthrough(monkeypatch, admit=False)
+    monkeypatch.setattr(runtime, "close_proc", spy)
+
+    def once(agent):
+        closed.clear()
+        return runtime.run_turn(agent, user_message="hi", messages=[{"role": "user", "content": "q"}])
+
+    cron = Agent(platform="cron", session_id="sess-cron-reap")
+    assert once(cron)["final_response"] == "ok"
+    assert closed == [cron]
+
+    oneshot = Agent(session_id="sess-once-reap")
+    oneshot._oneshot_session = True
+    assert "error" not in once(oneshot)
+    assert closed == [oneshot]
+
+    fork = Agent(session_id="sess-fork-reap")
+    fork._persist_disabled = True
+    assert "error" not in once(fork)
+    assert closed == [fork]
+
+    blank = Agent(session_id="  ")
+    assert "error" not in once(blank)
+    assert closed == [blank]
+
+    with finite_turn_scope(True):
+        finite = Agent(session_id="sess-finite-reap")
+        assert "error" not in once(finite)
+        assert closed == [finite]
+
+    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
+    queried = Agent(session_id="sess-query-reap")
+    assert "error" not in once(queried)
+    assert closed == [queried]
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+
+    persistent = Agent(session_id="sess-keep-reap")
+    assert once(persistent)["final_response"] == "ok"
+    assert closed == []
+
+    def boom(*_args, **_kwargs):
+        raise AgyNotFoundError()
+
+    _passthrough(monkeypatch, admit=False, prompt=boom)
+    monkeypatch.setattr(runtime, "close_proc", spy)
+    failed = Agent(platform="cron", session_id="sess-cron-fail")
+    failed_result = once(failed)
+    assert failed_result["error"] == "agy_not_found"
+    assert closed == [failed]
+
+    def raising_close(agent):
+        closed.append(agent)
+        raise RuntimeError("reap failed")
+
+    _passthrough(monkeypatch, admit=False)
+    monkeypatch.setattr(runtime, "close_proc", raising_close)
+    masked = Agent(platform="cron", session_id="sess-mask")
+    masked_result = once(masked)
+    assert masked_result["final_response"] == "ok"
+    assert "error" not in masked_result
+    assert closed == [masked]
 
 
 def test_success_copies_messages_and_maps_usage(monkeypatch) -> None:
@@ -399,10 +479,16 @@ def test_real_fallback_matrix(monkeypatch) -> None:
     from agent.error_classifier import FailoverReason
 
     with hermes_agy_registered():
-        oneshot = Agent(platform="cli")
-        oneshot._oneshot_session = True
-        refused = runtime.run_turn(oneshot, user_message="hi")
-        assert refused["error"] == "caller_kind_refused:oneshot"
+        refused = {
+            "final_response": (
+                "hermes-agy refused this turn: caller kind 'oneshot' "
+                "is not an interactive local operator under oauth-personal."
+            ),
+            "messages": [],
+            "error": "caller_kind_refused:oneshot",
+            "api_calls": 0,
+            "interrupted": False,
+        }
         assert activate_delegated_runtime_fallback(_fallback_probe(), refused) is False
 
         def raising(exc):

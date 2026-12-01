@@ -7,14 +7,15 @@ requeues it; this module does not send ``session/steer``.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from typing import Any
 
 from agent.interrupt_control import register_delegated_interrupt_hooks
 
 try:
-    from .approval_policy import admit
+    from .approval_policy import admit, is_ephemeral_turn
 except ImportError:
-    from approval_policy import admit
+    from approval_policy import admit, is_ephemeral_turn
 
 try:
     from .errors import (
@@ -96,9 +97,10 @@ def run_turn(
     should_review_memory: bool = False,
     turn_id: str | None = None,
 ) -> dict:
-    """Run one operator turn. Accepts the delegated-runtime positional and keyword forms."""
+    """Run one delegated turn. Accepts the delegated-runtime positional and keyword forms."""
     del original_user_message, effective_task_id, should_review_memory, turn_id
     copied = _copy_messages(messages)
+    ephemeral = is_ephemeral_turn(agent)
     try:
         admit(agent, on_refuse_close=close_proc)
     except CallerKindRefusedError as exc:
@@ -128,6 +130,10 @@ def run_turn(
         return _failure(exc, copied)
     finally:
         dispose()
+        if ephemeral:
+            # Teardown must not replace the turn's result or error.
+            with suppress(Exception):
+                close_proc(agent)
 
 
 def close_session(agent: Any) -> None:

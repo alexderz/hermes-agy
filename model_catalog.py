@@ -13,13 +13,20 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 try:
     from .errors import AgyNotFoundError
 except ImportError:
     from errors import AgyNotFoundError
 
-__all__ = ["CatalogRow", "child_env", "list_models"]
+__all__ = [
+    "CatalogRow",
+    "agy_account_status",
+    "child_env",
+    "fetch_picker_models",
+    "list_models",
+]
 
 _POPPED_ENV = (
     "HERMES_DELEGATED_MCP_SOCKET",
@@ -52,6 +59,43 @@ def child_env() -> dict[str, str]:
     for name in _POPPED_ENV:
         env.pop(name, None)
     return env
+
+
+def agy_account_status() -> dict[str, Any]:
+    """Report whether the official ``agy`` CLI is on ``PATH``.
+
+    Subprocess-free and network-free. Does not read tokens, keychains, or
+    home-directory paths. A binary on ``PATH`` counts as a local login because
+    Antigravity keeps that credential in its own store.
+    """
+    if shutil.which("agy"):
+        return {
+            "logged_in": True,
+            "source": "agy_cli",
+            "source_label": "agy CLI (local)",
+            "token_preview": "",
+            "expires_at": None,
+            "has_refresh_token": False,
+        }
+    return {
+        "logged_in": False,
+        "source": None,
+        "error": "Install the official agy CLI and sign in with `agy auth login`.",
+    }
+
+
+def fetch_picker_models(force_refresh: bool = False) -> list[str] | None:
+    """Return model ids for the Hermes picker, or ``None`` when listing fails.
+
+    ``force_refresh`` is ignored. Hermes invalidates its own catalog cache.
+    A failure or an empty listing degrades to ``None`` so the picker stays up.
+    """
+    del force_refresh
+    try:
+        rows = list_models(timeout=15.0)
+    except (AgyNotFoundError, OSError, subprocess.SubprocessError):
+        return None
+    return [row.model_id for row in rows] or None
 
 
 def list_models(agy_bin: str | None = None, timeout: float = 60.0) -> list[CatalogRow]:

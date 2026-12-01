@@ -5,9 +5,11 @@ Copyright (c) 2026 Alex Derzhi
 Derived from antigravity-subscription-directsdk (MIT)
 
 The process map is keyed by the real Hermes home plus the Hermes session id.
-The ACP session id is a bearer handle: it is stored in the profile binding and
-is not written to info logs. Process-group reaping sends ``SIGTERM``, waits,
-then ``SIGKILL``.
+A blank session id uses ``ephemeral:<agent id>`` so concurrent oneshots do not
+share one map entry. A blank session id or ``_persist_disabled`` skips the
+``state.db`` binding. The ACP session id is a bearer handle: it is stored in
+the profile binding and is not written to info logs. Process-group reaping
+sends ``SIGTERM``, waits, then ``SIGKILL``.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -107,6 +110,7 @@ REAP_WAIT_SECONDS = 3.0
 _GUARD = threading.Lock()
 _PROCS: dict[tuple[str, str], "Proc"] = {}
 _LOCKS: dict[tuple[str, str], threading.RLock] = {}
+_LOCK_REFS: dict[tuple[str, str], int] = {}
 
 
 class TransportSignal(Exception):
@@ -163,8 +167,7 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
         model = getattr(agent, "model", None)
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
     key = _map_key(agent)
-    lock = _key_lock(key)
-    with lock:
+    with _hold_key(key):
         current = _procs_get(key)
         if (
             current is not None
@@ -253,9 +256,13 @@ def cancel(agent: Any) -> None:
 
 
 def close_session(agent: Any) -> None:
-    """Reap this session's child once. The persisted binding stays."""
+    """Reap this session's child once. The persisted binding stays.
+
+    An ephemeral key is dropped from ``_LOCKS`` when this closer is the last
+    holder and the process map no longer has that key.
+    """
     key = _map_key(agent)
-    with _key_lock(key):
+    with _hold_key(key):
         proc = _procs_pop(key)
         if proc is None:
             return
@@ -289,7 +296,7 @@ def _start(
     try:
         att = attachment(agent, add_dirs=extra_dirs)
         popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
-        client = AcpClient(popen.stdin, popen.stdout, version="0.1.0")
+        client = AcpClient(popen.stdin, popen.stdout, version="0.1.1")
         warn_queue: queue.Queue = queue.Queue()
         client.register_queue(warn_queue)
         proc = Proc(
@@ -728,7 +735,16 @@ def _matching_session_id(binding: dict | None, cwd: str, fingerprint: str) -> st
     return session_id
 
 
+def _binding_skipped(agent: Any) -> bool:
+    """Blank session ids and forks must not read or overwrite another binding."""
+    if not _hermes_session_id(agent):
+        return True
+    return bool(getattr(agent, "_persist_disabled", False))
+
+
 def _write_binding(agent: Any, proc: Proc) -> None:
+    if _binding_skipped(agent):
+        return
     binding = {
         "session_id": proc.acp_session_id,
         "cwd": proc.cwd,
@@ -754,6 +770,8 @@ def _write_binding(agent: Any, proc: Proc) -> None:
 
 
 def _read_binding(agent: Any) -> dict | None:
+    if _binding_skipped(agent):
+        return None
     session_id = _hermes_session_id(agent)
     for store in _iter_stores(agent, for_write=False):
         parsed = _stored_binding(store, session_id)
@@ -963,7 +981,7 @@ def _signal_group(proc: Any, pgid: int, sig: signal.Signals) -> None:
 
 def _close_key(home: str, session_id: str) -> None:
     key = (home, session_id)
-    with _key_lock(key):
+    with _hold_key(key):
         proc = _procs_pop(key)
         if proc is None:
             return
@@ -1032,7 +1050,10 @@ def _split_model(model_id: str) -> tuple[str, str | None]:
 
 def _map_key(agent: Any) -> tuple[str, str]:
     home = os.path.realpath(str(get_hermes_home()))
-    return home, _hermes_session_id(agent)
+    session_id = _hermes_session_id(agent)
+    if not session_id:
+        return home, f"ephemeral:{id(agent)}"
+    return home, session_id
 
 
 def _hermes_session_id(agent: Any) -> str:
@@ -1051,6 +1072,37 @@ def _key_lock(key: tuple[str, str]) -> threading.RLock:
             lock = threading.RLock()
             _LOCKS[key] = lock
         return lock
+
+
+def _is_ephemeral_key(key: tuple[str, str]) -> bool:
+    return str(key[1]).startswith("ephemeral:")
+
+
+@contextmanager
+def _hold_key(key: tuple[str, str]):
+    """Hold ``key``'s lock and drop an idle ephemeral entry when the last holder leaves."""
+    with _GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCKS[key] = lock
+        _LOCK_REFS[key] = _LOCK_REFS.get(key, 0) + 1
+    try:
+        with lock:
+            yield
+    finally:
+        _release_key_ref(key)
+
+
+def _release_key_ref(key: tuple[str, str]) -> None:
+    with _GUARD:
+        refs = _LOCK_REFS.get(key, 0) - 1
+        if refs > 0:
+            _LOCK_REFS[key] = refs
+            return
+        _LOCK_REFS.pop(key, None)
+        if _is_ephemeral_key(key) and key not in _PROCS:
+            _LOCKS.pop(key, None)
 
 
 def _lookup(agent: Any) -> Proc | None:

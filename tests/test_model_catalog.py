@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,7 +13,14 @@ import pytest
 
 import model_catalog
 from errors import AgyNotFoundError
-from model_catalog import CatalogRow, child_env, list_models, parse_models
+from model_catalog import (
+    CatalogRow,
+    agy_account_status,
+    child_env,
+    fetch_picker_models,
+    list_models,
+    parse_models,
+)
 
 _ROOT = Path(__file__).resolve().parents[1]
 
@@ -105,3 +114,68 @@ def test_missing_agy_raises(monkeypatch, tmp_path: Path) -> None:
         list_models()
     with pytest.raises(AgyNotFoundError):
         list_models(agy_bin=str(tmp_path / "missing-agy"))
+
+
+def test_account_status_is_path_presence_only(monkeypatch) -> None:
+    runs: list[object] = []
+
+    def _run(*args, **kwargs):
+        runs.append(args)
+        raise AssertionError("account status spawned")
+
+    monkeypatch.setattr(model_catalog.subprocess, "run", _run)
+    monkeypatch.setattr(model_catalog.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+    present = agy_account_status()
+    assert present == {
+        "logged_in": True,
+        "source": "agy_cli",
+        "source_label": "agy CLI (local)",
+        "token_preview": "",
+        "expires_at": None,
+        "has_refresh_token": False,
+    }
+    assert "/usr/bin/agy" not in json.dumps(present)
+    assert "home" not in present["source_label"].lower()
+
+    monkeypatch.setattr(model_catalog.shutil, "which", lambda _name: None)
+    assert agy_account_status() == {
+        "logged_in": False,
+        "source": None,
+        "error": "Install the official agy CLI and sign in with `agy auth login`.",
+    }
+    assert runs == []
+    assert "agy_account_status" in model_catalog.__all__
+    assert "fetch_picker_models" in model_catalog.__all__
+
+
+def test_fetch_picker_models_returns_ids_or_none(monkeypatch) -> None:
+    timeouts: list[float] = []
+
+    def rows(**kwargs):
+        timeouts.append(kwargs["timeout"])
+        return [
+            CatalogRow("gemini-high", "Gemini High", "gemini", "high"),
+            CatalogRow("orchestrator", "Orchestrator", "orchestrator", None),
+        ]
+
+    monkeypatch.setattr(model_catalog, "list_models", rows)
+    assert fetch_picker_models(True) == ["gemini-high", "orchestrator"]
+    assert fetch_picker_models(False) == ["gemini-high", "orchestrator"]
+    assert timeouts == [15.0, 15.0]
+
+    monkeypatch.setattr(model_catalog, "list_models", lambda **_kwargs: (_ for _ in ()).throw(AgyNotFoundError()))
+    assert fetch_picker_models(False) is None
+    monkeypatch.setattr(
+        model_catalog,
+        "list_models",
+        lambda **_kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="agy", timeout=15)),
+    )
+    assert fetch_picker_models(True) is None
+    monkeypatch.setattr(model_catalog, "list_models", lambda **_kwargs: [])
+    assert fetch_picker_models(False) is None
+    monkeypatch.setattr(
+        model_catalog,
+        "list_models",
+        lambda **_kwargs: (_ for _ in ()).throw(OSError("listing failed")),
+    )
+    assert fetch_picker_models(False) is None

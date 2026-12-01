@@ -15,7 +15,7 @@ import mcp_attach
 from acp_client import AcpClient
 from errors import AcpRejectedError, AgyNotFoundError, AgyPromptTimeoutError, AuthRequiredError
 from fakes import StdioPeer
-from fakes_proc import PERMISSION_OPTIONS, MemoryStore, ScopedStore, boot
+from fakes_proc import PERMISSION_OPTIONS, McpProbe, MemoryStore, ScopedStore, boot
 from project_dirs import dirs_fingerprint
 import session_proc
 from session_proc import close_session, ensure, has_live, prompt
@@ -847,3 +847,85 @@ def test_set_model_auth_failure_does_not_fall_back(monkeypatch, tmp_path: Path) 
     assert "session/set_config_option" not in _methods(world.report())
     assert "session/set_model" in _methods(world.report())
     assert has_live(world.agent) is False
+
+
+def test_blank_session_ids_do_not_collide_or_bind(monkeypatch, tmp_path: Path) -> None:
+    slot: dict[str, str | None] = {"bin": None}
+    home = tmp_path / "shared-home"
+    work = tmp_path / "shared-work"
+    mcp = McpProbe()
+    first = boot(
+        monkeypatch,
+        tmp_path,
+        name="blank-a",
+        session_id="",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=mcp,
+    )
+    second = boot(
+        monkeypatch,
+        tmp_path,
+        name="blank-b",
+        session_id="  ",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=mcp,
+        activate_which=False,
+    )
+    first.write({"session_id": "acp-a"})
+    first.activate()
+    ensured_first = ensure(first.agent)
+    second.write({"session_id": "acp-b"})
+    second.activate()
+    ensured_second = ensure(second.agent)
+    key_first = session_proc._map_key(first.agent)
+    key_second = session_proc._map_key(second.agent)
+    assert ensured_first.proc is not ensured_second.proc
+    assert key_first != key_second
+    assert key_first[1].startswith("ephemeral:")
+    assert key_second[1].startswith("ephemeral:")
+    assert first.agent.session_db.calls == []
+    assert second.agent.session_db.calls == []
+    assert first.agent.session_db.values == {}
+    assert second.agent.session_db.values == {}
+    close_session(first.agent)
+    assert has_live(first.agent) is False
+    assert has_live(second.agent) is True
+    assert key_first not in session_proc._LOCKS
+    assert key_second in session_proc._LOCKS
+    close_session(second.agent)
+    assert key_second not in session_proc._LOCKS
+
+    kept = boot(monkeypatch, tmp_path, name="kept", session_id="sess-keep")
+    kept.write({"session_id": "acp-keep"})
+    ensure(kept.agent)
+    key_kept = session_proc._map_key(kept.agent)
+    close_session(kept.agent)
+    assert has_live(kept.agent) is False
+    assert key_kept in session_proc._LOCKS
+
+
+def test_persist_disabled_skips_binding_read_and_write(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-fork")
+    cwd = os.path.realpath(str(world.work))
+    binding = {
+        "session_id": "acp-kept",
+        "cwd": cwd,
+        "dirs_fingerprint": dirs_fingerprint([]),
+        "agy_version": "1.5.21",
+    }
+    world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = dict(binding)
+    world.agent.session_db.calls.clear()
+    world.agent._persist_disabled = True
+    world.write({"initialize": {"agentInfo": {"version": "1.5.21"}}, "session_id": "acp-new"})
+    created = ensure(world.agent)
+    assert created.is_new_session is True
+    names = _methods(world.report())
+    assert "session/resume" not in names
+    assert "session/load" not in names
+    assert "session/new" in names
+    assert world.agent.session_db.calls == []
+    assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] == binding

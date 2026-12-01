@@ -352,60 +352,122 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
     assert prompts[1]["params"]["prompt"][0]["text"] == "again"
 
 
-def test_j3_refusals_do_not_spawn(monkeypatch, tmp_path: Path) -> None:
-    calls: list[object] = []
+def _ok_prompt(*chunks: str) -> dict:
+    return {"prompts": [{"updates_before": [text], "stopReason": "end_turn"} for text in chunks]}
 
-    def _popen(*args, **kwargs):
-        calls.append(args)
-        raise AssertionError("agy spawned")
 
-    monkeypatch.setattr(session_proc.subprocess, "Popen", _popen)
+def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp_path: Path) -> None:
+    def _two(world, surface: str) -> None:
+        set_surface_fn(lambda: surface)
+        world.write(_ok_prompt("ok", "again"))
+        first = runtime.run_turn(world.agent, user_message="hi", messages=[])
+        second = runtime.run_turn(world.agent, user_message="again", messages=[])
+        assert "error" not in first
+        assert "error" not in second
+        assert world.spawns() == 1
+        assert has_live(world.agent) is True
+        assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]["session_id"]
 
-    def _refuse(world, messages, kind: str) -> None:
-        result = runtime.run_turn(world.agent, user_message="hi", messages=messages)
-        assert result["error"] == f"caller_kind_refused:{kind}"
-        assert result["api_calls"] == 0
-        assert result["interrupted"] is False
-        assert result["messages"] == messages
-        assert result["messages"] is not messages
-        assert all(row.get("role") != "assistant" for row in result["messages"])
-        _clean(result["final_response"])
-        assert calls == []
-        assert world.spawns() == 0
-        assert getattr(world.agent, "_delegated_interrupt_hooks", None) is None
+    operator = boot(monkeypatch, tmp_path, name="op", session_id="sess-op")
+    _two(operator, "local")
+
+    sub = boot(monkeypatch, tmp_path, name="sub", session_id="sess-sub")
+    sub.agent._delegate_depth = 2
+    _two(sub, "web")
 
     cron = boot(monkeypatch, tmp_path, name="cron", session_id="sess-cron", platform="cron")
-    _refuse(cron, [{"role": "user", "content": "q"}], "cron")
-    sub = boot(monkeypatch, tmp_path, name="sub", session_id="sess-sub")
-    sub.agent._delegate_depth = 1
-    _refuse(sub, [{"role": "user", "content": "q"}], "subagent")
-    fork = boot(monkeypatch, tmp_path, name="fork", session_id="sess-fork")
-    fork.agent._persist_disabled = True
-    _refuse(fork, [{"role": "user", "content": "q"}], "fork")
+    cron.write(_ok_prompt("cron-ok"))
+    cron_result = runtime.run_turn(cron.agent, user_message="hi", messages=[])
+    assert cron_result["final_response"] == "cron-ok"
+    assert "error" not in cron_result
+    assert has_live(cron.agent) is False
+    assert cron.spawns() == 1
+    assert cron.agent.session_db.values[(cron.agent.session_id, "hermes_agy_acp")]["session_id"]
+    runtime.run_turn(cron.agent, user_message="again", messages=[])
+    assert cron.spawns() == 2
+    assert has_live(cron.agent) is False
+
     oneshot = boot(monkeypatch, tmp_path, name="once", session_id="sess-once")
     oneshot.agent._oneshot_session = True
-    _refuse(oneshot, [{"role": "user", "content": "q"}], "oneshot")
+    oneshot.write(_ok_prompt("once-ok"))
+    assert "error" not in runtime.run_turn(oneshot.agent, user_message="hi", messages=[])
+    assert has_live(oneshot.agent) is False
+    assert oneshot.spawns() == 1
 
-    queried = boot(monkeypatch, tmp_path, name="query", session_id="missing-sq-9")
+    fork = boot(monkeypatch, tmp_path, name="fork", session_id="sess-fork")
+    fork.agent._persist_disabled = True
+    fork.write(_ok_prompt("fork-ok"))
+    assert "error" not in runtime.run_turn(fork.agent, user_message="hi", messages=[])
+    assert has_live(fork.agent) is False
+    assert fork.agent.session_db.calls == []
+    assert fork.agent.session_db.values == {}
+
+    slot: dict[str, str | None] = {"bin": None}
+    home = tmp_path / "blank-home"
+    work = tmp_path / "blank-work"
+    mcp = McpProbe()
+    blank_a = boot(
+        monkeypatch,
+        tmp_path,
+        name="blank-a",
+        session_id="",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=mcp,
+    )
+    blank_b = boot(
+        monkeypatch,
+        tmp_path,
+        name="blank-b",
+        session_id="   ",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=mcp,
+        activate_which=False,
+    )
+    key_a = session_proc._map_key(blank_a.agent)
+    key_b = session_proc._map_key(blank_b.agent)
+    assert key_a != key_b
+    assert key_a[1].startswith("ephemeral:")
+    assert key_b[1].startswith("ephemeral:")
+    blank_a.write(_ok_prompt("a"))
+    blank_a.activate()
+    assert "error" not in runtime.run_turn(blank_a.agent, user_message="hi", messages=[])
+    assert has_live(blank_a.agent) is False
+    assert blank_a.agent.session_db.calls == []
+    blank_b.write(_ok_prompt("b"))
+    blank_b.activate()
+    assert "error" not in runtime.run_turn(blank_b.agent, user_message="hi", messages=[])
+    assert has_live(blank_b.agent) is False
+    assert blank_b.agent.session_db.calls == []
+
+    queried = boot(monkeypatch, tmp_path, name="query", session_id="sess-query")
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
-    _refuse(queried, [{"role": "user", "content": "q"}], "oneshot")
+    queried.write(_ok_prompt("query-ok"))
+    assert "error" not in runtime.run_turn(queried.agent, user_message="hi", messages=[])
+    assert has_live(queried.agent) is False
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
 
-    finite = boot(monkeypatch, tmp_path, name="finite", session_id="missing-finite-9")
+    finite = boot(monkeypatch, tmp_path, name="finite", session_id="sess-finite")
+    finite.write(_ok_prompt("finite-ok"))
     with finite_turn_scope(True):
-        _refuse(finite, [{"role": "user", "content": "q"}], "oneshot")
+        assert "error" not in runtime.run_turn(finite.agent, user_message="hi", messages=[])
+    assert has_live(finite.agent) is False
 
-    webhook = boot(monkeypatch, tmp_path, name="hook", session_id="missing-webhook-9", platform="")
-    set_surface_fn(lambda: "")
-    monkeypatch.setattr(approval_policy, "session_source", lambda: "webhook")
-    _refuse(webhook, [{"role": "user", "content": "q"}], "non_local_surface")
+    telegram = boot(monkeypatch, tmp_path, name="tg", session_id="sess-tg", platform="telegram")
+    _two(telegram, "telegram")
 
 
-def test_j3_live_refusal_closes_before_return(monkeypatch, tmp_path: Path) -> None:
+def test_j3_cron_followup_reuses_then_reaps(monkeypatch, tmp_path: Path) -> None:
     world = boot(monkeypatch, tmp_path, session_id="sess-live")
     world.write({
         "session_id": "acp-live",
-        "prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}],
+        "prompts": [
+            {"updates_before": ["ok"], "stopReason": "end_turn"},
+            {"updates_before": ["cron-ok"], "stopReason": "end_turn"},
+        ],
     })
     order: list[object] = []
     real_close = runtime.close_proc
@@ -415,23 +477,22 @@ def test_j3_live_refusal_closes_before_return(monkeypatch, tmp_path: Path) -> No
         return real_close(agent)
 
     monkeypatch.setattr(runtime, "close_proc", spy)
+    set_surface_fn(lambda: "local")
     opened = runtime.run_turn(world.agent, user_message="hi", messages=[])
     assert "error" not in opened
+    assert order == []
     assert world.spawns() == 1
     assert has_live(world.agent) is True
     binding = dict(world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")])
     assert getattr(world.agent, "_delegated_interrupt_hooks", None) is None
     world.agent.platform = "cron"
-    messages = [{"role": "user", "content": "nope"}]
-    refused = runtime.run_turn(world.agent, user_message="nope", messages=messages)
+    messages = [{"role": "user", "content": "again"}]
+    followed = runtime.run_turn(world.agent, user_message="again", messages=messages)
+    assert "error" not in followed
+    assert followed["final_response"] == "cron-ok"
     assert order == [world.agent]
-    assert refused["error"] == "caller_kind_refused:cron"
-    assert refused["api_calls"] == 0
-    assert refused["interrupted"] is False
-    assert messages == [{"role": "user", "content": "nope"}]
-    _clean(refused["final_response"])
-    assert world.spawns() == 1
     assert has_live(world.agent) is False
+    assert world.spawns() == 1
     assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] == binding
     assert getattr(world.agent, "_delegated_interrupt_hooks", None) is None
 
@@ -594,7 +655,13 @@ def test_cold_preload_and_tool_body_omit_error(monkeypatch, tmp_path: Path, capl
     assert result["api_calls"] == 1
     assert result["final_response"] == "done"
     assert result["interrupted"] is False
+    # The cold-preload line is logged by the stderr reader thread, which can
+    # finish just after the prompt result is returned.
+    deadline = time.monotonic() + 2.0
     warnings = [record.getMessage() for record in caplog.records if "cold MCP" in record.getMessage()]
+    while not warnings and time.monotonic() < deadline:
+        time.sleep(0.02)
+        warnings = [record.getMessage() for record in caplog.records if "cold MCP" in record.getMessage()]
     assert warnings == ["agy cold MCP preload exceeded its deadline; the session continues"]
     assert "acp-cold-marker" not in " ".join(record.getMessage() for record in caplog.records)
     close_session(world.agent)

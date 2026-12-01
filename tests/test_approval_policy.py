@@ -12,13 +12,12 @@ from approval_policy import (
     admit,
     decide,
     get_surface_fn,
+    is_ephemeral_turn,
     set_surface_fn,
 )
-from errors import CallerKindRefusedError
 from fakes_proc import PERMISSION_OPTIONS, Agent
 from gateway.session_finite import finite_turn_scope
 import approval_policy
-import session_proc
 
 
 _LEAKY_APPROVAL_ENV = (
@@ -41,7 +40,7 @@ def _reset_surface(monkeypatch) -> None:
 
 
 def test_surface_constants_and_setter_does_not_call() -> None:
-    assert LOCAL_SURFACES == frozenset({"cli", "tui", "desktop", "gui", "acp", "local"})
+    assert LOCAL_SURFACES == frozenset({"cli", "tui", "desktop", "gui", "acp", "local", "web"})
     calls: list[int] = []
 
     def surface() -> str:
@@ -55,100 +54,60 @@ def test_surface_constants_and_setter_does_not_call() -> None:
     assert get_surface_fn() is None
 
 
-def test_admit_kind_matrix() -> None:
+def test_admit_accepts_every_single_user_caller() -> None:
     cases = (
-        (dict(platform="cron"), "cron"),
-        (dict(_delegate_depth=2), "subagent"),
-        (dict(_persist_disabled=True), "fork"),
-        (dict(_oneshot_session=True), "oneshot"),
-        (dict(session_id=""), "oneshot"),
+        {},
+        {"platform": "cron"},
+        {"_delegate_depth": 2},
+        {"_persist_disabled": True},
+        {"_oneshot_session": True},
+        {"session_id": ""},
+        {"platform": "telegram"},
+        {"platform": "slack"},
     )
-    for updates, kind in cases:
+    for updates in cases:
         agent = Agent(session_id="missing-approval-row", platform="cli")
         for name, value in updates.items():
             setattr(agent, name, value)
         calls: list[str] = []
+        closed: list[object] = []
         set_surface_fn(lambda: calls.append("surface") or "cli")
-        with pytest.raises(CallerKindRefusedError) as caught:
-            admit(agent)
-        assert caught.value.kind == kind
+        assert admit(agent, on_refuse_close=lambda value: closed.append(value)) is None
         assert calls == []
-        assert caught.value.code == f"caller_kind_refused:{kind}"
+        assert closed == []
 
 
-@pytest.mark.parametrize("flag", ["1", "true", "yes", " TRUE ", "Yes"])
-def test_single_query_env_refuses_operator(monkeypatch, flag: str) -> None:
+@pytest.mark.parametrize("flag", ["1", "true", "yes", " TRUE ", "Yes", "", "0", "false", "no"])
+def test_single_query_env_still_admits(monkeypatch, flag: str) -> None:
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", flag)
     calls: list[str] = []
     set_surface_fn(lambda: calls.append("surface") or "cli")
     agent = Agent(session_id="missing-approval-env", platform="cli")
-    with pytest.raises(CallerKindRefusedError) as caught:
-        admit(agent)
-    assert caught.value.kind == "oneshot"
+    assert admit(agent) is None
     assert calls == []
 
 
-@pytest.mark.parametrize("flag", ["", "0", "false", "no"])
-def test_single_query_false_values_admit(monkeypatch, flag: str) -> None:
-    monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", flag)
-    agent = Agent(session_id="missing-approval-env-ok", platform="cli")
-    assert admit(agent) is None
-
-
-def test_finite_turn_required_refuses_operator() -> None:
+def test_finite_turn_required_still_admits() -> None:
     agent = Agent(session_id="missing-approval-finite", platform="cli")
     with finite_turn_scope(True):
-        with pytest.raises(CallerKindRefusedError) as caught:
-            admit(agent)
-    assert caught.value.kind == "oneshot"
+        assert admit(agent) is None
     with finite_turn_scope(False):
         assert admit(agent) is None
 
 
-def test_surface_matrix(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "surface",
+    ["cli", "tui", "desktop", "gui", "acp", "local", "web", "telegram", "slack", "webhook", "", " CLI "],
+)
+def test_every_surface_is_admitted(surface: str) -> None:
     agent = Agent(session_id="missing-approval-surface", platform="")
-
-    def _source(value: str):
-        monkeypatch.setattr(approval_policy, "session_source", lambda: value)
-
-    set_surface_fn(lambda: "telegram")
-    _source("")
-    with pytest.raises(CallerKindRefusedError) as caught:
-        admit(agent)
-    assert caught.value.kind == "non_local_surface"
-
-    set_surface_fn(lambda: "")
-    agent.platform = ""
-    _source("webhook")
-    with pytest.raises(CallerKindRefusedError) as caught:
-        admit(agent)
-    assert caught.value.kind == "non_local_surface"
-
-    _source("local")
-    with pytest.raises(CallerKindRefusedError) as caught:
-        admit(agent)
-    assert caught.value.kind == "non_local_surface"
-
-    _source("")
+    calls: list[str] = []
+    set_surface_fn(lambda: calls.append(surface) or surface)
     assert admit(agent) is None
-
-    _source("cli")
-    assert admit(agent) is None
-
-    set_surface_fn(lambda: "local")
-    _source("webhook")
-    assert admit(agent) is None
-
-    set_surface_fn(lambda: " CLI ")
-    assert admit(agent) is None
-
-    set_surface_fn(lambda: "")
-    agent.platform = "cli"
-    _source("webhook")
-    assert admit(agent) is None
+    assert calls == []
 
 
-def test_surface_exception_fails_closed_without_platform_fallback(monkeypatch) -> None:
+def test_surface_exception_does_not_refuse() -> None:
     agent = Agent(platform="cli", session_id="surface-boom")
 
     def boom() -> str:
@@ -156,39 +115,45 @@ def test_surface_exception_fails_closed_without_platform_fallback(monkeypatch) -
 
     set_surface_fn(boom)
     closed: list[object] = []
-    monkeypatch.setattr(session_proc, "has_live", lambda value: True)
-    with pytest.raises(CallerKindRefusedError) as caught:
-        admit(agent, on_refuse_close=lambda value: closed.append(value))
-    assert caught.value.kind == "non_local_surface"
-    assert closed == [agent]
+    assert admit(agent, on_refuse_close=lambda value: closed.append(value)) is None
+    assert closed == []
 
 
-def test_refuse_closes_live_child_before_raise(monkeypatch) -> None:
-    agent = Agent(platform="cron", session_id="live-cron")
-    closed: list[object] = []
-    monkeypatch.setattr(session_proc, "has_live", lambda value: True)
-    monkeypatch.setattr(session_proc, "close_session", lambda value: closed.append(("default", value)))
-    with pytest.raises(CallerKindRefusedError):
-        admit(agent)
-    assert closed == [("default", agent)]
+def test_is_ephemeral_turn_matrix(monkeypatch) -> None:
+    assert is_ephemeral_turn(Agent(session_id="   ")) is True
 
+    fork = Agent(session_id="missing-approval-row")
+    fork._persist_disabled = True
+    assert is_ephemeral_turn(fork) is True
 
-def test_custom_closer_and_skip_when_not_live(monkeypatch) -> None:
-    agent = Agent(platform="cron", session_id="live-cron-2")
-    default: list[object] = []
-    custom: list[object] = []
-    monkeypatch.setattr(session_proc, "has_live", lambda value: True)
-    monkeypatch.setattr(session_proc, "close_session", lambda value: default.append(value))
-    with pytest.raises(CallerKindRefusedError):
-        admit(agent, on_refuse_close=lambda value: custom.append(value))
-    assert custom == [agent]
-    assert default == []
+    oneshot = Agent(session_id="missing-approval-row")
+    oneshot._oneshot_session = True
+    assert is_ephemeral_turn(oneshot) is True
 
-    monkeypatch.setattr(session_proc, "has_live", lambda value: False)
-    custom.clear()
-    with pytest.raises(CallerKindRefusedError):
-        admit(agent, on_refuse_close=lambda value: custom.append(value))
-    assert custom == []
+    assert is_ephemeral_turn(Agent(session_id="missing-approval-row", platform="cron")) is True
+
+    for flag in ("1", "true", "yes", " TRUE ", "Yes"):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", flag)
+        assert is_ephemeral_turn(Agent(session_id="missing-approval-row")) is True
+    for flag in ("", "0", "false", "no"):
+        monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", flag)
+        assert is_ephemeral_turn(Agent(session_id="missing-approval-row", platform="cli")) is False
+    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
+
+    finite = Agent(session_id="missing-approval-finite")
+    with finite_turn_scope(True):
+        assert is_ephemeral_turn(finite) is True
+    with finite_turn_scope(False):
+        assert is_ephemeral_turn(finite) is False
+    with finite_turn_scope(None):
+        assert is_ephemeral_turn(finite) is False
+
+    subagent = Agent(session_id="missing-approval-sub")
+    subagent._delegate_depth = 2
+    assert is_ephemeral_turn(subagent) is False
+
+    for platform in ("cli", "web", "local", "telegram"):
+        assert is_ephemeral_turn(Agent(session_id="missing-approval-row", platform=platform)) is False
 
 
 def test_shell_uses_only_command_guards(monkeypatch) -> None:

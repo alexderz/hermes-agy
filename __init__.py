@@ -15,6 +15,11 @@ except ImportError:
     from approval_policy import set_surface_fn
 
 try:
+    from .model_catalog import agy_account_status, fetch_picker_models
+except ImportError:
+    from model_catalog import agy_account_status, fetch_picker_models
+
+try:
     from .runtime import close_session as runtime_close_session, run_turn
 except ImportError:
     from runtime import close_session as runtime_close_session, run_turn
@@ -24,7 +29,13 @@ try:
 except ImportError:
     from session_proc import close_all
 
-__all__ = ["classify_api_error", "register"]
+__all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "register"]
+
+AGY_ACCOUNT_CARD = {
+    "name": "Antigravity (ACP)",
+    "flow": "external",
+    "cli_command": "agy auth login",
+}
 
 _PROFILE: ProviderProfile | None = None
 
@@ -73,11 +84,19 @@ def register(ctx: Any) -> None:
         name="hermes-agy",
         api_mode="agy_acp_delegated",
         display_name="Antigravity (ACP)",
-        auth_type="external_process",
+        description="Delegated Antigravity CLI provider over local ACP stdio",
+        auth_type="oauth_external",
+        base_url="agy://local",
         aliases=(),
         env_vars=(),
         process_command="agy",
         process_args=("acp",),
+        supports_streaming=True,
+        supports_health_check=False,
+        supports_model_listing=True,
+        account_card=dict(AGY_ACCOUNT_CARD),
+        account_status=agy_account_status,
+        picker_catalog=fetch_picker_models,
         classify_api_error=classify_api_error,
     )
     register_provider(profile)

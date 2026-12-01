@@ -89,9 +89,19 @@ def register(ctx) -> None:
         name="hermes-agy",
         api_mode="agy_acp_delegated",
         display_name="Antigravity (ACP)",
-        auth_type="external_process",
+        description="Delegated Antigravity CLI provider over local ACP stdio",
+        auth_type="oauth_external",
+        base_url="agy://local",
         aliases=(),
         env_vars=(),
+        process_command="agy",
+        process_args=("acp",),
+        supports_streaming=True,
+        supports_health_check=False,
+        supports_model_listing=True,
+        account_card={"name": "Antigravity (ACP)", "flow": "external", "cli_command": "agy auth login"},
+        account_status=agy_account_status,      # reference only; register does not call it
+        picker_catalog=fetch_picker_models,     # reference only; register does not call it
     )
     register_provider(profile)
     ctx.register_delegated_runtime(DelegatedRuntimeSpec(
@@ -116,7 +126,7 @@ def _unload() -> None:
 
 `ctx.granted_capabilities` is not an attribute. `ctx.register_delegated_runtime` tracks the spec, unregisters it on unload, and raises `PermissionError` if the capability is missing. The grant is `<HERMES_HOME>/config.yaml` at `plugins.entries.hermes-agy.granted_capabilities: ["delegated_runtime"]`. The capability check returns **before** `register_provider`. There is no blanket `release_listener()` on unload beyond the per-proc releases inside `close_all`.
 
-`session_surface` is already public. `register_provider`, `ProviderProfile`, `DelegatedRuntimeSpec`, `activate_delegated_runtime_fallback`, `register_delegated_interrupt_hooks`, `get_hermes_home`, `resolve_agent_cwd`, `redact_sensitive_text`, and `session_source` are already public.
+`session_surface` is already public and is stored, not called, during `register` or `_unload`. `account_status` and `picker_catalog` are passed as function references. `register` and `_unload` do not call them, do not call `shutil.which("agy")`, and do not call `subprocess.Popen`. `auth_type="oauth_external"` plus the non-empty marker `base_url="agy://local"` is what makes Hermes v0.23.4 resolve this profile as `source="delegated_runtime"` with `api_mode="agy_acp_delegated"` instead of the legacy external-process chat-completions shim. `register_provider`, `ProviderProfile`, `DelegatedRuntimeSpec`, `activate_delegated_runtime_fallback`, `register_delegated_interrupt_hooks`, `get_hermes_home`, `resolve_agent_cwd`, and `redact_sensitive_text` are already public.
 
 No module opens, reads, stats, copies, or symlinks `~/.gemini/antigravity-cli/antigravity-oauth-token`, `jetski-standalone-oauth-token`, or `~/Library/Keychains`. No temporary `HOME`. No `--agent`.
 
@@ -134,7 +144,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "<plugin version>"}}`.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.1.1"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -244,23 +254,30 @@ The caller joins a non-empty seed as `seed + "\n\n" + user_message`. The fence i
 ### Approval policy — `approval_policy.py`
 
 ```python
-LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local"})
-_EMPTY_OK_SOURCES = frozenset({"", "cli", "tui", "gui", "desktop", "acp"})
+LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local", "web"})
 _TRUTHY = frozenset({"1", "true", "yes"})
 
-def admit(agent) -> None: ...
-def decide(tool_name, reason, options, *, kind, command, cancel) -> str: ...
+def admit(agent, *, on_refuse_close=None) -> None: ...
+def is_ephemeral_turn(agent) -> bool: ...
+def decide(tool_name, reason, options, *, kind, command, cancel) -> dict: ...
 ```
 
-**Admit.** `kind = derive_caller_kind(agent)` first. Refuse `cron`, `subagent`, `fork`, and `oneshot` as `caller_kind_refused:<kind>`. Then, even when the kind is `operator`:
+**Admit.** The December 2026 Antigravity Terms of Service (<https://antigravity.google/terms/>) permit running the unmodified `agy acp` harness through supported interfaces: a third-party UI over Agent Client Protocol, a tool or subagent call from another harness, and headless CLI use. They still prohibit token extraction, modifying or bypassing the runtime, raw model-proxy or external-loop repurposing, and multi-user entitlement sharing.
 
-- If `os.environ.get("HERMES_SINGLE_QUERY_SESSION", "").strip().lower()` is in `_TRUTHY`, refuse `caller_kind_refused:oneshot`. This covers `-q` when the session row is missing and `_oneshot_session` is unset. `derive_caller_kind` can return `operator` in that case because the record lookup misses. The env check is the second gate.
-- If `gateway.session_finite.finite_turn_required() is True`, refuse `caller_kind_refused:oneshot`. This covers gateway-admitted `hermes chat -q` / `-z` finite turns where the daemon stores the one-shot fact on the admission contextvar rather than `HERMES_SINGLE_QUERY_SESSION`.
-- `surface` is read on each turn by calling the `ctx.session_surface` callable stored at register (which reads the active turn's contextvar), falling back to `getattr(agent, "platform", "")` when empty. `source` is `hermes_cli.plugin_session.session_source()`. Admit only when `surface` is in `LOCAL_SURFACES`, or when `surface == ""` and `source` is in `_EMPTY_OK_SOURCES`. Otherwise refuse `caller_kind_refused:non_local_surface`.
+`admit` therefore accepts every single-user Hermes caller: `operator`, `subagent`, `fork`, `oneshot`, and `cron`, on `cli`, `tui`, `desktop`, `gui`, `acp`, `local`, `web`, and messaging surfaces. It does not raise `CallerKindRefusedError`. `on_refuse_close` stays in the signature so a monkeypatched `admit` can still reap a child before raising that error. `register` stores `ctx.session_surface` and does not call it. `admit` does not consult session source.
 
-Webhook split: a webhook record source is `oneshot` inside `derive_caller_kind` when the row exists (`_ONESHOT_RECORD_SOURCES` includes `webhook`). When the row is missing, context `session_source()` still reports the webhook or remote source, and the surface check refuses it even though the kind probe returned `operator`. Both checks run. Neither is enough alone.
+**Ephemeral turns.** `is_ephemeral_turn(agent)` is true when the turn must not keep an idle `agy acp` process:
 
-On any refusal, if `_PROCS` holds a still-live process for this agent, call `session_proc.close_session(agent)` before raising. That reaps the group and calls `unregister_child`, so a stale child cannot use the brief core lease window. Then `run_turn` returns:
+- `session_id` is empty or whitespace
+- `_persist_disabled` is true (fork)
+- `_oneshot_session` is true
+- `HERMES_SINGLE_QUERY_SESSION` strips to `1`, `true`, or `yes`
+- `finite_turn_required() is True`
+- `derive_caller_kind(agent)` is `oneshot`, `fork`, or `cron`
+
+A `subagent` with a real session id is not ephemeral. Hermes calls `close_session` when that subagent ends. `run_turn` records the flag before `admit`, always calls `admit(agent, on_refuse_close=close_proc)` before spawn, always calls `dispose()` in `finally`, and when the flag is set also calls `close_proc(agent)`. Teardown errors are suppressed so they cannot mask the turn's result.
+
+A monkeypatched `admit` that raises `CallerKindRefusedError` still returns before spawn:
 
 ```python
 {
@@ -272,7 +289,7 @@ On any refusal, if `_PROCS` holds a still-live process for this agent, call `ses
 }
 ```
 
-`<kind>` is one of `cron`, `subagent`, `fork`, `oneshot`, `non_local_surface`. The `error` string does not contain `429`, `rate`, `quota`, `billing`, or `overloaded`.
+That `error` string does not contain `429`, `rate`, `quota`, `billing`, or `overloaded`. Normal single-user turns do not take this path.
 
 **Decide.** Runs on the worker. The stdout reader only enqueues.
 
@@ -298,11 +315,15 @@ The worker's result is written only when `claim_permission(req_id)` returns true
 
 `list_models` runs `[agy, "models"]` with `env = os.environ.copy()`, then pops the two bridge names and `HERMES_HOME` on that copy. `os.environ` is not mutated. Real `HOME`. No ACP session. No credential read. Timeout 60s. Stdout is `<modelId>\t<Display Name>`. Suffixes `-xhigh`, `-high`, `-medium`, `-low`. Orchestrator ids may have no suffix.
 
+`agy_account_status()` is subprocess-free and network-free. It calls `shutil.which("agy")` and does not read a token, a keychain, or a home path. When the binary is on `PATH` it returns `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, `token_preview=""`, `expires_at=None`, `has_refresh_token=False`. Otherwise `logged_in=False`, `source=None`, and the error `Install the official agy CLI and sign in with `agy auth login`.`.
+
+`fetch_picker_models(force_refresh=False)` ignores `force_refresh` (`del force_refresh`). It calls `list_models(timeout=15.0)` and returns `[row.model_id for row in rows] or None`. `AgyNotFoundError`, `OSError`, and `subprocess.SubprocessError` return `None` so the picker degrades instead of crashing. Hermes owns catalog cache invalidation.
+
 ### Session process — `session_proc.py`
 
-Map key is `(os.path.realpath(str(get_hermes_home())), session_id)`. Do not import `hermes_home_key`.
+Map key is `(os.path.realpath(str(get_hermes_home())), session_id)`. A blank session id uses `(home, f"ephemeral:{id(agent)}")` so concurrent oneshots never share `(home, "")`. `close_session` drops that ephemeral key from `_LOCKS` when it is the last holder and the process entry is gone. Do not import `hermes_home_key`.
 
-Binding `{session_id, cwd, dirs_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
+Binding `{session_id, cwd, dirs_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. Read and write are skipped when the Hermes session id is blank or `_persist_disabled` is true, so a fork or a session-less turn cannot read or overwrite another session's `hermes_agy_acp` row. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
 
 ```python
 def _child_env() -> dict:
@@ -332,6 +353,8 @@ dispose = register_delegated_interrupt_hooks(
 ```
 
 `request_steer` does not send `session/steer`. It records text for Hermes requeue.
+
+`run_turn` calls `is_ephemeral_turn(agent)` before `admit(agent, on_refuse_close=close_proc)`. The `finally` block always calls `dispose()`. When the turn was ephemeral it also calls `close_proc(agent)` and suppresses teardown errors so a reap failure cannot replace the turn's result. Persistent interactive turns leave the live `agy acp` process mapped for the next turn.
 
 On the turn thread, for each `("permission", req_id, params)` event popped from the per-turn queue:
 
@@ -367,7 +390,7 @@ Success return:
 
 | Condition | `error` | `interrupted` | `api_calls` | Fallback |
 | --- | --- | --- | --- | --- |
-| `admit` refusal | `caller_kind_refused:<kind>` | false | 0 | no |
+| monkeypatched `admit` raises `CallerKindRefusedError` | `caller_kind_refused:<kind>` | false | 0 | no |
 | `agy` missing | `agy_not_found` | false | 0 | no |
 | agy auth failure (`not logged in`, `unauthenticated`) | `auth_required` | false | 0 | no |
 | JSON-RPC `-32602` / `-32601` on a method we sent | `acp_rejected:<method>` | false | 0 | no |
@@ -389,7 +412,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.1.0"
+version: "0.1.1"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -403,9 +426,9 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.1.0"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.1.1"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
-`ProviderProfile.auth_type` is `external_process`. That field is not a catalog-entry key.
+`ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 
 ### Fork companion
 
@@ -430,9 +453,10 @@ Twelve symbols, six groups:
 
 | Boundary | Rule |
 | --- | --- |
-| Who may start `agy` | Local interactive `operator` only, after the `HERMES_SINGLE_QUERY_SESSION`, `finite_turn_required()`, and surface checks. |
-| Active auth method | Not on the wire. Treated as `oauth-personal`. |
-| `cron`, `subagent`, `fork`, `oneshot`, `non_local_surface` | `caller_kind_refused:<kind>`, `api_calls` 0, no spawn. A mapped live child is reaped first. |
+| Who may start `agy` | Every single-user Hermes caller: `operator`, `subagent`, `fork`, `oneshot`, and `cron`, including `cli`, `tui`, `desktop`, `gui`, `acp`, `local`, `web`, and messaging. Unmodified `agy acp` in the real `HOME`. |
+| Active auth method | Not on the wire. The plugin does not read tokens or keychains to discover it. Antigravity keeps its own login. |
+| Ephemeral turns | Blank session id, fork, oneshot, cron, `HERMES_SINGLE_QUERY_SESSION`, and `finite_turn_required() is True` reap `agy acp` when the turn ends. A persistent interactive session, including a subagent with a real session id, keeps the process. |
+| Multi-user sharing, token copy, runtime bypass, raw model proxy | Out of scope. The plugin does not do these. The December 2026 terms still prohibit them. |
 | Execute / `CommandLine` | `check_all_command_guards` only. Bypass is not a prefix. |
 | Other tools | Bypass, else `request_tool_approval` with `rule_key=""` and a redacted JSON reason. |
 | Missing `allow_once` | `reject_once`, else `cancelled`. Never `allow_always`, `allow_session`, or `options[0]`. |
@@ -503,9 +527,9 @@ Required cases, in addition to the wire and binding cases already named:
 - Non-shell request with bypass does not call `request_tool_approval`. Without bypass, `rule_key` is `""` and `reason` is redacted canonical JSON, not `title` or `toolSummary`.
 - Options without `allow_once` do not select `allow_always` or `options[0]`.
 - Two concurrent sessions approve at once. An allowlist entry recorded for session A is not visible to session B. The test fails if the worker is a bare thread.
-- Missing session row, `HERMES_SINGLE_QUERY_SESSION=1`, `_oneshot_session` unset: `api_calls` 0 and zero spawn.
-- `finite_turn_required() is True` (gateway `-q` / `-z` contextvar) returns `caller_kind_refused:oneshot` with `api_calls` 0 and zero spawn. A remote `session_source` returns `caller_kind_refused:non_local_surface`.
-- Refusal while a fake proc is live calls `close_session` before the refusal dict returns.
+- A persistent operator session with a real session id keeps one `agy acp` across two turns. A subagent with a real session id does the same.
+- Blank session id, `_persist_disabled`, `_oneshot_session`, `platform="cron"`, a truthy `HERMES_SINGLE_QUERY_SESSION`, and `finite_turn_required() is True` are admitted. Each reaps `agy acp` when the turn ends, including when the turn fails. Two blank session ids do not share a process map key or a `state.db` binding.
+- A monkeypatched `admit` that raises `CallerKindRefusedError` returns before spawn. `api_calls` is 0. A cron follow-up on a live operator session reuses that process, completes the turn, and then reaps it. The binding stays when the Hermes session id is set.
 - Two workers and a cancel for one id produce one JSON-RPC result. The late worker does not write.
 - `overloaded` does not select fallback. `billing` does. `caller_kind_refused:oneshot` does not.
 
@@ -513,11 +537,11 @@ Required cases, in addition to the wire and binding cases already named:
 
 **J2** resume and seed once: first ensure patches the binding and seeds. Same fingerprint resumes and does not seed. Resume and load errors fall through to `session/new` and seed again.
 
-**J3** caller-kind wall: `cron`, `subagent`, `fork`, `oneshot`, `HERMES_SINGLE_QUERY_SESSION=1` with a missing row, `finite_turn_required() is True`, and a webhook `session_source` each return `api_calls` 0. Spawn count stays 0. A live proc is reaped on the refusal path.
+**J3** single-user admission: `operator`, `subagent`, `fork`, `oneshot`, `cron`, `HERMES_SINGLE_QUERY_SESSION=1`, and `finite_turn_required() is True` each complete a turn. Ephemeral callers reap the child before return, so the next turn respawns. A persistent operator and a subagent with a real session id keep one process. A cron follow-up on a live operator session reuses that process and then reaps it. Messaging surfaces are admitted.
 
 **J4** snapshot and degrade: no db means no `--add-dir`. Two projects mean only the owner's safe siblings. `acquire_listener` false still sends `mcpServers[0]` with no bridge env.
 
-**J5** live soak, not CI. DirectSDK stays enabled. `agy models` exits 0. One operator chat, one `agy acp`. Shell prints `SOCKET UNSET` and `BOOTSTRAP UNSET`. A command deny ends the turn without fallback. Unload leaves no `agy acp` or `hermes_tools_mcp_server` child. A cron or webhook smoke is refused. A cold-preload warning on the first prompt is a known `agy` 1.5.21 limit.
+**J5** live soak, not CI. DirectSDK stays enabled. `agy models` exits 0. One operator chat, one `agy acp`. Shell prints `SOCKET UNSET` and `BOOTSTRAP UNSET`. A command deny ends the turn without fallback. Unload leaves no `agy acp` or `hermes_tools_mcp_server` child. A cron or messaging smoke is admitted, and a cron turn reaps `agy acp` when it ends. A cold-preload warning on the first prompt is a known `agy` 1.5.21 limit.
 
 ## Land
 

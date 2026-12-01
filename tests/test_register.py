@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -145,7 +146,21 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert profile.name == "hermes-agy"
         assert profile.api_mode == "agy_acp_delegated"
         assert profile.display_name == "Antigravity (ACP)"
-        assert profile.auth_type == "external_process"
+        assert profile.description == "Delegated Antigravity CLI provider over local ACP stdio"
+        assert profile.auth_type == "oauth_external"
+        assert profile.base_url == "agy://local"
+        assert profile.supports_streaming is True
+        assert profile.supports_health_check is False
+        assert profile.supports_model_listing is True
+        assert profile.account_card == {
+            "name": "Antigravity (ACP)",
+            "flow": "external",
+            "cli_command": "agy auth login",
+        }
+        assert profile.account_card == module.AGY_ACCOUNT_CARD
+        assert profile.account_card is not module.AGY_ACCOUNT_CARD
+        assert profile.account_status is module.agy_account_status
+        assert profile.picker_catalog is module.fetch_picker_models
         assert profile.aliases == ()
         assert profile.env_vars == ()
         assert profile.process_command == "agy"
@@ -194,6 +209,129 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert unreg_calls == [("hermes-agy", profile)]
         assert "agy" not in which_cmds
         assert popen_calls == []
+    finally:
+        for fn in unloads:
+            try:
+                fn()
+            except Exception:
+                pass
+        unregister_provider("hermes-agy")
+        _drop(module_name)
+
+
+def test_account_status_and_picker_do_not_spawn_from_register(monkeypatch) -> None:
+    """Register passes callables. Status and the picker do not spawn ``agy``."""
+    popen_calls: list[object] = []
+    run_calls: list[object] = []
+    which_cmds: list[str] = []
+
+    def _which(cmd: str, *args, **kwargs):
+        which_cmds.append(cmd)
+        return None
+
+    def _popen(*args, **kwargs):
+        popen_calls.append(args)
+        raise AssertionError("agy spawned")
+
+    def _run(*args, **kwargs):
+        run_calls.append(args)
+        raise AssertionError("subprocess run")
+
+    monkeypatch.setattr(shutil, "which", _which)
+    monkeypatch.setattr(subprocess, "Popen", _popen)
+    monkeypatch.setattr(subprocess, "run", _run)
+
+    module_name = "g3status_" + uuid.uuid4().hex
+    init_file = os.path.join(repo_root, "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        init_file,
+        submodule_search_locations=[repo_root],
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = module_name
+    module.__path__ = [repo_root]
+    sys.modules[module_name] = module
+    unloads: list = []
+    try:
+        spec.loader.exec_module(module)
+
+        class Ctx:
+            def has_capability(self, name: str) -> bool:
+                return name == "delegated_runtime"
+
+            def session_surface(self) -> str:
+                return "cli"
+
+            def register_delegated_runtime(self, spec_obj) -> None:
+                del spec_obj
+
+            def on_unload(self, fn) -> None:
+                unloads.append(fn)
+
+        module.register(Ctx())
+        assert "agy" not in which_cmds
+        assert popen_calls == []
+        assert run_calls == []
+        profile = get_provider_profile("hermes-agy")
+        catalog = sys.modules[f"{module_name}.model_catalog"]
+
+        monkeypatch.setattr(catalog.shutil, "which", lambda name: "/usr/bin/agy" if name == "agy" else None)
+        present = profile.account_status()
+        assert present == {
+            "logged_in": True,
+            "source": "agy_cli",
+            "source_label": "agy CLI (local)",
+            "token_preview": "",
+            "expires_at": None,
+            "has_refresh_token": False,
+        }
+        encoded = json.dumps(present)
+        assert "/usr/bin/agy" not in encoded
+        assert "home" not in present["source_label"].lower()
+
+        monkeypatch.setattr(catalog.shutil, "which", lambda _name: None)
+        assert profile.account_status() == {
+            "logged_in": False,
+            "source": None,
+            "error": "Install the official agy CLI and sign in with `agy auth login`.",
+        }
+
+        timeouts: list[float] = []
+
+        def rows(**kwargs):
+            timeouts.append(kwargs["timeout"])
+            return [
+                catalog.CatalogRow("gemini-high", "Gemini High", "gemini", "high"),
+                catalog.CatalogRow("orchestrator", "Orchestrator", "orchestrator", None),
+            ]
+
+        monkeypatch.setattr(catalog, "list_models", rows)
+        assert profile.picker_catalog(True) == ["gemini-high", "orchestrator"]
+        assert profile.picker_catalog(False) == ["gemini-high", "orchestrator"]
+        assert timeouts == [15.0, 15.0]
+
+        def raise_missing(**_kwargs):
+            raise catalog.AgyNotFoundError()
+
+        def raise_timeout(**_kwargs):
+            raise subprocess.TimeoutExpired(cmd="agy", timeout=15)
+
+        def raise_os(**_kwargs):
+            raise OSError("listing failed")
+
+        monkeypatch.setattr(catalog, "list_models", raise_missing)
+        assert profile.picker_catalog(False) is None
+        monkeypatch.setattr(catalog, "list_models", raise_timeout)
+        assert profile.picker_catalog(True) is None
+        monkeypatch.setattr(catalog, "list_models", lambda **_kwargs: [])
+        assert profile.picker_catalog(False) is None
+        monkeypatch.setattr(catalog, "list_models", raise_os)
+        assert profile.picker_catalog(False) is None
+        assert popen_calls == []
+        assert run_calls == []
+        assert "agy" not in which_cmds
     finally:
         for fn in unloads:
             try:

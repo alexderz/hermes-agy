@@ -47,19 +47,40 @@ That is the key `plugins.entries.hermes-agy.granted_capabilities`. It is not a f
 
 The two plugins do not share a provider name, an `api_mode`, a config key, or a session binding. This plugin's provider is `hermes-agy` and its mode is `agy_acp_delegated`. Installing or removing one does not change the other's config or sessions.
 
-## Personal OAuth boundary
+## Provider wiring
 
-Sign-in is personal OAuth for one interactive operator on a local surface (`cli`, `tui`, `desktop`, `gui`, `acp`, or `local`). That credential is the operator's own `agy` login. It is not a shared service account.
+Hermes resolves `hermes-agy` as a delegated runtime. The registered profile is:
 
-These callers are refused, fail-closed, with no model call and no `agy` process:
+- `name="hermes-agy"`
+- `api_mode="agy_acp_delegated"`
+- `display_name="Antigravity (ACP)"`
+- `description="Delegated Antigravity CLI provider over local ACP stdio"`
+- `auth_type="oauth_external"`
+- `base_url="agy://local"`
+- `supports_streaming=True`
+- `supports_health_check=False`
+- `supports_model_listing=True`
+- `account_card` names the external flow and the command `agy auth login`
+- `account_status` checks that `agy` is on `PATH` without spawning a process, opening a token file, or putting a home directory in the label
+- `picker_catalog` returns model ids from `agy models`, or nothing when that listing fails
 
-- `cron`
-- `subagent`
-- `fork`
-- one-shot queries, including `HERMES_SINGLE_QUERY_SESSION` and a gateway finite turn (`-q` / `-z`)
-- non-local or remote session surfaces
+`register` and unload pass those callables through. They do not call them, and they do not spawn `agy`.
 
-Unattended and remote surfaces cannot complete an interactive personal login or an approval prompt. The plugin refuses them instead of running on a credential that belongs to the local operator. A live child is reaped before the refusal returns.
+## Antigravity terms and single-user callers
+
+The December 2026 Antigravity Terms of Service (<https://antigravity.google/terms/>) permit running the unmodified Antigravity harness through supported interfaces. That includes wrapping it with a third-party UI over Agent Client Protocol, calling it as a tool or subagent from another harness, and using the Antigravity CLI in headless mode.
+
+This plugin stays inside that permission:
+
+- It starts unmodified `agy acp` in the operator's real `HOME`.
+- It never reads, copies, or symlinks OAuth tokens or macOS Keychains.
+- Antigravity owns its agent loop and its native tools.
+- Hermes tools are attached only through the standard stdio `hermes-tools` MCP bridge.
+- Single-user Hermes callers are admitted: `operator`, `subagent`, `fork`, `oneshot`, and `cron`, on `cli`, `tui`, `desktop`, `gui`, `acp`, `local`, `web`, and messaging surfaces.
+- A turn that cannot keep a long-lived session (blank session id, fork, oneshot, cron, `HERMES_SINGLE_QUERY_SESSION`, or a finite gateway turn) reaps its `agy acp` process when the turn ends. An interactive session with a real session id keeps the process across turns.
+- Hermes command guards and tool approval still run on every ACP permission request. Shell commands go through `check_all_command_guards`. Other tools use the session approval gate with a redacted reason. The plugin never selects a standing allow.
+
+The terms still prohibit token extraction or copying, modifying or bypassing the Antigravity runtime, raw model-proxy or external-loop repurposing, and sharing one entitlement across users. This plugin does none of those. Sign-in remains the operator's own `agy auth login`. It is not a shared service account.
 
 ## Tokens and keychains
 

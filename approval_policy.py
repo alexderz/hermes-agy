@@ -1,20 +1,23 @@
-"""Interactive oauth-personal admission and ACP permission decisions.
+"""Single-user admission and ACP permission decisions.
+
+The December 2026 Antigravity Terms of Service permit wrapping the unmodified
+``agy acp`` harness with a third-party UI, calling it as a subagent, and
+running the CLI headless. Every single-user Hermes caller is admitted.
+Ephemeral turns are reaped by the runtime after the turn.
 
 Shell commands go through the command guard only. Other tools use the
 session approval gate with an empty rule key and a redacted JSON reason.
-A refusal reaps a live child before it raises.
 """
 
 from __future__ import annotations
 
 import json
 import os
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable
 
 from agent.delegated_mcp_scope import derive_caller_kind
 from agent.redact import redact_sensitive_text
 from gateway.session_finite import finite_turn_required
-from hermes_cli.plugin_session import session_source
 from tools.approval import (
     check_all_command_guards,
     is_approval_bypass_active,
@@ -31,19 +34,17 @@ __all__ = [
     "admit",
     "decide",
     "get_surface_fn",
+    "is_ephemeral_turn",
     "set_surface_fn",
 ]
 
-LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local"})
-_EMPTY_OK_SOURCES = frozenset({"", "cli", "tui", "gui", "desktop", "acp"})
+# Local UI surfaces named by the terms, including the Hermes Webapp.
+LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local", "web"})
 _TRUTHY = frozenset({"1", "true", "yes"})
+_EPHEMERAL_KINDS = frozenset({"oneshot", "fork", "cron"})
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
 
 _SURFACE_FN: Callable[[], Any] | None = None
-
-
-class _SurfaceUnavailable(Exception):
-    """The stored surface callable raised. Admission fails closed."""
 
 
 def set_surface_fn(fn: Callable[[], Any] | None) -> None:
@@ -58,29 +59,37 @@ def get_surface_fn() -> Callable[[], Any] | None:
 
 
 def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -> None:
-    """Fail closed unless this turn is an interactive local operator.
+    """Admit every single-user Hermes caller. Does not raise.
 
-    ``cron``, ``subagent``, ``fork``, and ``oneshot`` are refused. An operator
-    is still refused as ``oneshot`` when the single-query env flag or
-    ``finite_turn_required()`` says the turn cannot wait, and as
-    ``non_local_surface`` when the surface and session source are not local.
+    ``operator``, ``subagent``, ``fork``, ``oneshot``, and ``cron`` are
+    admitted on every surface, including ``LOCAL_SURFACES`` and messaging.
+    ``on_refuse_close`` stays in the signature so a monkeypatched ``admit``
+    can still reap a child before raising ``CallerKindRefusedError``.
+    Headless and other non-persistent turns are reaped after the turn by
+    ``is_ephemeral_turn``, not refused here.
     """
-    kind = derive_caller_kind(agent)
-    if kind != "operator":
-        _refuse(agent, kind or "oneshot", on_refuse_close)
-    flag = os.environ.get("HERMES_SINGLE_QUERY_SESSION", "")
-    if str(flag).strip().lower() in _TRUTHY:
-        _refuse(agent, "oneshot", on_refuse_close)
+    del agent, on_refuse_close
+
+
+def is_ephemeral_turn(agent: Any) -> bool:
+    """True when this turn must not keep a long-lived ``agy acp`` process.
+
+    A blank session id, a fork, a oneshot, cron, a single-query env flag, or
+    a finite gateway turn is ephemeral. A subagent with a real session id is
+    not: Hermes closes that session when the subagent ends.
+    """
+    if not str(getattr(agent, "session_id", "") or "").strip():
+        return True
+    if bool(getattr(agent, "_persist_disabled", False)):
+        return True
+    if bool(getattr(agent, "_oneshot_session", False)):
+        return True
+    flag = str(os.environ.get("HERMES_SINGLE_QUERY_SESSION", "")).strip().lower()
+    if flag in _TRUTHY:
+        return True
     if finite_turn_required() is True:
-        _refuse(agent, "oneshot", on_refuse_close)
-    try:
-        surface = _surface(agent)
-    except _SurfaceUnavailable:
-        _refuse(agent, "non_local_surface", on_refuse_close)
-    source = _normalize(session_source())
-    if surface in LOCAL_SURFACES or (surface == "" and source in _EMPTY_OK_SOURCES):
-        return
-    _refuse(agent, "non_local_surface", on_refuse_close)
+        return True
+    return derive_caller_kind(agent) in _EPHEMERAL_KINDS
 
 
 def decide(
@@ -127,41 +136,6 @@ def decide(
         )
         approved = isinstance(res, dict) and res.get("approved") is True
     return _select_option(options, approved)
-
-
-def _refuse(agent: Any, kind: str, on_refuse_close: Callable[[Any], None] | None) -> NoReturn:
-    _reap_if_live(agent, on_refuse_close)
-    raise CallerKindRefusedError(kind)
-
-
-def _reap_if_live(agent: Any, on_refuse_close: Callable[[Any], None] | None) -> None:
-    try:
-        from .session_proc import close_session, has_live
-    except ImportError:
-        from session_proc import close_session, has_live
-    if not has_live(agent):
-        return
-    closer = on_refuse_close or close_session
-    closer(agent)
-
-
-def _surface(agent: Any) -> str:
-    raw: Any = ""
-    fn = _SURFACE_FN
-    if fn is not None:
-        try:
-            raw = fn()
-        except Exception:
-            raise _SurfaceUnavailable() from None
-    if _normalize(raw) == "":
-        raw = getattr(agent, "platform", "") or ""
-    return _normalize(raw)
-
-
-def _normalize(value: Any) -> str:
-    if not isinstance(value, str):
-        value = "" if value is None else str(value)
-    return value.strip().lower()
 
 
 def _is_shell(kind: Any, command: Any, raw_input: Any, args: Any) -> bool:
