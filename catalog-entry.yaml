@@ -1,7 +1,6 @@
 name: hermes-agy
 repo: https://github.com/alexderz/hermes-agy
-# Placeholder pin. The publish step replaces this with the release commit.
-sha: "0000000000000000000000000000000000000000"
+sha: "ef982d869be5f55da8a5a78ee99c638d9aff0ed9"
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
   Hermes tools and approvals. Disclosure — uses the official agy CLI, which the
