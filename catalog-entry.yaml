@@ -1,6 +1,6 @@
 name: hermes-agy
 repo: https://github.com/alexderz/hermes-agy
-sha: "ef982d869be5f55da8a5a78ee99c638d9aff0ed9"
+sha: "30c59df9092125475e8e33f1eb06368f8ea814c0"
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
   Hermes tools and approvals. Disclosure — uses the official agy CLI, which the
