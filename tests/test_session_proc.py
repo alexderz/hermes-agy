@@ -1,0 +1,849 @@
+"""Process owner: spawn, resume, permissions, and reap. The agy child is fake."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+import mcp_attach
+from acp_client import AcpClient
+from errors import AcpRejectedError, AgyNotFoundError, AgyPromptTimeoutError, AuthRequiredError
+from fakes import StdioPeer
+from fakes_proc import PERMISSION_OPTIONS, MemoryStore, ScopedStore, boot
+from project_dirs import dirs_fingerprint
+import session_proc
+from session_proc import close_session, ensure, has_live, prompt
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+
+
+_LEAKY_APPROVAL_ENV = (
+    "HERMES_EXEC_ASK",
+    "HERMES_GATEWAY_SESSION",
+    "HERMES_INTERACTIVE",
+    "HERMES_SESSION_PLATFORM",
+    "HERMES_SESSION_KEY",
+    "HERMES_YOLO_MODE",
+)
+
+
+@pytest.fixture(autouse=True)
+def _reap(monkeypatch) -> None:
+    for name in _LEAKY_APPROVAL_ENV:
+        monkeypatch.delenv(name, raising=False)
+    yield
+    session_proc.close_all()
+
+
+def _methods(report: dict) -> list[str]:
+    return [item.get("method", "") for item in report.get("methods") or []]
+
+
+def _prompt_text(report: dict) -> str:
+    for item in reversed(report.get("methods") or []):
+        if item.get("method") != "session/prompt":
+            continue
+        parts = (item.get("params") or {}).get("prompt") or []
+        if parts and isinstance(parts[0], dict):
+            return str(parts[0].get("text") or "")
+    return ""
+
+
+def test_attribution_and_public_binding_only() -> None:
+    text = (_ROOT / "session_proc.py").read_text(encoding="utf-8")
+    assert "Copyright (c) 2026 soyelmismo" in text
+    assert "Copyright (c) 2026 Alex Derzhi" in text
+    assert "Derived from antigravity-subscription-directsdk (MIT)" in text
+    assert "atexit.register(close_all)" in text
+    assert "hermes_home_key" not in text
+    assert "os.killpg" in text
+
+
+def test_spawn_copies_env_and_keeps_parent_unchanged(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "parent-socket")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "parent-boot")
+    seen: dict = {}
+    real = session_proc.subprocess.Popen
+
+    def spy(*args, **kwargs):
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(session_proc.subprocess, "Popen", spy)
+    world = boot(monkeypatch, tmp_path, session_id="sess-env")
+    world.write({"initialize": {"agentInfo": {"version": "9.9.9"}}, "session_id": "acp-env"})
+    before = dict(os.environ)
+    result = ensure(world.agent)
+    after = dict(os.environ)
+    assert after == before
+    assert result.is_new_session is True
+    argv = seen["args"][0]
+    assert argv[0] == str(world.binary)
+    assert argv[1] == "acp"
+    assert "--agent" not in argv
+    assert seen["kwargs"]["start_new_session"] is True
+    assert seen["kwargs"]["bufsize"] == 0
+    child_env = seen["kwargs"]["env"]
+    assert "HERMES_HOME" not in child_env
+    assert "HERMES_DELEGATED_MCP_SOCKET" not in child_env
+    assert "HERMES_DELEGATED_MCP_BOOTSTRAP" not in child_env
+    assert child_env["HOME"] == before["HOME"]
+    report = world.report()
+    assert report["env"]["HERMES_HOME"] is None
+    assert report["env"]["HERMES_DELEGATED_MCP_SOCKET"] is None
+    assert report["env"]["HERMES_DELEGATED_MCP_BOOTSTRAP"] is None
+    assert report["env"]["HOME"] == before["HOME"]
+    assert world.mcp.acquires == 1
+    assert world.mcp.registers == [world.agent]
+    binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert binding["agy_version"] == "9.9.9"
+    assert binding["session_id"] == "acp-env"
+    assert set(binding) == {"session_id", "cwd", "dirs_fingerprint", "agy_version"}
+    created = [item for item in report["methods"] if item["method"] == "session/new"][0]
+    assert "additionalDirectories" not in created["params"]
+    assert created["params"]["mcpServers"][0]["name"]
+
+
+def test_missing_agy_does_not_spawn(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    monkeypatch.setattr(session_proc.shutil, "which", lambda cmd: None)
+    with pytest.raises(AgyNotFoundError):
+        ensure(world.agent)
+    assert world.spawns() == 0
+    assert world.mcp.acquires == 1
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert has_live(world.agent) is False
+
+
+def test_register_failure_releases_without_unregister(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.mcp.fail_register = True
+    with pytest.raises(RuntimeError):
+        ensure(world.agent)
+    assert world.spawns() == 0
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == []
+    assert has_live(world.agent) is False
+
+
+def test_spawn_failure_releases_acquired_listener(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+
+    def boom(*_args, **_kwargs):
+        raise FileNotFoundError("agy")
+
+    monkeypatch.setattr(session_proc.subprocess, "Popen", boom)
+    with pytest.raises(AgyNotFoundError):
+        ensure(world.agent)
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert has_live(world.agent) is False
+
+
+def test_reuse_until_cwd_fingerprint_or_death(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-reuse")
+    world.write({"session_id": "acp-reuse"})
+    first = ensure(world.agent)
+    second = ensure(world.agent)
+    assert first.proc is second.proc
+    assert second.is_new_session is False
+    assert world.spawns() == 1
+
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    monkeypatch.setattr(session_proc, "additional_directories", lambda cwd: [str(sibling)])
+    drifted = ensure(world.agent)
+    assert drifted.proc is not first.proc
+    assert world.spawns() == 2
+    assert first.proc.popen.poll() is not None
+
+    drifted.proc.popen.kill()
+    drifted.proc.popen.wait(timeout=2)
+    replaced = ensure(world.agent)
+    assert replaced.proc is not drifted.proc
+    assert world.spawns() == 3
+
+
+def test_resume_then_load_falls_through_to_new(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-resume")
+    world.write({"initialize": {"agentInfo": {"version": "1.5.21"}}, "session_id": "acp-first"})
+    created = ensure(world.agent)
+    assert created.is_new_session is True
+    close_session(world.agent)
+    assert has_live(world.agent) is False
+    kept = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert kept["session_id"] == "acp-first"
+
+    world.write({"initialize": {"agentInfo": {"version": "1.5.21"}}, "session_id": "acp-should-not"})
+    resumed = ensure(world.agent)
+    assert resumed.is_new_session is False
+    report = world.report()
+    names = _methods(report)
+    assert names == ["initialize", "session/resume"]
+    assert report["methods"][1]["params"]["sessionId"] == "acp-first"
+    assert "additionalDirectories" not in report["methods"][1]["params"]
+    close_session(world.agent)
+
+    world.write({
+        "initialize": {"agentInfo": {"version": "1.5.21"}},
+        "session_id": "acp-third",
+        "errors": {
+            "session/resume": {"code": -32601, "message": "missing"},
+            "session/load": {"code": -32601, "message": "missing"},
+        },
+    })
+    again = ensure(world.agent)
+    assert again.is_new_session is True
+    assert _methods(world.report()) == ["initialize", "session/resume", "session/load", "session/new"]
+    assert again.proc.acp_session_id == "acp-third"
+
+
+def test_json_string_binding_is_resumed(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-json")
+    cwd = os.path.realpath(str(world.work))
+    world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = json.dumps({
+        "session_id": "from-json",
+        "cwd": cwd,
+        "dirs_fingerprint": dirs_fingerprint([]),
+        "agy_version": "0",
+    })
+    world.write({"session_id": "acp-unused"})
+    result = ensure(world.agent)
+    assert result.is_new_session is False
+    resume = [item for item in world.report()["methods"] if item["method"] == "session/resume"][0]
+    assert resume["params"]["sessionId"] == "from-json"
+
+
+def test_scoped_store_shape(monkeypatch, tmp_path: Path) -> None:
+    store = ScopedStore()
+    world = boot(monkeypatch, tmp_path, session_id="sess-scoped", store=store)
+    world.write({"session_id": "acp-scoped"})
+    ensure(world.agent)
+    assert store.values["hermes_agy_acp"]["session_id"] == "acp-scoped"
+    assert any(call[0] == "patch" and len(call[1]) == 1 for call in store.calls)
+
+
+def test_additional_directories_are_argv_and_new_params(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    monkeypatch.setattr(session_proc, "additional_directories", lambda cwd: [str(sibling)])
+    world.write({"session_id": "acp-dirs"})
+    ensure(world.agent)
+    argv = world.report()["argv"]
+    assert argv[argv.index("--add-dir") + 1] == str(sibling)
+    created = [item for item in world.report()["methods"] if item["method"] == "session/new"][0]
+    assert created["params"]["additionalDirectories"] == [str(sibling)]
+
+
+def test_set_model_falls_back_to_config_options(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, model="gemini-3-pro-xhigh")
+    world.write({
+        "session_id": "acp-model",
+        "errors": {"session/set_model": {"code": -32601, "message": "unsupported"}},
+    })
+    ensure(world.agent)
+    configs = [item for item in world.report()["methods"] if item["method"] == "session/set_config_option"]
+    assert [item["params"]["configId"] for item in configs] == ["model", "thought_level"]
+    assert configs[0]["params"]["value"] == "gemini-3-pro"
+    assert configs[1]["params"]["value"] == "xhigh"
+
+    close_session(world.agent)
+    world.agent.model = "gemini-3-pro-xhigh"
+    world.write({"session_id": "acp-model-2"})
+    ensure(world.agent)
+    assert "session/set_config_option" not in _methods(world.report())
+    assert "session/set_model" in _methods(world.report())
+
+
+def test_set_model_timeout_does_not_fall_back(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, model="gemini-3-pro")
+    world.write({"session_id": "acp-hang-model", "hang_on": ["session/set_model"]})
+    monkeypatch.setattr(session_proc, "SET_MODEL_TIMEOUT", 0.2)
+    with pytest.raises(TimeoutError):
+        ensure(world.agent)
+    assert "session/set_config_option" not in _methods(world.report())
+    assert has_live(world.agent) is False
+
+
+def test_empty_new_session_is_rejected(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({"session_id": ""})
+    with pytest.raises(AcpRejectedError) as caught:
+        ensure(world.agent)
+    assert caught.value.code == "acp_rejected:session/new"
+
+
+def test_auth_stderr_and_exit_and_rpc(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({"die_on": ["initialize"], "stderr": "not logged in\n", "exit_code": 1})
+    with pytest.raises(AuthRequiredError):
+        ensure(world.agent)
+
+    world.write({"errors": {"initialize": {"code": -32602, "message": "bad params"}}})
+    with pytest.raises(AcpRejectedError) as caught:
+        ensure(world.agent)
+    assert caught.value.code == "acp_rejected:initialize"
+
+    world.write({"session_id": "acp-die", "die_on": ["session/prompt"], "exit_code": 4})
+    proc = ensure(world.agent).proc
+    with pytest.raises(session_proc.AgyExitedError) as exited:
+        prompt(world.agent, proc, "hi", timeout=2)
+    assert exited.value.code == "agy_exited:4"
+    assert has_live(world.agent) is False
+
+
+def test_prompt_timeout_leaves_process_alive(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({"session_id": "acp-hang", "hang_on": ["session/prompt"]})
+    proc = ensure(world.agent).proc
+    with pytest.raises(AgyPromptTimeoutError):
+        prompt(world.agent, proc, "hi", timeout=0.3)
+    assert proc.popen.poll() is None
+    assert has_live(world.agent) is True
+
+
+def test_prompt_does_not_hold_the_session_lock(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-lock")
+    world.write({"session_id": "acp-lock", "hang_on": ["session/prompt"]})
+    proc = ensure(world.agent).proc
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            prompt(world.agent, proc, "hi", timeout=3)
+        except Exception as exc:
+            holder["err"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    world.wait(lambda report: "session/prompt" in _methods(report))
+    lock = session_proc._key_lock(session_proc._map_key(world.agent))
+    assert lock.acquire(timeout=1)
+    lock.release()
+    close_session(world.agent)
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert holder.get("err") is not None
+
+
+def test_permission_worker_sees_concurrent_update(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({
+        "session_id": "acp-perm",
+        "prompts": [{
+            "updates_before": ["Hello "],
+            "updates_during": ["WHILE"],
+            "permission": {
+                "id": 9101,
+                "toolCall": {
+                    "name": "read",
+                    "kind": "read",
+                    "title": "TITLE",
+                    "toolSummary": "SUMMARY",
+                    "rawInput": {"path": "notes.txt"},
+                },
+                "options": PERMISSION_OPTIONS,
+            },
+            "stopReason": "end_turn",
+        }],
+    })
+    proc = ensure(world.agent).proc
+    outcome = prompt(world.agent, proc, "please", timeout=5)
+    assert outcome["final_response"] == "Hello WHILE"
+    assert outcome["stop_reason"] == "end_turn"
+    assert outcome["interrupted"] is False
+    results = [item for item in world.report()["permission_results"] if item["id"] == 9101]
+    assert len(results) == 1
+    assert results[0]["result"]["outcome"]["optionId"] == "deny"
+
+
+def test_cold_preload_logs_once_and_continues(monkeypatch, tmp_path: Path, caplog) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({
+        "session_id": "bearer-do-not-log",
+        "prompts": [{
+            "cold_stderr": "context deadline exceeded during mcp preload\n",
+            "cold_update": True,
+            "updates_before": ["done"],
+            "stopReason": "end_turn",
+        }],
+    })
+    caplog.set_level(logging.DEBUG, logger="session_proc")
+    proc = ensure(world.agent).proc
+    outcome = prompt(world.agent, proc, "hi", timeout=5)
+    assert outcome["final_response"] == "donecontext deadline exceeded during mcp preload"
+    warnings = [record.message for record in caplog.records if "cold MCP" in record.message]
+    assert warnings == ["agy cold MCP preload exceeded its deadline; the session continues"]
+    assert "bearer-do-not-log" not in " ".join(record.getMessage() for record in caplog.records)
+
+
+def test_close_is_idempotent_and_isolates_listeners(monkeypatch, tmp_path: Path) -> None:
+    slot: dict[str, str | None] = {"bin": None}
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    first = boot(
+        monkeypatch, tmp_path, name="a", session_id="sess-a", home=home, work=work, slot=slot,
+    )
+    second = boot(
+        monkeypatch, tmp_path, name="b", session_id="sess-b", home=home, work=work,
+        mcp=first.mcp, slot=slot, activate_which=False,
+    )
+    first.write({"session_id": "acp-a"})
+    second.write({"session_id": "acp-b"})
+    first.activate()
+    left = ensure(first.agent)
+    second.activate()
+    right = ensure(second.agent)
+    assert first.mcp.acquires == 2
+    binding = dict(first.agent.session_db.values[(first.agent.session_id, "hermes_agy_acp")])
+    close_session(first.agent)
+    close_session(first.agent)
+    assert first.mcp.releases == 1
+    assert first.mcp.unregisters == [first.agent]
+    assert has_live(first.agent) is False
+    assert right.proc.attachment["listener_acquired"] is True
+    assert first.agent.session_db.values[(first.agent.session_id, "hermes_agy_acp")] == binding
+    close_session(second.agent)
+    assert first.mcp.releases == 2
+    assert right.proc.attachment["listener_acquired"] is False
+    assert left.proc.popen.poll() is not None
+    session_proc.close_all()
+    session_proc.close_all()
+
+
+def test_two_workers_and_cancel_write_one_result(monkeypatch) -> None:
+    peer = StdioPeer()
+    client = AcpClient(peer.stdin, peer.stdout)
+    arrived: list[int] = []
+    release = threading.Event()
+
+    def slow(*_args, **_kwargs):
+        arrived.append(1)
+        assert release.wait(timeout=2)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", slow)
+    try:
+        peer.send({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "session/request_permission",
+            "params": {"toolCall": {"name": "read", "kind": "read"}, "options": []},
+        })
+        deadline = time.monotonic() + 2
+        while 42 not in client._tracked_set:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        params = {"toolCall": {"name": "read", "kind": "read"}, "options": []}
+        threads = [
+            threading.Thread(
+                target=session_proc._handle_permission,
+                args=(client, 42, params),
+                daemon=True,
+            )
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        deadline = time.monotonic() + 2
+        while len(arrived) < 2:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        client.fail_unclaimed("cancelled")
+        release.set()
+        for thread in threads:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        results = []
+        for line in peer.snapshot():
+            message = json.loads(line)
+            if message.get("id") == 42:
+                results.append(message)
+        assert len(results) == 1
+        assert results[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    finally:
+        client.close()
+        peer.close()
+
+
+class _Persistence:
+    def __init__(self, sessions: object, *, read_only: bool = False) -> None:
+        self.sessions = sessions
+        self.read_only = read_only
+
+
+class _ModelSessions:
+    """Writable ``persistence.sessions`` shape: ``(session_id, key)``."""
+
+    def __init__(self) -> None:
+        self.values: dict[tuple[str, str], dict] = {}
+        self.patches = 0
+
+    def get_model_config_value(self, session_id: str, key: str):
+        return self.values.get((session_id, key))
+
+    def patch_model_config(self, session_id: str, patch: dict) -> None:
+        self.patches += 1
+        for key, value in patch.items():
+            self.values[(session_id, key)] = value
+
+
+class _NoopModelSessions:
+    """Patch accepts the call and stores nothing, the way a no-op writer does."""
+
+    def __init__(self) -> None:
+        self.patches = 0
+
+    def get_model_config_value(self, session_id: str, key: str):
+        del session_id, key
+        return None
+
+    def patch_model_config(self, session_id: str, patch: dict) -> None:
+        del session_id, patch
+        self.patches += 1
+
+
+class _ClientStore:
+    """Real client-store methods, not the model-config pair."""
+
+    def __init__(self) -> None:
+        self.values: dict[tuple[str, str], dict] = {}
+        self.patches = 0
+
+    def get_session_model_config_value(self, session_id: str, key: str):
+        return self.values.get((session_id, key))
+
+    def patch_session_model_config(self, session_id: str, patch: dict) -> None:
+        self.patches += 1
+        for key, value in patch.items():
+            self.values[(session_id, key)] = value
+
+
+class _GatewayStandIn:
+    """Read methods return nothing. The session patch is a no-op that does not raise."""
+
+    def __init__(self) -> None:
+        self.patches = 0
+
+    def __getattr__(self, name: str):
+        if name in {"get_model_config_value", "get_session_model_config_value"}:
+            return lambda *_args, **_kwargs: None
+        if name == "patch_session_model_config":
+            def _noop(*_args, **_kwargs):
+                self.patches += 1
+                return None
+            return _noop
+        if name == "patch_model_config":
+            def _missing(*_args, **_kwargs):
+                raise RuntimeError("gateway has no model-config writer")
+            return _missing
+        raise AttributeError(name)
+
+
+class _GuardedProcs(dict):
+    """Fail unless the process-map lock is held for each mutation and read."""
+
+    def _check(self) -> None:
+        assert session_proc._GUARD.locked()
+
+    def get(self, *args, **kwargs):
+        self._check()
+        return super().get(*args, **kwargs)
+
+    def pop(self, *args, **kwargs):
+        self._check()
+        return super().pop(*args, **kwargs)
+
+    def __setitem__(self, key, value) -> None:
+        self._check()
+        super().__setitem__(key, value)
+
+    def __iter__(self):
+        self._check()
+        return super().__iter__()
+
+
+def _spy_fail(monkeypatch) -> list[str]:
+    seen: list[str] = []
+    real = session_proc.AcpClient.fail_unclaimed
+
+    def spy(self, outcome: str) -> None:
+        seen.append(outcome)
+        real(self, outcome)
+
+    monkeypatch.setattr(session_proc.AcpClient, "fail_unclaimed", spy)
+    return seen
+
+
+def _binding_cwd(world) -> tuple[str, str]:
+    return os.path.realpath(world.work), dirs_fingerprint([])
+
+
+def test_writable_persistence_sessions_store_the_binding(monkeypatch, tmp_path: Path) -> None:
+    sessions = _ModelSessions()
+    decoy = MemoryStore()
+    world = boot(monkeypatch, tmp_path, session_id="sess-persist", store=decoy)
+    world.agent.persistence = _Persistence(sessions, read_only=False)
+    world.write({"session_id": "acp-persist"})
+    ensure(world.agent)
+    stored = sessions.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert stored["session_id"] == "acp-persist"
+    assert stored["cwd"] == os.path.realpath(world.work)
+    assert sessions.patches == 1
+    assert (world.agent.session_id, "hermes_agy_acp") not in decoy.values
+    close_session(world.agent)
+    decoy.values[(world.agent.session_id, "hermes_agy_acp")] = {
+        "session_id": "decoy",
+        "cwd": "elsewhere",
+        "dirs_fingerprint": "nope",
+    }
+    world.write({"session_id": "acp-should-not"})
+    resumed = ensure(world.agent)
+    assert resumed.is_new_session is False
+    report = world.report()
+    assert _methods(report) == ["initialize", "session/resume"]
+    assert report["methods"][1]["params"]["sessionId"] == "acp-persist"
+
+
+def test_client_store_writes_when_persistence_is_missing(monkeypatch, tmp_path: Path) -> None:
+    client = _ClientStore()
+    world = boot(monkeypatch, tmp_path, session_id="sess-client")
+    world.agent.persistence = None
+    world.agent.session_db = None
+    setattr(world.agent, "_session_db", client)
+    world.write({"session_id": "acp-client"})
+    ensure(world.agent)
+    stored = client.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert stored["session_id"] == "acp-client"
+    assert client.patches == 1
+    close_session(world.agent)
+    world.write({"session_id": "acp-other"})
+    resumed = ensure(world.agent)
+    assert resumed.is_new_session is False
+    assert world.report()["methods"][1]["params"]["sessionId"] == "acp-client"
+
+
+def test_client_store_writes_when_persistence_is_read_only(monkeypatch, tmp_path: Path) -> None:
+    readonly = _ModelSessions()
+    client = _ClientStore()
+    world = boot(monkeypatch, tmp_path, session_id="sess-ro-client")
+    world.agent.persistence = _Persistence(readonly, read_only=True)
+    world.agent.session_db = None
+    setattr(world.agent, "_session_db", client)
+    world.write({"session_id": "acp-ro-client"})
+    ensure(world.agent)
+    assert readonly.patches == 0
+    assert client.values[(world.agent.session_id, "hermes_agy_acp")]["session_id"] == "acp-ro-client"
+    assert client.patches == 1
+
+
+def test_readonly_persistence_is_only_a_fallback_reader(monkeypatch, tmp_path: Path) -> None:
+    sessions = _ModelSessions()
+    world = boot(monkeypatch, tmp_path, session_id="sess-ro-read")
+    cwd, fingerprint = _binding_cwd(world)
+    sessions.values[(world.agent.session_id, "hermes_agy_acp")] = {
+        "session_id": "acp-from-readonly",
+        "cwd": cwd,
+        "dirs_fingerprint": fingerprint,
+        "agy_version": "1.0.0",
+    }
+    world.agent.persistence = _Persistence(sessions, read_only=True)
+    world.agent.session_db = MemoryStore()
+    world.write({"session_id": "acp-should-not"})
+    resumed = ensure(world.agent)
+    assert resumed.is_new_session is False
+    assert sessions.patches == 0
+    written = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert written["session_id"] == "acp-from-readonly"
+    assert world.report()["methods"][1]["params"]["sessionId"] == "acp-from-readonly"
+
+
+def test_noop_gateway_store_falls_through_after_readback(monkeypatch, tmp_path: Path) -> None:
+    gateway = _GatewayStandIn()
+    client = _ClientStore()
+    noop_sessions = _NoopModelSessions()
+    world = boot(monkeypatch, tmp_path, session_id="sess-gateway", store=gateway)
+    world.agent.persistence = _Persistence(noop_sessions, read_only=False)
+    setattr(world.agent, "_session_db", client)
+    world.write({"session_id": "acp-gateway"})
+    ensure(world.agent)
+    assert noop_sessions.patches >= 1
+    assert gateway.patches >= 1
+    stored = client.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert stored["session_id"] == "acp-gateway"
+    assert stored["cwd"] == os.path.realpath(world.work)
+    assert client.patches == 1
+
+
+def test_close_all_unregisters_the_live_agent_identity(monkeypatch, tmp_path: Path) -> None:
+    from agent.transports import delegated_mcp_uds as uds
+
+    world = boot(monkeypatch, tmp_path, session_id="sess-identity")
+    world.write({"session_id": "acp-identity"})
+    monkeypatch.setattr(mcp_attach, "register_child", uds.register_child)
+    monkeypatch.setattr(session_proc, "unregister_child", uds.unregister_child)
+    ensured = None
+    try:
+        ensured = ensure(world.agent)
+        assert ensured.proc.agent_ref is world.agent
+        with uds._state:
+            rows = [row for row in uds._children if row[2] is world.agent]
+        assert len(rows) == 1
+        assert has_live(world.agent) is True
+        session_proc.close_all()
+        assert ensured.proc.agent_ref is None
+        assert has_live(world.agent) is False
+        assert ensured.proc.popen.poll() is not None
+        with uds._state:
+            left = [row for row in uds._children if row[2] is world.agent]
+        assert left == []
+        assert world.mcp.unregisters == []
+    finally:
+        uds.unregister_child(world.agent)
+        session_proc.close_all()
+
+
+def test_cancel_during_set_model_aborts_startup(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-start-cancel", model="gemini-3-pro")
+    world.write({"session_id": "acp-start-cancel", "hang_on": ["session/set_model"]})
+    monkeypatch.setattr(session_proc, "SET_MODEL_TIMEOUT", 2.0)
+    failed = _spy_fail(monkeypatch)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = ensure(world.agent)
+        except BaseException as exc:
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    world.wait(lambda report: "session/set_model" in _methods(report))
+    session_proc.cancel(world.agent)
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert isinstance(holder.get("exc"), session_proc._StartupCancelled)
+    report = world.report()
+    notes = [item for item in report.get("notifications") or [] if item.get("method") == "session/cancel"]
+    assert notes
+    assert notes[0]["params"]["sessionId"] == "acp-start-cancel"
+    assert "cancelled" in failed
+    assert "session/prompt" not in _methods(report)
+    assert "session/set_config_option" not in _methods(report)
+    assert has_live(world.agent) is False
+
+
+def test_cancel_during_initialize_fails_unclaimed_without_session_cancel(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-init-cancel")
+    world.write({"hang_on": ["initialize"]})
+    monkeypatch.setattr(session_proc, "INITIALIZE_TIMEOUT", 1.0)
+    failed = _spy_fail(monkeypatch)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = ensure(world.agent)
+        except BaseException as exc:
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    world.wait(lambda report: "initialize" in _methods(report))
+    session_proc.cancel(world.agent)
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert isinstance(holder.get("exc"), session_proc._StartupCancelled)
+    report = world.report()
+    notes = [item for item in report.get("notifications") or [] if item.get("method") == "session/cancel"]
+    assert notes == []
+    assert "cancelled" in failed
+    assert has_live(world.agent) is False
+
+
+def test_prompt_timeout_cancels_and_next_ensure_replaces(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-stale")
+    world.write({"session_id": "acp-timeout", "hang_on": ["session/prompt"]})
+    failed = _spy_fail(monkeypatch)
+    ensured = ensure(world.agent)
+    proc = ensured.proc
+    with pytest.raises(AgyPromptTimeoutError):
+        prompt(world.agent, proc, "hi", timeout=0.3)
+    assert proc.stale is True
+    assert proc.popen.poll() is None
+    assert has_live(world.agent) is True
+    report = world.wait(
+        lambda item: any(
+            note.get("method") == "session/cancel" for note in item.get("notifications") or []
+        )
+    )
+    notes = [item for item in report.get("notifications") or [] if item.get("method") == "session/cancel"]
+    assert notes
+    assert notes[0]["params"]["sessionId"] == "acp-timeout"
+    assert "cancelled" in failed
+    world.write({"session_id": "acp-timeout-2"})
+    replaced = ensure(world.agent)
+    assert world.spawns() == 2
+    assert proc.popen.poll() is not None
+    assert replaced.proc is not proc
+    assert replaced.proc.stale is False
+    assert replaced.is_new_session is False
+
+
+def test_proc_map_mutations_hold_the_guard(monkeypatch, tmp_path: Path) -> None:
+    guarded = _GuardedProcs()
+    monkeypatch.setattr(session_proc, "_PROCS", guarded)
+    world = boot(monkeypatch, tmp_path, session_id="sess-guard")
+    world.write({"session_id": "acp-guard"})
+    try:
+        ensure(world.agent)
+        assert guarded
+        close_session(world.agent)
+        assert guarded == {}
+    finally:
+        session_proc.close_all()
+
+
+def test_guard_is_free_during_initialize(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-guard-free")
+    world.write({"hang_on": ["initialize"]})
+    monkeypatch.setattr(session_proc, "INITIALIZE_TIMEOUT", 2.0)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            ensure(world.agent)
+        except BaseException as exc:
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    world.wait(lambda report: "initialize" in _methods(report))
+    assert session_proc._GUARD.acquire(timeout=1)
+    session_proc._GUARD.release()
+    session_proc.cancel(world.agent)
+    thread.join(timeout=4)
+    assert not thread.is_alive()
+    assert isinstance(holder.get("exc"), session_proc._StartupCancelled)
+
+
+def test_set_model_auth_failure_does_not_fall_back(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, model="gemini-3-pro")
+    world.write({
+        "session_id": "acp-auth-model",
+        "errors": {"session/set_model": {"code": -32000, "message": "not logged in"}},
+    })
+    with pytest.raises(AuthRequiredError):
+        ensure(world.agent)
+    assert "session/set_config_option" not in _methods(world.report())
+    assert "session/set_model" in _methods(world.report())
+    assert has_live(world.agent) is False

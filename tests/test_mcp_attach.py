@@ -1,0 +1,183 @@
+"""MCP attachment: degraded mode, release pairing, and env isolation."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import pytest
+
+from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
+from hermes_constants import get_hermes_home
+import mcp_attach
+from mcp_attach import attachment, attachment_secrets, release_acquired
+
+
+def _install(monkeypatch, *, acquire, register=None, bridge=None, release=None) -> None:
+    monkeypatch.setattr(mcp_attach, "acquire_listener", acquire)
+    monkeypatch.setattr(
+        mcp_attach,
+        "register_child",
+        register or (lambda agent: (_ for _ in ()).throw(AssertionError("register_child"))),
+    )
+    monkeypatch.setattr(
+        mcp_attach,
+        "bridge_path",
+        bridge or (lambda: (_ for _ in ()).throw(AssertionError("bridge_path"))),
+    )
+    monkeypatch.setattr(
+        mcp_attach,
+        "release_listener",
+        release or (lambda: (_ for _ in ()).throw(AssertionError("release_listener"))),
+    )
+
+
+def test_degraded_attach_skips_register_and_does_not_mutate_environ(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "keep-socket")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "keep-bootstrap")
+    _install(monkeypatch, acquire=lambda: False)
+    before = dict(os.environ)
+    att = attachment(
+        object(),
+        add_dirs=["/tmp/ws-a", "/tmp/ws-b"],
+        hermes_python="/usr/bin/python3",
+        hermes_root="/opt/hermes",
+    )
+    assert dict(os.environ) == before
+    assert att["degraded"] is True
+    assert att["listener_acquired"] is False
+    assert att["add_dirs_argv"] == ["--add-dir", "/tmp/ws-a", "--add-dir", "/tmp/ws-b"]
+    entry = att["entry"]
+    assert set(entry) == {"name", "command", "args", "env"}
+    assert entry["name"] == HERMES_TOOLS_MCP_SERVER_NAME
+    assert entry["command"] == "/usr/bin/python3"
+    assert entry["args"] == ["-m", "agent.transports.hermes_tools_mcp_server"]
+    assert [(item["name"], item["value"]) for item in entry["env"]] == [
+        ("HERMES_HOME", str(get_hermes_home())),
+        ("PYTHONPATH", "/opt/hermes"),
+    ]
+    assert attachment_secrets(att) == ()
+    release_acquired(att)
+    assert att["listener_acquired"] is False
+
+
+def test_full_attach_env_secrets_and_single_release(monkeypatch, tmp_path, caplog) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    releases: list[int] = []
+    agent = object()
+    seen: list[object] = []
+
+    def _register(value):
+        seen.append(value)
+        return "boot-secret"
+
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=_register,
+        bridge=lambda: tmp_path / "bridge.sock",
+        release=lambda: releases.append(1),
+    )
+    before = dict(os.environ)
+    with caplog.at_level(0):
+        att = attachment(agent, hermes_root=str(tmp_path / "root"))
+    assert dict(os.environ) == before
+    assert seen == [agent]
+    assert att["degraded"] is False
+    assert att["listener_acquired"] is True
+    assert att["entry"]["command"] == sys.executable
+    env = [(item["name"], item["value"]) for item in att["entry"]["env"]]
+    assert env == [
+        ("HERMES_DELEGATED_MCP_SOCKET", str(tmp_path / "bridge.sock")),
+        ("HERMES_DELEGATED_MCP_BOOTSTRAP", "boot-secret"),
+        ("HERMES_HOME", str(get_hermes_home())),
+        ("PYTHONPATH", str(tmp_path / "root")),
+    ]
+    assert "type" not in att["entry"]
+    assert attachment_secrets(att) == (str(tmp_path / "bridge.sock"), "boot-secret")
+    assert "boot-secret" not in caplog.text
+    assert str(tmp_path / "bridge.sock") not in caplog.text
+    release_acquired(att)
+    assert releases == [1]
+    assert att["listener_acquired"] is False
+    release_acquired(att)
+    assert releases == [1]
+
+
+def test_register_child_failure_releases_listener_once(monkeypatch) -> None:
+    releases: list[int] = []
+
+    def _boom(_agent):
+        raise RuntimeError("register failed")
+
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=_boom,
+        bridge=lambda: "/tmp/sock",
+        release=lambda: releases.append(1),
+    )
+    with pytest.raises(RuntimeError, match="register failed"):
+        attachment(object(), hermes_root="/opt/hermes")
+    assert releases == [1]
+
+
+def test_bridge_path_failure_releases_listener_once(monkeypatch) -> None:
+    releases: list[int] = []
+    registered: list[int] = []
+
+    def _register(_agent):
+        registered.append(1)
+        return "secret"
+
+    def _bridge():
+        raise RuntimeError("bridge failed")
+
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=_register,
+        bridge=_bridge,
+        release=lambda: releases.append(1),
+    )
+    with pytest.raises(RuntimeError, match="bridge failed"):
+        attachment(object(), hermes_root="/opt/hermes")
+    assert registered == [1]
+    assert releases == [1]
+
+
+def test_two_attachments_release_one_to_one(monkeypatch) -> None:
+    state = {"held": 0, "releases": 0}
+
+    def _acquire() -> bool:
+        state["held"] += 1
+        return True
+
+    def _release() -> None:
+        state["releases"] += 1
+        state["held"] -= 1
+
+    _install(
+        monkeypatch,
+        acquire=_acquire,
+        register=lambda _agent: "s",
+        bridge=lambda: "/tmp/b.sock",
+        release=_release,
+    )
+    first = attachment(object(), hermes_root="/r")
+    second = attachment(object(), hermes_root="/r")
+    assert state["held"] == 2
+    assert first["listener_acquired"] is True
+    assert second["listener_acquired"] is True
+    release_acquired(first)
+    assert state["releases"] == 1
+    assert state["held"] == 1
+    assert second["listener_acquired"] is True
+    release_acquired(second)
+    assert state["releases"] == 2
+    assert state["held"] == 0
+    release_acquired(first)
+    release_acquired(second)
+    assert state["releases"] == 2
+    assert state["held"] == 0

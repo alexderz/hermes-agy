@@ -1,0 +1,16 @@
+[project]
+name = "hermes-agy"
+version = "0.1.0"
+description = "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "Alex Derzhi" }]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/alexderz/hermes-agy"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

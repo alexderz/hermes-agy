@@ -1,0 +1,114 @@
+"""hermes-agy plugin entry. Register does not start ``agy``."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from agent.delegated_runtime import DelegatedRuntimeSpec
+from agent.turn_recovery import activate_delegated_runtime_fallback
+from providers import register_provider, unregister_provider
+from providers.base import ProviderProfile
+
+try:
+    from .approval_policy import set_surface_fn
+except ImportError:
+    from approval_policy import set_surface_fn
+
+try:
+    from .runtime import close_session as runtime_close_session, run_turn
+except ImportError:
+    from runtime import close_session as runtime_close_session, run_turn
+
+try:
+    from .session_proc import close_all
+except ImportError:
+    from session_proc import close_all
+
+__all__ = ["classify_api_error", "register"]
+
+_PROFILE: ProviderProfile | None = None
+
+
+def classify_api_error(
+    error: Any,
+    *,
+    status_code: Any = None,
+    error_code: Any = None,
+    message: str = "",
+    body: Any = "",
+    model: str = "",
+) -> dict[str, Any] | None:
+    """Return a billing fallback verdict for the exact billing token.
+
+    Hermes converts that plain reason string into its billing fallback.
+    Every other message stays on the built-in classifier.
+    """
+    del status_code, error_code, body, model
+    if _is_exact_billing(message) or _is_exact_billing(error):
+        return {"reason": "billing", "should_fallback": True}
+    return None
+
+
+def _is_exact_billing(value: Any) -> bool:
+    if isinstance(value, str):
+        text = value
+    elif value is None:
+        return False
+    else:
+        text = str(value)
+    return text.strip().lower() == "billing"
+
+
+def register(ctx: Any) -> None:
+    """Publish the provider and delegated runtime when the capability is granted.
+
+    The capability check returns before ``register_provider``. ``session_surface``
+    is stored and not called. Unload reaps children and unregisters this profile.
+    """
+    global _PROFILE
+    if not ctx.has_capability("delegated_runtime"):
+        return
+    set_surface_fn(ctx.session_surface)
+    profile = ProviderProfile(
+        name="hermes-agy",
+        api_mode="agy_acp_delegated",
+        display_name="Antigravity (ACP)",
+        auth_type="external_process",
+        aliases=(),
+        env_vars=(),
+        process_command="agy",
+        process_args=("acp",),
+        classify_api_error=classify_api_error,
+    )
+    register_provider(profile)
+    _PROFILE = profile
+    try:
+        ctx.register_delegated_runtime(
+            DelegatedRuntimeSpec(
+                api_mode="agy_acp_delegated",
+                run_turn=run_turn,
+                activate_fallback=activate_delegated_runtime_fallback,
+                owns_authoritative_thread=True,
+                supports_hermes_compaction=False,
+                refuses_checkpoint_required=True,
+                background_review_fallback_mode=None,
+                lease_host_id=None,
+                close_session=runtime_close_session,
+            )
+        )
+        ctx.on_unload(_unload)
+    except Exception:
+        unregister_provider("hermes-agy", expected=profile)
+        _PROFILE = None
+        set_surface_fn(None)
+        raise
+
+
+def _unload() -> None:
+    global _PROFILE
+    close_all()
+    set_surface_fn(None)
+    profile = _PROFILE
+    _PROFILE = None
+    if profile is not None:
+        unregister_provider("hermes-agy", expected=profile)

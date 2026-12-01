@@ -1,0 +1,1086 @@
+"""Own one ``agy acp`` process per Hermes session and the profile binding.
+
+Copyright (c) 2026 soyelmismo
+Copyright (c) 2026 Alex Derzhi
+Derived from antigravity-subscription-directsdk (MIT)
+
+The process map is keyed by the real Hermes home plus the Hermes session id.
+The ACP session id is a bearer handle: it is stored in the profile binding and
+is not written to info logs. Process-group reaping sends ``SIGTERM``, waits,
+then ``SIGKILL``.
+"""
+
+from __future__ import annotations
+
+import atexit
+import json
+import logging
+import os
+import queue
+import shutil
+import signal
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent.runtime_cwd import resolve_agent_cwd
+from agent.transports.delegated_mcp_uds import unregister_child
+from hermes_constants import get_hermes_home
+from tools.thread_context import propagate_context_to_thread
+
+try:
+    from .acp_client import AcpClient, AcpRpcError
+except ImportError:
+    from acp_client import AcpClient, AcpRpcError
+
+try:
+    from .approval_policy import decide
+except ImportError:
+    from approval_policy import decide
+
+try:
+    from .errors import (
+        AcpRejectedError,
+        AgyExitedError,
+        AgyNotFoundError,
+        AgyPromptTimeoutError,
+        AuthRequiredError,
+        classify_error_text,
+        is_auth_failure_text,
+        is_cold_mcp_preload_warning,
+    )
+except ImportError:
+    from errors import (
+        AcpRejectedError,
+        AgyExitedError,
+        AgyNotFoundError,
+        AgyPromptTimeoutError,
+        AuthRequiredError,
+        classify_error_text,
+        is_auth_failure_text,
+        is_cold_mcp_preload_warning,
+    )
+
+try:
+    from .mcp_attach import attachment, release_acquired
+except ImportError:
+    from mcp_attach import attachment, release_acquired
+
+try:
+    from .model_catalog import child_env
+except ImportError:
+    from model_catalog import child_env
+
+try:
+    from .project_dirs import additional_directories, dirs_fingerprint
+except ImportError:
+    from project_dirs import additional_directories, dirs_fingerprint
+
+__all__ = [
+    "EnsureResult",
+    "Proc",
+    "TransportSignal",
+    "cancel",
+    "close_all",
+    "close_session",
+    "ensure",
+    "has_live",
+    "prompt",
+]
+
+logger = logging.getLogger(__name__)
+
+_BINDING_KEY = "hermes_agy_acp"
+_RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
+_RPC_REJECT = frozenset({-32601, -32602})
+_EFFORTS = ("xhigh", "high", "medium", "low")
+
+INITIALIZE_TIMEOUT = 45.0
+SESSION_NEW_TIMEOUT = 45.0
+RESUME_TIMEOUT = 40.0
+LOAD_TIMEOUT = 40.0
+SET_MODEL_TIMEOUT = 30.0
+PROMPT_TIMEOUT = 120.0
+REAP_WAIT_SECONDS = 3.0
+
+_GUARD = threading.Lock()
+_PROCS: dict[tuple[str, str], "Proc"] = {}
+_LOCKS: dict[tuple[str, str], threading.RLock] = {}
+
+
+class TransportSignal(Exception):
+    """A classified transport or account reason the runtime maps onto ``error``."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+class _StartupCancelled(Exception):
+    """``cancel`` won during initialize, resume, load, new, or set_model."""
+
+
+@dataclass
+class Proc:
+    """One live ``agy acp`` child and the MCP attach that belongs to it."""
+
+    popen: Any
+    client: AcpClient | None
+    cwd: str
+    dirs_fingerprint: str
+    acp_session_id: str = ""
+    agy_version: str = ""
+    attachment: dict | None = None
+    child_registered: bool = False
+    listener_acquired: bool = False
+    stderr_parts: list[str] = field(default_factory=list)
+    cold_warned: bool = False
+    warn_queue: queue.Queue | None = None
+    hermes_session_id: str = ""
+    warn_lock: threading.Lock = field(default_factory=threading.Lock)
+    stderr_done: threading.Event = field(default_factory=threading.Event)
+    agent_ref: Any = None
+    stale: bool = False
+    starting: bool = False
+    startup_cancelled: bool = False
+
+
+@dataclass
+class EnsureResult:
+    """The process ``ensure`` kept and whether this turn must seed history."""
+
+    proc: Proc
+    is_new_session: bool
+
+
+def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) -> EnsureResult:
+    """Reuse a matching live child or start one, then bind the ACP session."""
+    cwd = _session_cwd()
+    extra_dirs = list(additional_directories(cwd))
+    fingerprint = dirs_fingerprint(extra_dirs)
+    if model is None:
+        model = getattr(agent, "model", None)
+    model_id = model.strip() if isinstance(model, str) and model.strip() else None
+    key = _map_key(agent)
+    lock = _key_lock(key)
+    with lock:
+        current = _procs_get(key)
+        if (
+            current is not None
+            and _alive(current)
+            and not current.stale
+            and current.cwd == cwd
+            and current.dirs_fingerprint == fingerprint
+        ):
+            _select_model(current, model_id)
+            _write_binding(agent, current)
+            return EnsureResult(current, False)
+        if current is not None:
+            _procs_pop(key)
+            _reap_proc(agent, current)
+        return _start(agent, key, cwd, extra_dirs, fingerprint, agy_bin, model_id)
+
+
+def prompt(agent: Any, proc: Proc, prompt_text: str, *, timeout: float | None = None) -> dict:
+    """Send ``session/prompt`` and drain events without holding the session lock.
+
+    Permission workers are started on this thread, each wrapped by a fresh
+    ``propagate_context_to_thread`` call so concurrent decisions do not share
+    one ``contextvars`` snapshot.
+    """
+    if timeout is None:
+        timeout = PROMPT_TIMEOUT
+    client = proc.client
+    acp_session_id = proc.acp_session_id
+    if client is None or not acp_session_id:
+        raise AgyExitedError(_exit_code(proc))
+    if proc.warn_queue is not None:
+        _pull_warnings(proc, proc.warn_queue)
+    turn_queue: queue.Queue = queue.Queue()
+    client.register_queue(turn_queue)
+    try:
+        client.send_request(
+            "session/prompt",
+            {
+                "sessionId": acp_session_id,
+                "prompt": [{"type": "text", "text": prompt_text}],
+            },
+        )
+        return _drain_turn(agent, proc, client, turn_queue, float(timeout))
+    except Exception:
+        if not _alive(proc):
+            try:
+                client.fail_unclaimed("cancelled")
+            except Exception:
+                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
+            try:
+                close_session(agent)
+            except Exception:
+                logger.debug("reap after prompt exit failed", exc_info=True)
+        raise
+    finally:
+        try:
+            client.register_queue(proc.warn_queue)
+        except Exception:
+            logger.debug("restoring the warning queue failed", exc_info=True)
+
+
+def cancel(agent: Any) -> None:
+    """Notify ``session/cancel`` and fail every permission this client still owns.
+
+    A child published for startup is marked cancelled so the in-flight
+    initialize, resume, load, new, or set_model call does not continue into
+    ``session/prompt``. ``session/cancel`` is sent only once an ACP session id
+    exists.
+    """
+    proc = _lookup(agent)
+    if proc is None or proc.client is None:
+        return
+    if proc.starting:
+        proc.startup_cancelled = True
+    client = proc.client
+    acp_session_id = proc.acp_session_id
+    if acp_session_id:
+        try:
+            client.notify("session/cancel", {"sessionId": acp_session_id})
+        except Exception:
+            logger.debug("session cancel notification failed", exc_info=True)
+    try:
+        client.fail_unclaimed("cancelled")
+    except Exception:
+        logger.debug("fail_unclaimed during cancel failed", exc_info=True)
+
+
+def close_session(agent: Any) -> None:
+    """Reap this session's child once. The persisted binding stays."""
+    key = _map_key(agent)
+    with _key_lock(key):
+        proc = _procs_pop(key)
+        if proc is None:
+            return
+        _reap_proc(agent, proc)
+
+
+def close_all() -> None:
+    """Reap every mapped child. Safe to call more than once, including at exit."""
+    for home, session_id in _procs_keys():
+        _close_key(home, session_id)
+
+
+def has_live(agent: Any) -> bool:
+    """True when this profile still has a running child for the agent."""
+    proc = _lookup(agent)
+    return proc is not None and _alive(proc)
+
+
+def _start(
+    agent: Any,
+    key: tuple[str, str],
+    cwd: str,
+    extra_dirs: list[str],
+    fingerprint: str,
+    agy_bin: str | None,
+    model_id: str | None,
+) -> EnsureResult:
+    att: dict | None = None
+    proc: Proc | None = None
+    published = False
+    try:
+        att = attachment(agent, add_dirs=extra_dirs)
+        popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
+        client = AcpClient(popen.stdin, popen.stdout, version="0.1.0")
+        warn_queue: queue.Queue = queue.Queue()
+        client.register_queue(warn_queue)
+        proc = Proc(
+            popen=popen,
+            client=client,
+            cwd=cwd,
+            dirs_fingerprint=fingerprint,
+            attachment=att,
+            child_registered=bool(att.get("listener_acquired")),
+            listener_acquired=bool(att.get("listener_acquired")),
+            warn_queue=warn_queue,
+            hermes_session_id=key[1],
+            agent_ref=agent,
+            starting=True,
+        )
+        # Visible to cancel() before initialize/resume/load/new/set_model block.
+        _procs_put(key, proc)
+        published = True
+        _start_stderr(proc)
+        _initialize(proc)
+        is_new = _open_acp_session(agent, proc, cwd, extra_dirs, fingerprint, att)
+        _select_model(proc, model_id)
+        _raise_if_startup_cancelled(proc)
+        _write_binding(agent, proc)
+        _raise_if_startup_cancelled(proc)
+        proc.starting = False
+        return EnsureResult(proc, is_new)
+    except Exception:
+        if published and proc is not None:
+            _procs_discard(key, proc)
+        if proc is not None:
+            _reap_proc(agent, proc)
+        elif att is not None:
+            _release_attach(agent, att)
+        raise
+
+
+def _initialize(proc: Proc) -> None:
+    result = _request(proc, "initialize", proc.client.initialize_params(), INITIALIZE_TIMEOUT)
+    _pull_warnings(proc, proc.warn_queue)
+    info = result.get("agentInfo") if isinstance(result, dict) else None
+    version = ""
+    if isinstance(info, dict) and info.get("version") not in (None, ""):
+        version = str(info.get("version"))
+    proc.agy_version = version
+
+
+def _open_acp_session(
+    agent: Any,
+    proc: Proc,
+    cwd: str,
+    extra_dirs: list[str],
+    fingerprint: str,
+    att: dict,
+) -> bool:
+    entry = att.get("entry") if isinstance(att, dict) else None
+    if not isinstance(entry, dict):
+        entry = {}
+    mcp_servers = [entry]
+    binding = _read_binding(agent)
+    resume_id = _matching_session_id(binding, cwd, fingerprint)
+    if resume_id:
+        resumed = _try_existing(proc, "session/resume", resume_id, cwd, mcp_servers, RESUME_TIMEOUT)
+        if resumed is None:
+            resumed = _try_existing(proc, "session/load", resume_id, cwd, mcp_servers, LOAD_TIMEOUT)
+        if resumed is not None:
+            proc.acp_session_id = _session_id_of(resumed, resume_id)
+            return False
+    params: dict[str, Any] = {"cwd": cwd, "mcpServers": mcp_servers}
+    if extra_dirs:
+        params["additionalDirectories"] = list(extra_dirs)
+    created = _request(proc, "session/new", params, SESSION_NEW_TIMEOUT)
+    _pull_warnings(proc, proc.warn_queue)
+    session_id = created.get("sessionId") if isinstance(created, dict) else None
+    if not isinstance(session_id, str) or not session_id:
+        raise AcpRejectedError("session/new")
+    proc.acp_session_id = session_id
+    return True
+
+
+def _try_existing(
+    proc: Proc,
+    method: str,
+    session_id: str,
+    cwd: str,
+    mcp_servers: list,
+    timeout: float,
+) -> dict | None:
+    params = {"sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers}
+    try:
+        result = _request(proc, method, params, timeout, terminal=False)
+    except AcpRpcError:
+        if not _alive(proc):
+            _raise_dead(proc)
+        return None
+    except TimeoutError:
+        if not _alive(proc):
+            _raise_dead(proc)
+        return None
+    _pull_warnings(proc, proc.warn_queue)
+    return result if isinstance(result, dict) else {}
+
+
+def _select_model(proc: Proc, model_id: str | None) -> None:
+    if not model_id or proc.client is None or not proc.acp_session_id:
+        return
+    params = {"sessionId": proc.acp_session_id, "modelId": model_id}
+    try:
+        _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
+        return
+    except AcpRpcError as exc:
+        if not _alive(proc):
+            _raise_dead(proc)
+        message = exc.rpc_message or str(exc)
+        if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
+            raise AuthRequiredError() from exc
+    except TimeoutError:
+        if not _alive(proc):
+            _raise_dead(proc)
+        raise
+    family, effort = _split_model(model_id)
+    _request(
+        proc,
+        "session/set_config_option",
+        {"sessionId": proc.acp_session_id, "configId": "model", "value": family},
+        SET_MODEL_TIMEOUT,
+    )
+    if effort:
+        _request(
+            proc,
+            "session/set_config_option",
+            {"sessionId": proc.acp_session_id, "configId": "thought_level", "value": effort},
+            SET_MODEL_TIMEOUT,
+        )
+
+
+def _request(
+    proc: Proc,
+    method: str,
+    params: dict,
+    timeout: float,
+    *,
+    terminal: bool = True,
+) -> dict:
+    _raise_if_startup_cancelled(proc)
+    client = proc.client
+    if client is None:
+        _raise_dead(proc)
+    try:
+        result = client.request(method, params, timeout)
+    except AcpRpcError as exc:
+        _raise_if_startup_cancelled(proc)
+        if not _alive(proc):
+            _raise_dead(proc)
+        if terminal:
+            _raise_rpc(proc, method, exc)
+        raise
+    except (EOFError, ConnectionError, BrokenPipeError):
+        _raise_dead(proc)
+    except TimeoutError:
+        _raise_if_startup_cancelled(proc)
+        if not _alive(proc):
+            _raise_dead(proc)
+        raise
+    _raise_if_startup_cancelled(proc)
+    if not isinstance(result, dict):
+        return {}
+    return result
+
+
+def _raise_if_startup_cancelled(proc: Proc) -> None:
+    if proc.startup_cancelled:
+        raise _StartupCancelled()
+
+
+def _raise_rpc(proc: Proc, method: str, exc: AcpRpcError) -> None:
+    message = exc.rpc_message or str(exc)
+    if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
+        raise AuthRequiredError() from exc
+    reason, _eligible = classify_error_text(message)
+    if reason in _RATE_REASONS:
+        raise TransportSignal(reason) from exc
+    code = exc.code
+    rpc_code = code if isinstance(code, int) else None
+    if code in _RPC_REJECT or str(code) in {"-32601", "-32602"}:
+        if rpc_code is None:
+            try:
+                rpc_code = int(code)
+            except (TypeError, ValueError):
+                rpc_code = None
+        raise AcpRejectedError(method, rpc_code=rpc_code) from exc
+    raise AcpRejectedError(method, rpc_code=rpc_code, detail=message) from exc
+
+
+def _raise_dead(proc: Proc) -> None:
+    # Stdout EOF can win the race against the stderr reader. Wait until that
+    # reader finishes, or for the process exit that closes the pipe.
+    _exit_code(proc)
+    proc.stderr_done.wait(timeout=1.0)
+    text = _stderr_text(proc)
+    if is_auth_failure_text(text):
+        raise AuthRequiredError()
+    reason, _eligible = classify_error_text(text)
+    if reason in _RATE_REASONS:
+        raise TransportSignal(reason)
+    raise AgyExitedError(_exit_code(proc))
+
+
+def _drain_turn(
+    agent: Any,
+    proc: Proc,
+    client: AcpClient,
+    turn_queue: queue.Queue,
+    timeout: float,
+) -> dict:
+    import time
+
+    deadline = time.monotonic() + timeout
+    parts: list[str] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if _alive(proc):
+                _abandon_live_prompt(proc)
+                raise AgyPromptTimeoutError()
+            try:
+                client.fail_unclaimed("cancelled")
+            except Exception:
+                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
+            _raise_dead(proc)
+        try:
+            event = turn_queue.get(timeout=remaining)
+        except queue.Empty:
+            if _alive(proc):
+                _abandon_live_prompt(proc)
+                raise AgyPromptTimeoutError()
+            try:
+                client.fail_unclaimed("cancelled")
+            except Exception:
+                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
+            _raise_dead(proc)
+        kind = event[0] if event else ""
+        if kind == "permission":
+            _req_id, params = event[1], event[2]
+            worker = propagate_context_to_thread(_handle_permission)
+            threading.Thread(
+                target=worker,
+                args=(client, _req_id, params),
+                name="agy-acp-permission",
+                daemon=True,
+            ).start()
+            continue
+        if kind == "update":
+            params = event[1] if len(event) > 1 else {}
+            _note_update(proc, params)
+            parts.append(_chunk_text(params))
+            continue
+        if kind == "done":
+            result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
+            stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
+            if not isinstance(stop_reason, str):
+                stop_reason = str(stop_reason)
+            return {
+                "final_response": "".join(parts),
+                "stop_reason": stop_reason,
+                "usage": result.get("usage"),
+                "interrupted": stop_reason == "cancelled",
+            }
+        if kind == "error":
+            exc = event[1] if len(event) > 1 else RuntimeError("ACP prompt failed")
+            if isinstance(exc, AcpRpcError):
+                _raise_rpc(proc, exc.method or "session/prompt", exc)
+            raise exc
+        if kind == "eof":
+            try:
+                client.fail_unclaimed("cancelled")
+            except Exception:
+                logger.debug("fail_unclaimed after stdout EOF failed", exc_info=True)
+            _raise_dead(proc)
+
+
+def _abandon_live_prompt(proc: Proc) -> None:
+    """Cancel a prompt that outlived its wait and keep the child from being reused."""
+    proc.stale = True
+    client = proc.client
+    if client is None:
+        return
+    if proc.acp_session_id:
+        try:
+            client.notify("session/cancel", {"sessionId": proc.acp_session_id})
+        except Exception:
+            logger.debug("session cancel after prompt timeout failed", exc_info=True)
+    try:
+        client.fail_unclaimed("cancelled")
+    except Exception:
+        logger.debug("fail_unclaimed after prompt timeout failed", exc_info=True)
+
+
+def _handle_permission(client: AcpClient, req_id: Any, params: Any) -> None:
+    decision = {"outcome": {"outcome": "cancelled"}}
+    try:
+        tool = params.get("toolCall") if isinstance(params, dict) else None
+        if not isinstance(tool, dict):
+            tool = {}
+        options = params.get("options") if isinstance(params, dict) else None
+        name = tool.get("name") if isinstance(tool.get("name"), str) else ""
+        decision = decide(
+            name,
+            "",
+            options,
+            kind=tool.get("kind") if isinstance(tool.get("kind"), str) else None,
+            raw_input=tool.get("rawInput"),
+            args=tool.get("args"),
+        )
+    except Exception:
+        logger.debug("permission decision failed", exc_info=True)
+        decision = {"outcome": {"outcome": "cancelled"}}
+    try:
+        client.send_permission_result(req_id, decision)
+    except Exception:
+        logger.debug("permission result was not written", exc_info=True)
+
+
+def _spawn(agy_bin: str | None, add_dirs_argv: list) -> subprocess.Popen:
+    if agy_bin:
+        agy = agy_bin
+    else:
+        found = shutil.which("agy")
+        if not found:
+            raise AgyNotFoundError()
+        agy = found
+    argv = [agy, "acp", *[str(part) for part in add_dirs_argv]]
+    try:
+        return subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=child_env(),
+            start_new_session=True,
+            bufsize=0,
+        )
+    except FileNotFoundError as exc:
+        raise AgyNotFoundError() from exc
+
+
+def _start_stderr(proc: Proc) -> None:
+    stream = getattr(proc.popen, "stderr", None)
+    if stream is None:
+        proc.stderr_done.set()
+        return
+
+    def _drain() -> None:
+        try:
+            while True:
+                try:
+                    chunk = stream.read(4096)
+                except Exception:
+                    return
+                if not chunk:
+                    return
+                if isinstance(chunk, bytes):
+                    text = chunk.decode("utf-8", "replace")
+                else:
+                    text = str(chunk)
+                proc.stderr_parts.append(text)
+                if sum(len(part) for part in proc.stderr_parts) > 8192:
+                    proc.stderr_parts[:] = proc.stderr_parts[-4:]
+                _note_cold(proc, text)
+        finally:
+            proc.stderr_done.set()
+
+    threading.Thread(target=_drain, name="agy-acp-stderr", daemon=True).start()
+
+
+def _note_update(proc: Proc, params: Any) -> None:
+    try:
+        text = json.dumps(params, default=str)
+    except (TypeError, ValueError):
+        text = str(params)
+    _note_cold(proc, text)
+
+
+def _note_cold(proc: Proc, text: str) -> None:
+    if not is_cold_mcp_preload_warning(text):
+        return
+    with proc.warn_lock:
+        if proc.cold_warned:
+            return
+        proc.cold_warned = True
+    logger.warning("agy cold MCP preload exceeded its deadline; the session continues")
+
+
+def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:
+    if warn_queue is None:
+        return
+    while True:
+        try:
+            event = warn_queue.get_nowait()
+        except queue.Empty:
+            return
+        if event and event[0] == "update":
+            _note_update(proc, event[1] if len(event) > 1 else {})
+
+
+def _chunk_text(params: Any) -> str:
+    update = params.get("update") if isinstance(params, dict) else None
+    if not isinstance(update, dict):
+        update = params if isinstance(params, dict) else {}
+    if update.get("sessionUpdate") != "agent_message_chunk":
+        return ""
+    content = update.get("content")
+    if isinstance(content, dict):
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, str):
+        return content
+    return ""
+
+
+def _session_id_of(result: dict, fallback: str) -> str:
+    session_id = result.get("sessionId")
+    if isinstance(session_id, str) and session_id:
+        return session_id
+    return fallback
+
+
+def _matching_session_id(binding: dict | None, cwd: str, fingerprint: str) -> str | None:
+    if not isinstance(binding, dict):
+        return None
+    session_id = binding.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    if binding.get("cwd") != cwd or binding.get("dirs_fingerprint") != fingerprint:
+        return None
+    return session_id
+
+
+def _write_binding(agent: Any, proc: Proc) -> None:
+    binding = {
+        "session_id": proc.acp_session_id,
+        "cwd": proc.cwd,
+        "dirs_fingerprint": proc.dirs_fingerprint,
+        "agy_version": proc.agy_version,
+    }
+    session_id = _hermes_session_id(agent)
+    patch = {_BINDING_KEY: binding}
+    for store in _iter_stores(agent, for_write=True):
+        for method in ("patch_model_config", "patch_session_model_config"):
+            writer = _store_method(store, method)
+            if writer is None:
+                continue
+            try:
+                _call_patch(writer, session_id, patch)
+            except Exception:
+                logger.debug("binding patch was not accepted", exc_info=True)
+                continue
+            # GatewaySessionStore's patch is a no-op that does not raise.
+            if _binding_landed(store, session_id, binding):
+                return
+    logger.debug("hermes-agy binding was not persisted")
+
+
+def _read_binding(agent: Any) -> dict | None:
+    session_id = _hermes_session_id(agent)
+    for store in _iter_stores(agent, for_write=False):
+        parsed = _stored_binding(store, session_id)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _binding_landed(store: Any, session_id: str, binding: dict) -> bool:
+    stored = _stored_binding(store, session_id)
+    if stored is None:
+        return False
+    return all(stored.get(key) == binding.get(key) for key in ("session_id", "cwd", "dirs_fingerprint"))
+
+
+def _stored_binding(store: Any, session_id: str) -> dict | None:
+    for method in ("get_model_config_value", "get_session_model_config_value"):
+        reader = _store_method(store, method)
+        if reader is None:
+            continue
+        try:
+            value = _call_get(reader, session_id, _BINDING_KEY)
+        except Exception:
+            logger.debug("binding read was not accepted", exc_info=True)
+            continue
+        parsed = _as_binding(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _as_binding(value: Any) -> dict | None:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str) and value.strip().startswith("{"):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
+def _iter_stores(agent: Any, *, for_write: bool):
+    """Writable persistence sessions, then public client stores.
+
+    A read-only ``agent.persistence.sessions`` is last, and only for reads.
+    ``_session_db`` is the real client store; it is loaded with ``getattr``
+    so the access stays a data lookup.
+    """
+    seen: set[int] = set()
+    ordered: list[Any] = []
+
+    def push(obj: Any) -> None:
+        if obj is None or callable(obj):
+            return
+        ident = id(obj)
+        if ident in seen:
+            return
+        seen.add(ident)
+        ordered.append(obj)
+
+    persistence = getattr(agent, "persistence", None)
+    readonly = persistence is not None and bool(getattr(persistence, "read_only", False))
+    sessions = getattr(persistence, "sessions", None) if persistence is not None else None
+    if persistence is not None and not readonly:
+        push(sessions)
+    for name in ("session_db", "_session_db", "db", "sessions"):
+        obj = getattr(agent, name, None)
+        push(obj)
+        nested = None
+        if obj is not None and not callable(obj):
+            try:
+                nested = getattr(obj, "sessions", None)
+            except Exception:
+                nested = None
+        push(nested)
+    if not for_write and readonly:
+        push(sessions)
+    yield from ordered
+
+
+def _store_method(store: Any, name: str) -> Any:
+    try:
+        fn = getattr(store, name, None)
+    except Exception:
+        return None
+    if not callable(fn):
+        return None
+    return fn
+
+
+def _call_get(fn: Any, session_id: str, key: str) -> Any:
+    try:
+        return fn(session_id, key)
+    except TypeError:
+        return fn(key)
+
+
+def _call_patch(fn: Any, session_id: str, patch: dict) -> None:
+    try:
+        fn(session_id, patch)
+    except TypeError:
+        fn(patch)
+
+
+def _reap_proc(agent: Any, proc: Proc) -> None:
+    target = proc.agent_ref if proc.agent_ref is not None else agent
+    proc.agent_ref = None
+    client = proc.client
+    if client is not None:
+        try:
+            client.fail_unclaimed("cancelled")
+        except Exception:
+            logger.debug("fail_unclaimed during reap failed", exc_info=True)
+        try:
+            client.close()
+        except Exception:
+            logger.debug("closing the ACP client failed", exc_info=True)
+        proc.client = None
+    _terminate_group(proc.popen)
+    att = proc.attachment
+    if isinstance(att, dict):
+        try:
+            release_acquired(att)
+        except Exception:
+            logger.debug("releasing the MCP listener failed", exc_info=True)
+        proc.listener_acquired = False
+    if proc.child_registered:
+        proc.child_registered = False
+        try:
+            unregister_child(target)
+        except Exception:
+            logger.debug("unregister_child failed", exc_info=True)
+
+
+def _release_attach(agent: Any, att: dict) -> None:
+    registered = bool(att.get("listener_acquired"))
+    try:
+        release_acquired(att)
+    except Exception:
+        logger.debug("releasing the MCP listener failed", exc_info=True)
+    if registered:
+        try:
+            unregister_child(agent)
+        except Exception:
+            logger.debug("unregister_child failed", exc_info=True)
+
+
+def _terminate_group(proc: Any) -> None:
+    """Stop the child process group: SIGTERM, wait, then SIGKILL.
+
+    Adapted from DirectSDK process-group reaping. ``start_new_session`` makes
+    the child a group leader so the whole tree is signalled together.
+    """
+    if proc is None:
+        return
+    poll = getattr(proc, "poll", None)
+    if not callable(poll):
+        return
+    try:
+        if poll() is not None:
+            return
+    except Exception:
+        return
+    pid = getattr(proc, "pid", None)
+    if not isinstance(pid, int) or pid <= 0:
+        terminate = getattr(proc, "terminate", None)
+        if callable(terminate):
+            try:
+                terminate()
+            except Exception:
+                logger.debug("process terminate failed", exc_info=True)
+        return
+    try:
+        pgid = os.getpgid(pid)
+    except (OSError, ProcessLookupError):
+        pgid = pid
+    _signal_group(proc, pgid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=REAP_WAIT_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except Exception:
+        logger.debug("waiting for process exit failed", exc_info=True)
+    _signal_group(proc, pgid, signal.SIGKILL)
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        logger.debug("waiting after SIGKILL failed", exc_info=True)
+
+
+def _signal_group(proc: Any, pgid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pgid, sig)
+        return
+    except (OSError, ProcessLookupError):
+        logger.debug("killpg failed", exc_info=True)
+    fallback = proc.terminate if sig == signal.SIGTERM else proc.kill
+    try:
+        fallback()
+    except Exception:
+        logger.debug("process signal fallback failed", exc_info=True)
+
+
+def _close_key(home: str, session_id: str) -> None:
+    key = (home, session_id)
+    with _key_lock(key):
+        proc = _procs_pop(key)
+        if proc is None:
+            return
+        _reap_proc(_AgentKey(session_id), proc)
+
+
+class _AgentKey:
+    """Session id carrier for ``close_all`` when the original agent is gone."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+
+
+def _alive(proc: Proc) -> bool:
+    poll = getattr(proc.popen, "poll", None)
+    if not callable(poll):
+        return False
+    try:
+        return poll() is None
+    except Exception:
+        return False
+
+
+def _exit_code(proc: Proc) -> int:
+    popen = proc.popen
+    if popen is None:
+        return -1
+    status = None
+    poll = getattr(popen, "poll", None)
+    if callable(poll):
+        try:
+            status = poll()
+        except Exception:
+            status = None
+    if status is None:
+        wait = getattr(popen, "wait", None)
+        if callable(wait):
+            try:
+                status = wait(timeout=1)
+            except Exception:
+                status = getattr(popen, "returncode", None)
+    if isinstance(status, int):
+        return status
+    returncode = getattr(popen, "returncode", None)
+    if isinstance(returncode, int):
+        return returncode
+    return -1
+
+
+def _stderr_text(proc: Proc) -> str:
+    return "".join(proc.stderr_parts)[-8192:]
+
+
+def _session_cwd() -> str:
+    resolved = resolve_agent_cwd()
+    return os.path.realpath(os.fspath(resolved))
+
+
+def _split_model(model_id: str) -> tuple[str, str | None]:
+    for effort in _EFFORTS:
+        suffix = f"-{effort}"
+        if model_id.endswith(suffix) and len(model_id) > len(suffix):
+            return model_id[: -len(suffix)], effort
+    return model_id, None
+
+
+def _map_key(agent: Any) -> tuple[str, str]:
+    home = os.path.realpath(str(get_hermes_home()))
+    return home, _hermes_session_id(agent)
+
+
+def _hermes_session_id(agent: Any) -> str:
+    value = getattr(agent, "session_id", None)
+    if isinstance(value, str):
+        return value.strip()
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _key_lock(key: tuple[str, str]) -> threading.RLock:
+    with _GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _LOCKS[key] = lock
+        return lock
+
+
+def _lookup(agent: Any) -> Proc | None:
+    return _procs_get(_map_key(agent))
+
+
+def _procs_get(key: tuple[str, str]) -> Proc | None:
+    with _GUARD:
+        return _PROCS.get(key)
+
+
+def _procs_pop(key: tuple[str, str]) -> Proc | None:
+    with _GUARD:
+        return _PROCS.pop(key, None)
+
+
+def _procs_put(key: tuple[str, str], proc: Proc) -> None:
+    with _GUARD:
+        _PROCS[key] = proc
+
+
+def _procs_discard(key: tuple[str, str], proc: Proc) -> None:
+    with _GUARD:
+        if _PROCS.get(key) is proc:
+            _PROCS.pop(key, None)
+
+
+def _procs_keys() -> list[tuple[str, str]]:
+    with _GUARD:
+        return list(_PROCS)
+
+
+atexit.register(close_all)

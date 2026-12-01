@@ -1,0 +1,14 @@
+name: hermes-agy
+manifest_version: 2
+version: "0.1.0"
+kind: standalone
+description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
+author: "Alex Derzhi"
+license: MIT
+homepage: https://github.com/alexderz/hermes-agy
+platforms: [linux, macos, windows]
+requires_hermes: ">=0.23.4"
+external_dependencies:
+  - command: agy
+capabilities:
+  - delegated_runtime

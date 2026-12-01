@@ -1,0 +1,23 @@
+name: hermes-agy
+repo: https://github.com/alexderz/hermes-agy
+# Placeholder pin. The publish step replaces this with the release commit.
+sha: "0000000000000000000000000000000000000000"
+description: >-
+  Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
+  Hermes tools and approvals. Disclosure — uses the official agy CLI, which the
+  operator signs in with personal OAuth under that provider's third-party terms;
+  the plugin never reads, copies, or symlinks OAuth tokens or macOS Keychains;
+  Hermes tools are attached only through a local stdio hermes-tools bridge.
+maintainer: alexderz
+tier: community
+category: models
+requires_hermes: ">=0.23.4"
+docs_url: https://github.com/alexderz/hermes-agy#readme
+version: "0.1.0"
+readme: true
+platforms: [linux, macos, windows]
+capabilities:
+  provides_tools: []
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []

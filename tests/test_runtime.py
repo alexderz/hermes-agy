@@ -1,0 +1,438 @@
+"""Delegated turn mapping. Process failures are injected; agy is not spawned."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import sys
+import threading
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from agent.turn_recovery import activate_delegated_runtime_fallback
+from errors import (
+    AcpRejectedError,
+    AgyExitedError,
+    AgyNotFoundError,
+    AgyPromptTimeoutError,
+    AuthRequiredError,
+)
+from fakes import FallbackAgent
+from fakes_proc import Agent
+import runtime
+from session_proc import TransportSignal as ProcTransport
+
+
+_ROOT = Path(__file__).resolve().parents[1]
+_BANNED = ("429", "rate", "quota", "billing", "overloaded")
+
+
+def _clean(text: str) -> None:
+    lowered = text.lower()
+    for word in _BANNED:
+        assert word not in lowered, text
+
+
+class _Ensured:
+    def __init__(self, *, new: bool = False, attachment: dict | None = None) -> None:
+        self.is_new_session = new
+        self.proc = type("Proc", (), {"attachment": attachment or {}})()
+
+
+@pytest.fixture(autouse=True)
+def _steers() -> None:
+    runtime.requeued_steers.clear()
+    yield
+    runtime.requeued_steers.clear()
+
+
+def _passthrough(monkeypatch, *, ensure=None, prompt=None, admit: bool = True) -> None:
+    if admit:
+        monkeypatch.setattr(runtime, "admit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        runtime,
+        "ensure",
+        ensure or (lambda *_args, **_kwargs: _Ensured()),
+    )
+    monkeypatch.setattr(
+        runtime,
+        "prompt",
+        prompt or (lambda *_args, **_kwargs: {
+            "final_response": "ok",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+        }),
+    )
+
+
+def test_runtime_does_not_start_permission_threads() -> None:
+    text = (_ROOT / "runtime.py").read_text(encoding="utf-8")
+    assert "Thread(" not in text
+    assert "threading" not in text
+
+
+def test_refusal_returns_before_spawn(monkeypatch) -> None:
+    def ensure(*_args, **_kwargs):
+        raise AssertionError("ensure ran after refusal")
+
+    monkeypatch.setattr(runtime, "ensure", ensure)
+    agent = Agent(platform="cron", session_id="sess-cron")
+    messages = [{"role": "user", "content": "keep"}]
+    result = runtime.run_turn(agent, "hi", "orig", messages, "task", False, "turn-1")
+    assert result["error"] == "caller_kind_refused:cron"
+    assert result["api_calls"] == 0
+    assert result["interrupted"] is False
+    assert result["messages"] == messages
+    assert result["messages"] is not messages
+    assert "assistant" not in {row.get("role") for row in result["messages"]}
+    _clean(result["final_response"])
+    assert "cron" in result["final_response"]
+    assert getattr(agent, "_delegated_interrupt_hooks", None) is None
+
+
+def test_success_copies_messages_and_maps_usage(monkeypatch) -> None:
+    def prompt(*_args, **_kwargs):
+        return {
+            "final_response": "answer",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+            "usage": {
+                "inputTokens": 2,
+                "outputTokens": 0,
+                "cachedReadTokens": 1,
+                "cachedWriteTokens": 4,
+                "thoughtTokens": 5,
+                "totalTokens": 12,
+            },
+        }
+
+    _passthrough(monkeypatch, prompt=prompt)
+    agent = Agent()
+    messages = [{"role": "user", "content": "q"}]
+    result = runtime.run_turn(
+        agent,
+        user_message="hi",
+        original_user_message="hi",
+        messages=messages,
+        effective_task_id="task",
+        should_review_memory=True,
+        turn_id="t",
+    )
+    assert "error" not in result
+    assert result["final_response"] == "answer"
+    assert result["api_calls"] == 1
+    assert result["interrupted"] is False
+    assert messages == [{"role": "user", "content": "q"}]
+    assert result["messages"][0] is messages[0]
+    assert result["messages"][1] == {"role": "assistant", "content": "answer"}
+    assert result["usage"] == {
+        "input_tokens": 2,
+        "output_tokens": 0,
+        "cached_read_tokens": 1,
+        "cached_write_tokens": 4,
+        "thought_tokens": 5,
+        "total_tokens": 12,
+    }
+    assert agent._delegated_interrupt_hooks is None
+
+
+def test_usage_omitted_when_absent(monkeypatch) -> None:
+    _passthrough(monkeypatch)
+    result = runtime.run_turn(Agent(), user_message="hi", messages=())
+    assert "usage" not in result
+    assert "error" not in result
+
+
+def test_cancel_and_end_turn(monkeypatch) -> None:
+    def cancelled(*_args, **_kwargs):
+        return {"final_response": "stopped", "stop_reason": "cancelled", "interrupted": True}
+
+    _passthrough(monkeypatch, prompt=cancelled)
+    result = runtime.run_turn(Agent(), user_message="hi")
+    assert result["interrupted"] is True
+    assert result["api_calls"] == 1
+    assert "error" not in result
+
+    def ended(*_args, **_kwargs):
+        return {"final_response": "nope", "stop_reason": "end_turn", "interrupted": False}
+
+    _passthrough(monkeypatch, prompt=ended)
+    denied = runtime.run_turn(Agent(), user_message="hi")
+    assert denied["interrupted"] is False
+    assert denied["api_calls"] == 1
+    assert "error" not in denied
+
+
+@pytest.mark.parametrize(
+    ("exc", "error", "api_calls"),
+    [
+        (AgyNotFoundError(), "agy_not_found", 0),
+        (AuthRequiredError(), "auth_required", 0),
+        (AcpRejectedError("session/new", -32602), "acp_rejected:session/new", 0),
+        (AgyExitedError(7), "agy_exited:7", 0),
+        (AgyPromptTimeoutError(), "agy_prompt_timeout", 1),
+        (ProcTransport("rate_limit"), "rate_limit", 1),
+        (ProcTransport("billing"), "billing", 1),
+        (ProcTransport("upstream_rate_limit"), "upstream_rate_limit", 1),
+        (ProcTransport("overloaded"), "overloaded", 1),
+        (RuntimeError("billing hard limit"), "billing", 1),
+        (RuntimeError("provider overloaded"), "overloaded", 1),
+        (RuntimeError("not logged in"), "auth_required", 0),
+    ],
+)
+def test_error_table(monkeypatch, exc: BaseException, error: str, api_calls: int) -> None:
+    def prompt(*_args, **_kwargs):
+        raise exc
+
+    _passthrough(monkeypatch, prompt=prompt)
+    messages = [{"role": "user", "content": "q"}]
+    result = runtime.run_turn(Agent(), user_message="hi", messages=messages)
+    assert result["error"] == error
+    assert result["api_calls"] == api_calls
+    assert result["interrupted"] is False
+    assert messages == [{"role": "user", "content": "q"}]
+    assert result["messages"] == messages
+    if error == "auth_required":
+        _clean(result["final_response"])
+        assert result["final_response"] == str(AuthRequiredError())
+    else:
+        assert result["final_response"] == ""
+
+
+def test_hooks_dispose_on_failure(monkeypatch) -> None:
+    def prompt(*_args, **_kwargs):
+        raise AgyPromptTimeoutError()
+
+    _passthrough(monkeypatch, prompt=prompt)
+    agent = Agent()
+    runtime.run_turn(agent, user_message="hi")
+    assert agent._delegated_interrupt_hooks is None
+
+
+def test_steer_returns_false_and_interrupt_cancels(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    cancelled: list[object] = []
+
+    def ensure(agent, model=None):
+        started.set()
+        assert release.wait(timeout=2)
+        raise AgyNotFoundError()
+
+    monkeypatch.setattr(runtime, "admit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "ensure", ensure)
+    monkeypatch.setattr(runtime, "cancel", lambda agent: cancelled.append(agent))
+    agent = Agent()
+    box: dict = {}
+
+    def run() -> None:
+        box["result"] = runtime.run_turn(agent, user_message="hi")
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(timeout=2)
+    hooks = agent._delegated_interrupt_hooks
+    assert hooks.request_steer("please steer") is False
+    assert runtime.requeued_steers == ["please steer"]
+    hooks.request_interrupt()
+    assert cancelled == [agent]
+    release.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert box["result"]["error"] == "agy_not_found"
+    assert agent._delegated_interrupt_hooks is None
+
+
+def test_seed_joins_only_for_a_new_session(monkeypatch) -> None:
+    seen: dict = {}
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(
+            new=True,
+            attachment={
+                "entry": {
+                    "env": [
+                        {"name": "HERMES_DELEGATED_MCP_SOCKET", "value": "sock-1"},
+                        {"name": "HERMES_DELEGATED_MCP_BOOTSTRAP", "value": "boot-1"},
+                    ]
+                }
+            },
+        )
+
+    def seed(message, messages, extra_secrets=()):
+        seen["seed_message"] = message
+        seen["seed_messages"] = list(messages)
+        seen["secrets"] = extra_secrets
+        return "SEED"
+
+    def do_prompt(_agent, _proc, text, timeout=None):
+        seen["prompt"] = text
+        seen["timeout"] = timeout
+        return {"final_response": "answer", "stop_reason": "end_turn", "interrupted": False}
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=do_prompt)
+    monkeypatch.setattr(runtime, "seed_turn", seed)
+    prior = [{"role": "user", "content": "earlier"}]
+    runtime.run_turn(Agent(), user_message="hello", messages=prior)
+    assert seen["secrets"] == ("sock-1", "boot-1")
+    assert seen["seed_messages"] == prior
+    assert seen["prompt"] == "SEED\n\nhello"
+    assert "_meta" not in seen["prompt"]
+    assert "systemPrompt" not in seen["prompt"]
+    assert seen["timeout"] == runtime.PROMPT_TIMEOUT
+
+    def no_seed(*_args, **_kwargs):
+        raise AssertionError("seeded a resumed session")
+
+    monkeypatch.setattr(runtime, "seed_turn", no_seed)
+    monkeypatch.setattr(runtime, "ensure", lambda *_args, **_kwargs: _Ensured(new=False))
+
+    def resumed(_agent, _proc, text, timeout=None):
+        seen["resumed"] = text
+        return {"final_response": "answer", "stop_reason": "end_turn", "interrupted": False}
+
+    monkeypatch.setattr(runtime, "prompt", resumed)
+    runtime.run_turn(Agent(), user_message="hello", messages=prior)
+    assert seen["resumed"] == "hello"
+
+
+def test_close_session_delegates(monkeypatch) -> None:
+    seen: list[object] = []
+    monkeypatch.setattr(runtime, "close_proc", lambda agent: seen.append(agent))
+    agent = Agent()
+    runtime.close_session(agent)
+    assert seen == [agent]
+
+
+@contextmanager
+def hermes_agy_registered():
+    """Register the package profile and always unload it, whatever the test does."""
+    module_name = "g3reg_" + uuid.uuid4().hex
+    init_file = os.path.join(str(_ROOT), "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        init_file,
+        submodule_search_locations=[str(_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = module_name
+    module.__path__ = [str(_ROOT)]
+    sys.modules[module_name] = module
+    unloads: list = []
+
+    class _Ctx:
+        def has_capability(self, name: str) -> bool:
+            return name == "delegated_runtime"
+
+        def session_surface(self) -> str:
+            return "cli"
+
+        def register_delegated_runtime(self, spec_obj) -> None:
+            del spec_obj
+
+        def on_unload(self, fn) -> None:
+            unloads.append(fn)
+
+    try:
+        spec.loader.exec_module(module)
+        module.register(_Ctx())
+        yield module
+    finally:
+        for fn in unloads:
+            try:
+                fn()
+            except Exception:
+                pass
+        from providers import unregister_provider
+
+        unregister_provider("hermes-agy")
+        for key in list(sys.modules):
+            if key == module_name or key.startswith(module_name + "."):
+                sys.modules.pop(key, None)
+
+
+def _fallback_probe():
+    probe = FallbackAgent()
+    probe.provider = "hermes-agy"
+    return probe
+
+
+def test_requeued_steers_stay_bounded(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def ensure(agent, model=None):
+        del agent, model
+        started.set()
+        assert release.wait(timeout=2)
+        raise AgyNotFoundError()
+
+    monkeypatch.setattr(runtime, "admit", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(runtime, "ensure", ensure)
+    agent = Agent()
+    box: dict = {}
+
+    def run() -> None:
+        box["result"] = runtime.run_turn(agent, user_message="hi")
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    assert started.wait(timeout=2)
+    hooks = agent._delegated_interrupt_hooks
+    total = runtime._STEER_LIMIT + 5
+    for index in range(total):
+        assert hooks.request_steer(f"steer-{index}") is False
+    assert len(runtime.requeued_steers) == runtime._STEER_LIMIT
+    assert runtime.requeued_steers[0] == f"steer-{total - runtime._STEER_LIMIT}"
+    assert runtime.requeued_steers[-1] == f"steer-{total - 1}"
+    release.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert box["result"]["error"] == "agy_not_found"
+
+
+def test_real_fallback_matrix(monkeypatch) -> None:
+    from agent.error_classifier import FailoverReason
+
+    with hermes_agy_registered():
+        oneshot = Agent(platform="cli")
+        oneshot._oneshot_session = True
+        refused = runtime.run_turn(oneshot, user_message="hi")
+        assert refused["error"] == "caller_kind_refused:oneshot"
+        assert activate_delegated_runtime_fallback(_fallback_probe(), refused) is False
+
+        def raising(exc):
+            def prompt(*_args, **_kwargs):
+                raise exc
+            return prompt
+
+        _passthrough(monkeypatch, prompt=raising(ProcTransport("billing")))
+        billing_result = runtime.run_turn(Agent(), user_message="hi")
+        assert billing_result["error"] == "billing"
+        billing = _fallback_probe()
+        assert activate_delegated_runtime_fallback(billing, billing_result) is True
+        assert billing.reasons == [FailoverReason.billing]
+
+        expected = (
+            (ProcTransport("rate_limit"), "rate_limit", True),
+            (ProcTransport("upstream_rate_limit"), "upstream_rate_limit", True),
+            (ProcTransport("overloaded"), "overloaded", False),
+            (AuthRequiredError(), "auth_required", False),
+        )
+        for exc, token, allowed in expected:
+            _passthrough(monkeypatch, prompt=raising(exc))
+            result = runtime.run_turn(Agent(), user_message="hi")
+            assert result["error"] == token
+            assert activate_delegated_runtime_fallback(_fallback_probe(), result) is allowed
+
+    gone = _fallback_probe()
+    assert activate_delegated_runtime_fallback(gone, {"error": "billing"}) is False
+
+
+def test_transport_signal_is_the_session_type() -> None:
+    assert ProcTransport.__module__.endswith("session_proc")
+    assert runtime.run_turn.__globals__["TransportSignal"] is ProcTransport
