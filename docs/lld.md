@@ -147,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.0"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.1"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -345,7 +345,7 @@ def _child_env() -> dict:
 
 `ensure` order: resolve `cwd` (`agent.session_cwd` when it names an existing directory, else the cwd rule), merged dirs, forwarded MCP servers (loaded once), reuse when alive and `(cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint)` all match, else retire and clear the binding, then `initialize`, resume, else load, else new (turn-1 seed flag), `set_model`, `set_config_option` for a `thought_level` override that differs from the model suffix, `mode`. No binding write.
 
-`initialize` reads `agentCapabilities._meta.antigravity.systemPrompt.append`; only an explicit `true` sets `Proc.supports_system_prompt_append`. When it is set and the composed prompt is non-empty, `session/new`, `session/resume`, and `session/load` carry `_meta = {"antigravity": {"systemPrompt": {"append": prompt}}}`. A resume that then fails both ways clears the binding, emits `_RESUME_FALLBACK_NOTICE` through `agent._emit_diagnostic_status` when present, and falls back to `session/new`.
+`initialize` reads `agentCapabilities._meta.antigravity.systemPrompt.append`; only an explicit `true` sets `Proc.supports_system_prompt_append`. `compose_system_prompt` extracts a partial prompt — user `SOUL.md` (dropping any copied Hermes default-identity line), project context, workspace snapshot, skills catalog, memory, user profile, plugin sections, session metadata, and `ephemeral_system_prompt` — omitting Hermes' own agent-identity, loop boilerplate, and trailing runtime-environment wrapper so Antigravity keeps its native harness prompt. When the capability is set and the composed prompt is non-empty, `session/new`, `session/resume`, and `session/load` carry `_meta = {"antigravity": {"systemPrompt": {"append": prompt}}}`. A resume that then fails both ways clears the binding, emits `_RESUME_FALLBACK_NOTICE` through `agent._emit_diagnostic_status` when present, and falls back to `session/new`.
 
 `_reap_proc` sends a best-effort `session/close` (3s) only for a child that is alive, not starting, not stale, and has an ACP session id, then fails unclaimed permissions, closes the client, and reaps the process group.
 
@@ -437,7 +437,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.0"
+version: "0.2.1"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -451,7 +451,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.0"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.1"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

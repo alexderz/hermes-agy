@@ -257,15 +257,118 @@ class ForwardedMcpConfig:
     secrets: tuple[str, ...]
 
 
-def compose_system_prompt(agent: Any, *, extra_secrets: Sequence[str] = ()) -> str:
-    """Hermes' cached prompt plus the ephemeral prompt, with secrets removed.
+_HERMES_DEFAULT_IDENTITY_PREFIX = "You are Hermes Agent, built by Nous Research."
+_HERMES_HELP_MARKER = "For help with Hermes Agent itself"
+_RUNTIME_ENV_HEADING = "# Hermes runtime environment"
+_RUNTIME_ENV_END = "<!-- End Hermes runtime environment -->"
+_CONTEXT_VOLATILE_ANCHORS: tuple[str, ...] = (
+    "# Project Context\n",
+    "Workspace (snapshot at session start",
+    "## Skills\n",
+    "══════════════════════════════════════════════\nMEMORY",
+    "══════════════════════════════════════════════\nUSER PROFILE",
+    "<!-- hermes-plugin-sections:start -->",
+    "Active Hermes profile:",
+    "Conversation started:",
+    "Timezone:",
+)
 
-    The cached prompt leads so ``/personality``-style ephemeral text reads as an
-    addendum. Every exact secret string is replaced with ``<REDACTED>``, longest
-    first so a secret containing another secret cannot leave a fragment behind.
+
+def _find_help_marker(text: str) -> int:
+    if text.startswith(_HERMES_HELP_MARKER):
+        return 0
+    return text.find(f"\n\n{_HERMES_HELP_MARKER}")
+
+
+def _extract_user_soul(block: str, help_idx: int) -> str:
+    """Return user-authored SOUL.md text ahead of Hermes core help guidance.
+
+    Hermes' built-in default identity paragraph belongs to Hermes' own agent
+    loop and conflicts with Antigravity's native agent identity, so it is
+    omitted whether it stands alone or was copied onto line 1 of SOUL.md.
+    """
+    if help_idx <= 0:
+        return ""
+    head = block[:help_idx].strip()
+    if not head:
+        return ""
+    if head.startswith(_HERMES_DEFAULT_IDENTITY_PREFIX):
+        return head.split("\n", 1)[1].strip() if "\n" in head else ""
+    return head
+
+
+def _strip_runtime_env_block(text: str) -> str:
+    """Drop Hermes' trailing runtime-environment wrapper block."""
+    if not text:
+        return ""
+    heading_sep = f"\n\n{_RUNTIME_ENV_HEADING}\n"
+    idx = text.rfind(heading_sep)
+    if idx >= 0:
+        cut = idx
+        body_start = idx + 2
+    elif text.startswith(f"{_RUNTIME_ENV_HEADING}\n") or text == _RUNTIME_ENV_HEADING:
+        cut = 0
+        body_start = 0
+    else:
+        return text
+    end_idx = text.find(_RUNTIME_ENV_END, body_start)
+    before = text[:cut].strip()
+    if end_idx >= 0:
+        after = text[end_idx + len(_RUNTIME_ENV_END) :].strip()
+        return "\n\n".join(part for part in (before, after) if part)
+    return before
+
+
+def _extract_partial_base(agent: Any, base_text: str) -> str:
+    """Keep user/session context and omit Hermes' own agent-loop boilerplate.
+
+    Antigravity owns the agent identity and loop, so Hermes' ``stable`` tier
+    (default identity, help guidance, finishing/steering/tool-enforcement
+    boilerplate) and trailing runtime-environment wrapper are omitted while
+    preserving user ``SOUL.md`` (without any copied default Hermes identity
+    line), project context, workspace snapshot, skills catalog, memory, user
+    profile, plugin sections, and session metadata.
+    """
+    if not base_text:
+        return ""
+    static = getattr(agent, "_cached_system_prompt_static", None)
+    static_text = static.strip() if isinstance(static, str) else ""
+    if (
+        static_text
+        and base_text.startswith(static_text)
+        and (len(base_text) == len(static_text) or base_text[len(static_text) :].startswith("\n"))
+    ):
+        help_idx = _find_help_marker(static_text)
+        soul = _extract_user_soul(static_text, help_idx) if help_idx >= 0 else ""
+        tail = _strip_runtime_env_block(base_text[len(static_text) :].strip())
+        return "\n\n".join(part for part in (soul, tail) if part)
+
+    help_idx = _find_help_marker(base_text)
+    if help_idx >= 0:
+        soul = _extract_user_soul(base_text, help_idx)
+        search_from = help_idx + len(_HERMES_HELP_MARKER)
+        earliest: int | None = None
+        for anchor in _CONTEXT_VOLATILE_ANCHORS:
+            pos = base_text.find(f"\n\n{anchor}", search_from)
+            if pos >= 0 and (earliest is None or pos < earliest):
+                earliest = pos
+        tail = _strip_runtime_env_block(base_text[earliest + 2 :].strip()) if earliest is not None else ""
+        return "\n\n".join(part for part in (soul, tail) if part)
+
+    return _strip_runtime_env_block(base_text)
+
+
+def compose_system_prompt(agent: Any, *, extra_secrets: Sequence[str] = ()) -> str:
+    """Partial Hermes session context plus the ephemeral prompt, scrubbed.
+
+    Omits Hermes' own agent-identity and loop boilerplate so Antigravity keeps
+    its native harness prompt while receiving user persona, project context,
+    skills, memory, plugin sections, and ``/personality``-style ephemeral text.
+    Every exact secret string is replaced with ``<REDACTED>``, longest first so
+    a secret containing another secret cannot leave a fragment behind.
     """
     base = getattr(agent, "_cached_system_prompt", None)
-    base_text = base.strip() if isinstance(base, str) else ""
+    base_text = _extract_partial_base(agent, base.strip() if isinstance(base, str) else "")
     ephemeral = getattr(agent, "ephemeral_system_prompt", None)
     ephemeral_text = ephemeral.strip() if isinstance(ephemeral, str) else ""
     if ephemeral_text:

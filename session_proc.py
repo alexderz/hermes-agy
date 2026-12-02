@@ -147,7 +147,7 @@ PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.0"
+_CLIENT_VERSION = "0.2.1"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()

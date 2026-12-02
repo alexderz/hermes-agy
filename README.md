@@ -6,9 +6,9 @@ Antigravity stays the agent. The plugin starts the unmodified `agy acp` command 
 
 The plugin is standalone. `plugin.yaml` sits next to `__init__.py` at the repository root. Runtime code uses the Python standard library only.
 
-## What 0.2.0 adds
+## What 0.2.x adds
 
-- **System prompt append.** When `agy` advertises `agentCapabilities._meta.antigravity.systemPrompt.append`, the composed Hermes system prompt is sent as `_meta` on `session/new`, `session/resume`, and `session/load`. An `agy` that does not advertise it explicitly gets no `_meta`, so a prompt is never silently dropped.
+- **Partial system prompt append (0.2.1).** When `agy` advertises `agentCapabilities._meta.antigravity.systemPrompt.append`, the plugin sends your session context and instructions (custom `SOUL.md` persona without Hermes' default identity line, project context files, workspace snapshot, skills catalog, memory, user profile, plugin sections, session metadata, and ephemeral addenda) as `_meta` on `session/new`, `session/resume`, and `session/load`. Hermes' own agent-identity, loop boilerplate, and runtime-environment wrapper are omitted so they do not conflict with Antigravity's native agent prompt. An `agy` that does not advertise the capability explicitly gets no `_meta`.
 - **Tool cards and transcript rows.** `tool_call` / `tool_call_update` events become one deduplicated tool card each plus OpenAI-shaped `assistant` + `tool` transcript rows. Interim commentary before a tool call is separated from the final answer, and the stored transcript never ends on a `tool` row.
 - **Usage accounting.** ACP `inputTokens` is already uncached input, so the prompt size is `inputTokens + cachedReadTokens + cachedWriteTokens`. Session counters, the context meter (`context_length` from `usage_update.size`), and the durable usage queue are all updated per turn.
 - **Forwarded MCP servers.** User `mcp_servers` entries from the profile `config.yaml` are attached after the `hermes-tools` bridge entry. `${VAR}` references resolve through the secret scope, OAuth-only servers without static headers are skipped, and a non-secret fingerprint decides session reuse.
