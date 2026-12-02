@@ -1,0 +1,554 @@
+"""Projection of ACP ``session/update`` notifications into Hermes turn output.
+
+``AcpTurnProjector`` is created once per ``session/prompt`` turn by
+``session_proc._drain_turn``. It fans live text and reasoning chunks out to the
+agent's stream callbacks, deduplicates ``tool_call`` / ``tool_call_update``
+notifications into a single tool card per ``toolCallId``, and accumulates the
+OpenAI-shaped transcript rows (``assistant`` / ``tool`` pairs) that ``runtime``
+splices into ``messages`` for persistence.
+
+The projector never raises into the event loop: every callback it invokes on
+the agent is guarded, and the projector is single-threaded and turn-scoped.
+Only public Hermes surfaces are used here; agent attributes are reached through
+``getattr`` / ``setattr`` so this module stays clear of private-core coupling.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from agent.redact import redact_sensitive_text
+from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
+
+__all__ = [
+    "TERMINAL_TOOL_STATUSES",
+    "TurnProjection",
+    "AcpTurnProjector",
+    "normalize_tool_name",
+    "normalize_tool_args",
+    "redact_display_args",
+    "tool_preview",
+    "extract_tool_output",
+    "touch_activity",
+]
+
+logger = logging.getLogger(__name__)
+
+TERMINAL_TOOL_STATUSES: frozenset[str] = frozenset(
+    {
+        "completed",
+        "failed",
+        "error",
+        "cancelled",
+        "canceled",
+    }
+)
+
+_ERROR_STATUSES: frozenset[str] = frozenset({"failed", "error", "cancelled", "canceled"})
+
+_MCP_PREFIXES: tuple[str, ...] = (
+    f"mcp_{HERMES_TOOLS_MCP_SERVER_NAME}_",
+    f"mcp.{HERMES_TOOLS_MCP_SERVER_NAME}.",
+    f"mcp__{HERMES_TOOLS_MCP_SERVER_NAME}__",
+)
+
+_MAX_REDACT_DEPTH = 8
+_PREVIEW_CHARS = 120
+_DISPLAY_CHARS = 4000
+_TRANSCRIPT_CHARS = 16000
+_MISSING = object()
+
+
+@dataclass
+class TurnProjection:
+    """Finalized output of one ACP ``session/prompt`` turn."""
+
+    final_response: str
+    projected_messages: list[dict[str, Any]] = field(default_factory=list)
+    tool_iterations: int = 0
+    context_used: int | None = None
+    context_window: int | None = None
+    session_title: str | None = None
+    available_commands: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class _ToolState:
+    """One in-flight tool card keyed by ACP ``toolCallId``."""
+
+    call_id: str
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+    display_args: dict[str, Any] = field(default_factory=dict)
+    title: str = ""
+    started_monotonic: float = 0.0
+    started_emitted: bool = False
+    completed_emitted: bool = False
+
+
+def touch_activity(agent: Any, label: str) -> None:
+    """Best-effort watchdog nudge; never raises and never blocks the turn."""
+    if not label:
+        return
+    fn = getattr(agent, "_touch_activity", None)
+    if not callable(fn):
+        return
+    try:
+        fn(label)
+    except Exception:  # noqa: BLE001 - a watchdog nudge must not break projection
+        logger.debug("activity touch failed for %s", label, exc_info=True)
+
+
+def normalize_tool_name(raw_name: Any, *, kind: str | None = None) -> str:
+    """Map an ACP tool name onto the Hermes-facing tool name."""
+    name = str(raw_name or "").strip()
+    for prefix in _MCP_PREFIXES:
+        if name.startswith(prefix):
+            name = name[len(prefix) :]
+            break
+    if name == "run_command":
+        return "exec_command"
+    if not name and str(kind or "").strip().lower() == "execute":
+        return "exec_command"
+    return name or "unknown"
+
+
+def normalize_tool_args(name: str, raw_input: Any, args: Any) -> dict[str, Any]:
+    """Return Hermes-shaped tool arguments from ACP ``rawInput`` / ``args``."""
+    source: dict[str, Any] | None
+    if isinstance(raw_input, dict):
+        source = raw_input
+    elif isinstance(args, dict):
+        source = args
+    else:
+        source = None
+    if source is None:
+        if raw_input is not None:
+            return {"input": raw_input}
+        if args is not None:
+            return {"arguments": args}
+        return {}
+    if name == "exec_command":
+        cmd = source.get("CommandLine")
+        if cmd in (None, ""):
+            cmd = source.get("command")
+        cwd = source.get("Cwd")
+        if cwd in (None, ""):
+            cwd = source.get("cwd")
+        if cmd not in (None, ""):
+            out: dict[str, Any] = {"command": str(cmd)}
+            if cwd not in (None, ""):
+                out["cwd"] = str(cwd)
+            return out
+    return dict(source)
+
+
+def redact_display_args(name: str, args: dict[str, Any], *, _depth: int = 0) -> dict[str, Any]:
+    """Display-safe copy of ``args`` with every nested string passed through redaction."""
+    if not isinstance(args, dict):
+        return {}
+    return {str(key): _redact_value(value, _depth) for key, value in args.items()}
+
+
+def _redact_value(value: Any, depth: int) -> Any:
+    if isinstance(value, str):
+        try:
+            return redact_sensitive_text(value, force=True)
+        except Exception:  # noqa: BLE001 - display redaction is advisory
+            logger.debug("display redaction failed", exc_info=True)
+            return value
+    if depth >= _MAX_REDACT_DEPTH:
+        return value
+    if isinstance(value, dict):
+        return {str(key): _redact_value(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item, depth + 1) for item in value]
+    return value
+
+
+def tool_preview(name: str, display_args: dict[str, Any], title: str = "") -> str | None:
+    """One-line preview for the live tool card, or ``None`` when nothing is safe to show."""
+    if name == "exec_command" and isinstance(display_args.get("command"), str) and display_args["command"].strip():
+        return display_args["command"][:_PREVIEW_CHARS]
+    if isinstance(title, str) and title.strip():
+        try:
+            return redact_sensitive_text(title.strip(), force=True)[:_PREVIEW_CHARS]
+        except Exception:  # noqa: BLE001 - display redaction is advisory
+            logger.debug("preview redaction failed", exc_info=True)
+            return title.strip()[:_PREVIEW_CHARS]
+    if isinstance(display_args, dict) and display_args:
+        try:
+            return json.dumps(display_args, ensure_ascii=False, sort_keys=True)[:_PREVIEW_CHARS]
+        except Exception:  # noqa: BLE001 - unserialisable args simply get no preview
+            logger.debug("tool preview serialisation failed", exc_info=True)
+            return None
+    return None
+
+
+def extract_tool_output(update: dict[str, Any], name: str) -> tuple[str, str, bool]:
+    """Return ``(display_result, transcript_content, is_error)`` for one terminal update."""
+    status = str(update.get("status") or "").strip().lower()
+    is_error = status in _ERROR_STATUSES
+    raw_output = update.get("rawOutput")
+    content = update.get("content")
+
+    if name == "exec_command" and isinstance(raw_output, dict):
+        out = str(raw_output.get("output") or "")
+        exit_code = raw_output.get("exit_code", raw_output.get("exitCode"))
+        has_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool)
+        if has_exit and exit_code != 0:
+            is_error = True
+        display_result = (f"[exit {exit_code}]\n{out}" if (has_exit and exit_code != 0) else out)[
+            :_DISPLAY_CHARS
+        ]
+        if has_exit:
+            try:
+                transcript_content = json.dumps(
+                    {"exit_code": exit_code, "output": out[:_TRANSCRIPT_CHARS]},
+                    ensure_ascii=False,
+                )
+            except Exception:  # noqa: BLE001 - fall back to the raw text
+                logger.debug("exec transcript serialisation failed", exc_info=True)
+                transcript_content = out[:_TRANSCRIPT_CHARS]
+        else:
+            transcript_content = out[:_TRANSCRIPT_CHARS]
+        return display_result, transcript_content, is_error
+
+    text = "\n".join(_content_segments(content))
+    if not text and raw_output is not None:
+        if isinstance(raw_output, str):
+            text = raw_output
+        else:
+            try:
+                text = json.dumps(raw_output, ensure_ascii=False, default=str)
+            except Exception:  # noqa: BLE001 - unserialisable payload, show its repr
+                logger.debug("raw output serialisation failed", exc_info=True)
+                text = str(raw_output)
+    if not text and is_error:
+        text = f"[{status}]"
+    return text[:_DISPLAY_CHARS], text[:_TRANSCRIPT_CHARS], is_error
+
+
+def _content_segments(content: Any) -> list[str]:
+    """Flatten ACP ``content`` blocks (nested, flat, plain strings) into text segments."""
+    if content is None:
+        return []
+    if isinstance(content, list):
+        return [segment for segment in (_block_text(block) for block in content) if segment]
+    if isinstance(content, str):
+        return [content] if content else []
+    text = _block_text(content)
+    return [text] if text else []
+
+
+def _block_text(block: Any) -> str | None:
+    if isinstance(block, str):
+        return block or None
+    if isinstance(block, list):
+        parts = [part for part in (_block_text(item) for item in block) if part]
+        return "\n".join(parts) if parts else None
+    if isinstance(block, dict):
+        text = block.get("text")
+        if isinstance(text, str) and text:
+            return text
+        inner = block.get("content")
+        if isinstance(inner, str):
+            return inner or None
+        if isinstance(inner, (dict, list)):
+            nested = _block_text(inner)
+            if nested:
+                return nested
+        try:
+            return json.dumps(block, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001 - unserialisable block, skip it
+            logger.debug("content block serialisation failed", exc_info=True)
+            return None
+    return None
+
+
+def _chunk_text(content: Any) -> str:
+    if isinstance(content, dict):
+        text = content.get("text")
+        return text if isinstance(text, str) else ""
+    if isinstance(content, str):
+        return content
+    return ""
+
+
+class AcpTurnProjector:
+    """Turn-scoped consumer of ACP ``session/update`` notifications."""
+
+    def __init__(self, agent: Any) -> None:
+        self._agent = agent
+        self._current_text_parts: list[str] = []
+        self._pending_reasoning_parts: list[str] = []
+        self._projected_messages: list[dict[str, Any]] = []
+        self._tools: dict[str, _ToolState] = {}
+        self._last_interim_text = ""
+        self._saw_tool_call = False
+        self._tool_iterations = 0
+        self._context_used: int | None = None
+        self._context_window: int | None = None
+        self._session_title: str | None = None
+        self._available_commands: list[dict[str, Any]] = []
+        self._synth_seq = 0
+        self._finished: TurnProjection | None = None
+
+    # -- notification entry points -------------------------------------
+
+    def on_update(self, params: Any) -> None:
+        """Handle one ``session/update`` notification payload."""
+        if not isinstance(params, dict):
+            return
+        nested = params.get("update")
+        update: dict[str, Any] = nested if isinstance(nested, dict) else params
+        session_update = update.get("sessionUpdate")
+        if session_update == "agent_message_chunk":
+            self._on_agent_message_chunk(update)
+        elif session_update == "agent_thought_chunk":
+            self._on_agent_thought_chunk(update)
+        elif session_update in ("tool_call", "tool_call_update"):
+            self._on_tool_update(update, str(session_update))
+        elif session_update == "usage_update":
+            self._on_usage_update(update)
+        elif session_update == "session_info_update":
+            self._on_session_info_update(update)
+        elif session_update == "available_commands_update":
+            self._on_available_commands_update(update)
+
+    def on_permission_request(self, params: Any) -> None:
+        """Mark the turn alive while ``agy`` waits on a permission answer."""
+        del params
+        touch_activity(self._agent, "agy acp: session/request_permission")
+
+    # -- streaming -----------------------------------------------------
+
+    def _on_agent_message_chunk(self, update: dict[str, Any]) -> None:
+        text = _chunk_text(update.get("content"))
+        if not text:
+            return
+        touch_activity(self._agent, "agy acp: agent_message_chunk")
+        self._current_text_parts.append(text)
+        fire = getattr(self._agent, "_fire_stream_delta", None)
+        if callable(fire):
+            self._call(fire, text)
+            return
+        if getattr(self._agent, "_hold_stream", False) is True:
+            return
+        delta_callback = getattr(self._agent, "stream_delta_callback", None)
+        if callable(delta_callback):
+            self._call(delta_callback, text)
+        stream_callback = getattr(self._agent, "stream_callback", None)
+        if callable(stream_callback) and stream_callback is not delta_callback:
+            self._call(stream_callback, text)
+
+    def _on_agent_thought_chunk(self, update: dict[str, Any]) -> None:
+        text = _chunk_text(update.get("content"))
+        if not text:
+            return
+        touch_activity(self._agent, "agy acp: agent_thought_chunk")
+        self._pending_reasoning_parts.append(text)
+        fire = getattr(self._agent, "_fire_reasoning_delta", None)
+        if callable(fire):
+            self._call(fire, text)
+            return
+        reasoning_callback = getattr(self._agent, "reasoning_callback", None)
+        if callable(reasoning_callback):
+            self._call(reasoning_callback, text)
+
+    # -- tool cards ----------------------------------------------------
+
+    def _on_tool_update(self, update: dict[str, Any], session_update: str) -> None:
+        touch_activity(self._agent, f"agy acp: {session_update}")
+
+        call_id = str(update.get("toolCallId") or update.get("id") or "").strip()
+        if not call_id:
+            call_id = f"agy_tool_{self._next_synth_id()}"
+        status = str(update.get("status") or "").strip().lower()
+        name = normalize_tool_name(update.get("name"), kind=update.get("kind"))
+        args = normalize_tool_args(name, update.get("rawInput"), update.get("args"))
+        raw_title = update.get("title")
+        title = raw_title if isinstance(raw_title, str) else ""
+
+        active = self._tools.get(call_id)
+        if active is None:
+            self._flush_interim_text()
+            active = _ToolState(
+                call_id=call_id,
+                name=name,
+                args=args,
+                started_monotonic=time.monotonic(),
+                started_emitted=True,
+            )
+            self._tools[call_id] = active
+            self._saw_tool_call = True
+            active.display_args = redact_display_args(name, args)
+            preview = tool_preview(name, active.display_args, title)
+            self._emit("tool_progress_callback", "tool.started", name, preview, active.display_args)
+            self._emit("tool_start_callback", call_id, name, active.display_args)
+        else:
+            if not active.args and args:
+                active.args = args
+                active.display_args = redact_display_args(active.name, args)
+        if not active.title and title:
+            active.title = title
+
+        if status in TERMINAL_TOOL_STATUSES and not active.completed_emitted:
+            self._complete_tool(active, update)
+
+    def _complete_tool(self, active: _ToolState, update: dict[str, Any]) -> None:
+        active.completed_emitted = True
+        duration_ms = update.get("durationMs")
+        if isinstance(duration_ms, (int, float)) and duration_ms >= 0:
+            duration = duration_ms / 1000.0
+        else:
+            duration = max(0.0, time.monotonic() - active.started_monotonic)
+        display_result, transcript_content, is_error = extract_tool_output(update, active.name)
+        self._emit(
+            "tool_progress_callback",
+            "tool.completed",
+            active.name,
+            None,
+            None,
+            duration=duration,
+            is_error=is_error,
+            result=display_result,
+        )
+        self._emit("tool_complete_callback", active.call_id, active.name, active.display_args, display_result)
+
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": active.call_id,
+                    "type": "function",
+                    "function": {
+                        "name": active.name,
+                        "arguments": json.dumps(active.args, ensure_ascii=False, sort_keys=True),
+                    },
+                }
+            ],
+        }
+        reasoning = self._take_reasoning()
+        if reasoning:
+            assistant_msg["reasoning"] = reasoning
+        tool_msg: dict[str, Any] = {
+            "role": "tool",
+            "tool_call_id": active.call_id,
+            "content": transcript_content,
+        }
+        self._projected_messages.append(assistant_msg)
+        self._projected_messages.append(tool_msg)
+        self._tool_iterations += 1
+
+    # -- metadata ------------------------------------------------------
+
+    def _on_usage_update(self, update: dict[str, Any]) -> None:
+        used = update.get("used")
+        if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+            self._context_used = used
+        size = update.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+            self._context_window = size
+
+    def _on_session_info_update(self, update: dict[str, Any]) -> None:
+        title = update.get("title")
+        if isinstance(title, str) and title.strip():
+            self._session_title = title.strip()
+
+    def _on_available_commands_update(self, update: dict[str, Any]) -> None:
+        commands = update.get("availableCommands")
+        if isinstance(commands, list):
+            self._available_commands = [dict(command) for command in commands if isinstance(command, dict)]
+
+    # -- turn completion -----------------------------------------------
+
+    def finish(self, *, interrupted: bool = False) -> TurnProjection:
+        """Consume the trailing text buffer and build the turn's projection."""
+        del interrupted  # carried for signature parity; the drain loop owns stop_reason
+        if self._finished is not None:
+            return self._finished
+
+        trailing = "".join(self._current_text_parts)
+        self._current_text_parts.clear()
+        reasoning = self._take_reasoning()
+
+        if trailing:
+            self._append_assistant(trailing, reasoning)
+            final_response = trailing
+        elif self._saw_tool_call:
+            final_response = self._last_interim_text
+            if not self._projected_messages or self._projected_messages[-1].get("role") != "assistant":
+                self._append_assistant(final_response, reasoning)
+        else:
+            final_response = ""
+            self._append_assistant("", reasoning)
+
+        self._finished = TurnProjection(
+            final_response=final_response,
+            projected_messages=list(self._projected_messages),
+            tool_iterations=self._tool_iterations,
+            context_used=self._context_used,
+            context_window=self._context_window,
+            session_title=self._session_title,
+            available_commands=list(self._available_commands),
+        )
+        return self._finished
+
+    # -- internals -----------------------------------------------------
+
+    def _append_assistant(self, content: str, reasoning: str) -> None:
+        row: dict[str, Any] = {"role": "assistant", "content": content}
+        if reasoning:
+            row["reasoning"] = reasoning
+        self._projected_messages.append(row)
+
+    def _flush_interim_text(self) -> None:
+        """Move already-streamed commentary into its own row before a tool card."""
+        if not self._current_text_parts:
+            return
+        interim = "".join(self._current_text_parts)
+        self._current_text_parts.clear()
+        reasoning = self._take_reasoning()
+        self._append_assistant(interim, reasoning)
+        self._last_interim_text = interim
+        if interim.strip() and getattr(self._agent, "show_commentary", True):
+            emit_fn = getattr(self._agent, "_emit_interim_assistant_message", None)
+            if callable(emit_fn):
+                self._call(emit_fn, {"role": "assistant", "content": interim})
+        if getattr(self._agent, "_current_streamed_assistant_text", _MISSING) is not _MISSING:
+            try:
+                setattr(self._agent, "_current_streamed_assistant_text", "")
+            except Exception:  # noqa: BLE001 - a read-only attribute must not break projection
+                logger.debug("streamed text reset failed", exc_info=True)
+
+    def _take_reasoning(self) -> str:
+        if not self._pending_reasoning_parts:
+            return ""
+        reasoning = "".join(self._pending_reasoning_parts)
+        self._pending_reasoning_parts.clear()
+        return reasoning
+
+    def _next_synth_id(self) -> int:
+        self._synth_seq += 1
+        return self._synth_seq
+
+    def _emit(self, callback_name: str, *args: Any, **kwargs: Any) -> None:
+        callback = getattr(self._agent, callback_name, None)
+        if not callable(callback):
+            return
+        try:
+            callback(*args, **kwargs)
+        except Exception:  # noqa: BLE001 - UI callbacks must never crash projection
+            logger.debug("%s failed", callback_name, exc_info=True)
+
+    def _call(self, fn: Any, *args: Any) -> None:
+        try:
+            fn(*args)
+        except Exception:  # noqa: BLE001 - stream callbacks must never crash projection
+            logger.debug("stream callback failed", exc_info=True)
