@@ -24,10 +24,18 @@ from hermes_constants import get_hermes_home
 __all__ = [
     "MAX_TRACKED_FOLDERS",
     "additional_directories",
+    "attachment_cache_directories",
     "dirs_fingerprint",
     "is_within_root",
     "normalize_strict_abs_path",
 ]
+
+_CACHE_PARTS = (
+    ("cache", "documents", "native-inputs"),
+    ("cache", "images"),
+    ("cache", "audio"),
+    ("cache", "videos"),
+)
 
 MAX_TRACKED_FOLDERS = 128
 _SNAPSHOT_ATTEMPTS = 3
@@ -94,6 +102,62 @@ def dirs_fingerprint(dirs: Sequence[str]) -> str:
         except OSError:
             parts.append(item)
     return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def attachment_cache_directories(hermes_home: str | None = None) -> list[str]:
+    """Existing inbound cache directories under the Hermes home.
+
+    Only the four inbound folders qualify, and only when every component from
+    the home through that folder is a real directory. A symlink on the chain
+    is skipped. The home directory and ``cache`` itself are never returned.
+    """
+    try:
+        raw_home = hermes_home if isinstance(hermes_home, str) and hermes_home.strip() else get_hermes_home()
+    except OSError:
+        return []
+    home = normalize_strict_abs_path(str(raw_home) if raw_home is not None else None)
+    if not home or not _is_real_dir(home):
+        return []
+    try:
+        real_home = os.path.realpath(home)
+    except OSError:
+        return []
+    if not real_home:
+        return []
+    selected: list[str] = []
+    for parts in _CACHE_PARTS:
+        path = home
+        rejected = False
+        for part in parts:
+            path = os.path.join(path, part)
+            if not _is_real_dir(path):
+                rejected = True
+                break
+        if rejected:
+            continue
+        try:
+            resolved = os.path.realpath(path)
+        except OSError:
+            continue
+        if not resolved or resolved == real_home or not is_within_root(resolved, real_home):
+            continue
+        try:
+            cache_real = os.path.realpath(os.path.join(home, "cache"))
+        except OSError:
+            cache_real = ""
+        if cache_real and resolved == cache_real:
+            continue
+        if resolved not in selected:
+            selected.append(resolved)
+    return selected
+
+
+def _is_real_dir(path: str) -> bool:
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
 
 
 def additional_directories(cwd: str) -> list[str]:

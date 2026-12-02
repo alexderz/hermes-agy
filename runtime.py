@@ -7,6 +7,7 @@ requeues it; this module does not send ``session/steer``.
 
 from __future__ import annotations
 
+import logging
 from contextlib import suppress
 from typing import Any
 
@@ -48,6 +49,11 @@ except ImportError:
     from history_seed import seed_turn
 
 try:
+    from .prompt_blocks import apply_history_seed, build_acp_prompt
+except ImportError:
+    from prompt_blocks import apply_history_seed, build_acp_prompt
+
+try:
     from .mcp_attach import attachment_secrets
 except ImportError:
     from mcp_attach import attachment_secrets
@@ -72,6 +78,8 @@ except ImportError:
     )
 
 __all__ = ["close_session", "requeued_steers", "run_turn"]
+
+logger = logging.getLogger(__name__)
 
 _STEER_LIMIT = 32
 requeued_steers: list[str] = []
@@ -118,14 +126,15 @@ def run_turn(
     try:
         model = getattr(agent, "model", None)
         ensured = ensure(agent, model=model)
-        prompt_text = user_message if isinstance(user_message, str) else str(user_message or "")
+        plain, blocks = build_acp_prompt(user_message)
         if ensured.is_new_session:
             secrets = attachment_secrets(ensured.proc.attachment or {})
-            seed = seed_turn(prompt_text, list(copied), extra_secrets=secrets)
+            seed = seed_turn(plain, list(copied), extra_secrets=secrets)
             if seed:
-                prompt_text = seed + "\n\n" + prompt_text
-        outcome = prompt(agent, ensured.proc, prompt_text, timeout=PROMPT_TIMEOUT)
-        return _success(copied, outcome)
+                blocks = apply_history_seed(blocks, seed)
+        outcome = prompt(agent, ensured.proc, blocks, timeout=PROMPT_TIMEOUT)
+        live = messages if isinstance(messages, list) else copied
+        return _success(live, outcome, agent)
     except Exception as exc:
         return _failure(exc, copied)
     finally:
@@ -151,7 +160,7 @@ def _remember_steer(text: str) -> None:
         del requeued_steers[:extra]
 
 
-def _success(messages: list, outcome: dict) -> dict:
+def _success(messages: list, outcome: dict, agent: Any = None) -> dict:
     text = outcome.get("final_response") if isinstance(outcome, dict) else ""
     if not isinstance(text, str):
         text = "" if text is None else str(text)
@@ -160,18 +169,42 @@ def _success(messages: list, outcome: dict) -> dict:
         (isinstance(outcome, dict) and outcome.get("interrupted"))
         or stop_reason == "cancelled"
     )
-    messages_out = list(messages)
+    completed = not interrupted
+    if isinstance(messages, list):
+        messages_out = messages
+    else:
+        messages_out = [] if messages is None else list(messages)
     messages_out.append({"role": "assistant", "content": text})
-    result = {
+    result: dict[str, Any] = {
         "final_response": text,
         "messages": messages_out,
         "api_calls": 1,
         "interrupted": interrupted,
+        "completed": completed,
+        "partial": not completed,
+        "error": None,
     }
     usage = _map_usage(outcome.get("usage") if isinstance(outcome, dict) else None)
     if usage is not None:
         result["usage"] = usage
+    if _persist_turn(agent, messages_out):
+        result["agent_persisted"] = True
     return result
+
+
+def _persist_turn(agent: Any, messages_out: list) -> bool:
+    if agent is None or getattr(agent, "_session_db", None) is None:
+        return False
+    if getattr(agent, "_persist_disabled", False):
+        return False
+    flush_fn = getattr(agent, "_flush_messages_to_session_db", None)
+    if not callable(flush_fn):
+        return False
+    try:
+        return bool(flush_fn(messages_out))
+    except Exception:
+        logger.debug("session message flush failed", exc_info=True)
+        return False
 
 
 def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
@@ -185,6 +218,8 @@ def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
         "error": f"caller_kind_refused:{kind}",
         "api_calls": 0,
         "interrupted": False,
+        "completed": False,
+        "partial": True,
     }
 
 
@@ -225,6 +260,8 @@ def _fail(error: str, messages: list, *, api_calls: int, final_response: str = "
         "error": error,
         "api_calls": api_calls,
         "interrupted": False,
+        "completed": False,
+        "partial": True,
     }
 
 

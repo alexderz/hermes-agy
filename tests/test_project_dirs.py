@@ -15,6 +15,7 @@ from fakes import write_projects_db
 from project_dirs import (
     MAX_TRACKED_FOLDERS,
     additional_directories,
+    attachment_cache_directories,
     dirs_fingerprint,
     is_within_root,
     normalize_strict_abs_path,
@@ -473,3 +474,32 @@ def test_three_signature_mismatches_return_empty(monkeypatch, tmp_path: Path) ->
     monkeypatch.setattr(project_dirs.shutil, "copyfileobj", _tamper)
     assert additional_directories(str(work)) == []
     assert calls["n"] == 3
+
+
+def test_attachment_cache_directories_keep_only_real_inbound_dirs(tmp_path: Path) -> None:
+    home = tmp_path / "hh"
+    native = home / "cache" / "documents" / "native-inputs"
+    images = home / "cache" / "images"
+    audio = home / "cache" / "audio"
+    videos = home / "cache" / "videos"
+    for path in (native, images, audio, videos):
+        path.mkdir(parents=True)
+    (home / "cache" / "image_cache").mkdir()
+    found = attachment_cache_directories(str(home))
+    assert found == [os.path.realpath(str(path)) for path in (native, images, audio, videos)]
+    assert os.path.realpath(str(home)) not in found
+    assert os.path.realpath(str(home / "cache")) not in found
+    assert attachment_cache_directories(str(tmp_path / "missing")) == []
+
+    linked_home = tmp_path / "linked-home"
+    linked_home.mkdir()
+    cache = linked_home / "cache"
+    cache.symlink_to(home / "cache")
+    assert attachment_cache_directories(str(linked_home)) == []
+
+    escaped = tmp_path / "escaped-images"
+    escaped.mkdir()
+    leaf_home = tmp_path / "leaf-home"
+    (leaf_home / "cache").mkdir(parents=True)
+    (leaf_home / "cache" / "images").symlink_to(escaped)
+    assert attachment_cache_directories(str(leaf_home)) == []

@@ -76,9 +76,19 @@ except ImportError:
     from model_catalog import child_env
 
 try:
-    from .project_dirs import additional_directories, dirs_fingerprint
+    from .project_dirs import (
+        additional_directories,
+        attachment_cache_directories,
+        dirs_fingerprint,
+        is_within_root,
+    )
 except ImportError:
-    from project_dirs import additional_directories, dirs_fingerprint
+    from project_dirs import (
+        additional_directories,
+        attachment_cache_directories,
+        dirs_fingerprint,
+        is_within_root,
+    )
 
 __all__ = [
     "EnsureResult",
@@ -104,7 +114,8 @@ SESSION_NEW_TIMEOUT = 45.0
 RESUME_TIMEOUT = 40.0
 LOAD_TIMEOUT = 40.0
 SET_MODEL_TIMEOUT = 30.0
-PROMPT_TIMEOUT = 120.0
+PROMPT_TIMEOUT = 300.0
+PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 
 _GUARD = threading.Lock()
@@ -158,10 +169,41 @@ class EnsureResult:
     is_new_session: bool
 
 
+def _realpath(path: str) -> str:
+    try:
+        return os.path.realpath(path)
+    except OSError:
+        return ""
+
+
+def _merged_extra_dirs(cwd: str) -> list[str]:
+    """Project siblings plus inbound cache dirs, without cwd or its ancestors."""
+    cwd_forms: list[str] = []
+    if isinstance(cwd, str) and cwd:
+        cwd_forms.append(os.path.normpath(cwd))
+        resolved_cwd = _realpath(cwd)
+        if resolved_cwd and resolved_cwd not in cwd_forms:
+            cwd_forms.append(resolved_cwd)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for bucket in (additional_directories(cwd), attachment_cache_directories()):
+        for item in bucket:
+            if not isinstance(item, str) or not item:
+                continue
+            resolved = _realpath(item)
+            if not resolved or resolved in seen:
+                continue
+            if any(resolved == form or is_within_root(form, resolved) for form in cwd_forms):
+                continue
+            seen.add(resolved)
+            merged.append(item)
+    return merged
+
+
 def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) -> EnsureResult:
     """Reuse a matching live child or start one, then bind the ACP session."""
     cwd = _session_cwd()
-    extra_dirs = list(additional_directories(cwd))
+    extra_dirs = _merged_extra_dirs(cwd)
     fingerprint = dirs_fingerprint(extra_dirs)
     if model is None:
         model = getattr(agent, "model", None)
@@ -185,7 +227,13 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
         return _start(agent, key, cwd, extra_dirs, fingerprint, agy_bin, model_id)
 
 
-def prompt(agent: Any, proc: Proc, prompt_text: str, *, timeout: float | None = None) -> dict:
+def prompt(
+    agent: Any,
+    proc: Proc,
+    prompt_text: str | list,
+    *,
+    timeout: float | None = None,
+) -> dict:
     """Send ``session/prompt`` and drain events without holding the session lock.
 
     Permission workers are started on this thread, each wrapped by a fresh
@@ -207,7 +255,7 @@ def prompt(agent: Any, proc: Proc, prompt_text: str, *, timeout: float | None = 
             "session/prompt",
             {
                 "sessionId": acp_session_id,
-                "prompt": [{"type": "text", "text": prompt_text}],
+                "prompt": _prompt_blocks(prompt_text),
             },
         )
         return _drain_turn(agent, proc, client, turn_queue, float(timeout))
@@ -296,7 +344,7 @@ def _start(
     try:
         att = attachment(agent, add_dirs=extra_dirs)
         popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
-        client = AcpClient(popen.stdin, popen.stdout, version="0.1.1")
+        client = AcpClient(popen.stdin, popen.stdout, version="0.1.2")
         warn_queue: queue.Queue = queue.Queue()
         client.register_queue(warn_queue)
         proc = Proc(
@@ -505,6 +553,29 @@ def _raise_dead(proc: Proc) -> None:
     raise AgyExitedError(_exit_code(proc))
 
 
+def _activity_bounds(timeout: float) -> tuple[float, float]:
+    """Return ``(idle, hard)`` deadlines for one prompt wait.
+
+    Callers that pass a short timeout, including the hang tests, keep that
+    idle exactly. A timeout of at least 10 seconds uses the 1800s ceiling
+    when it is longer than the idle window.
+    """
+    idle = float(timeout)
+    if idle < 10.0:
+        hard = max(idle * 4.0, idle)
+    else:
+        hard = max(idle, PROMPT_MAX_TIMEOUT)
+    return idle, hard
+
+
+def _prompt_blocks(prompt_text: Any) -> list:
+    if isinstance(prompt_text, str):
+        return [{"type": "text", "text": prompt_text}]
+    if isinstance(prompt_text, list):
+        return prompt_text
+    return [{"type": "text", "text": "" if prompt_text is None else str(prompt_text)}]
+
+
 def _drain_turn(
     agent: Any,
     proc: Proc,
@@ -514,31 +585,33 @@ def _drain_turn(
 ) -> dict:
     import time
 
-    deadline = time.monotonic() + timeout
+    idle, hard = _activity_bounds(timeout)
+    started = time.monotonic()
+    hard_deadline = started + hard
+    idle_deadline = min(started + idle, hard_deadline)
     parts: list[str] = []
+
+    def _expired() -> None:
+        if _alive(proc):
+            _abandon_live_prompt(proc)
+            raise AgyPromptTimeoutError()
+        try:
+            client.fail_unclaimed("cancelled")
+        except Exception:
+            logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
+        _raise_dead(proc)
+
     while True:
-        remaining = deadline - time.monotonic()
+        remaining = idle_deadline - time.monotonic()
         if remaining <= 0:
-            if _alive(proc):
-                _abandon_live_prompt(proc)
-                raise AgyPromptTimeoutError()
-            try:
-                client.fail_unclaimed("cancelled")
-            except Exception:
-                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
-            _raise_dead(proc)
+            _expired()
         try:
             event = turn_queue.get(timeout=remaining)
         except queue.Empty:
-            if _alive(proc):
-                _abandon_live_prompt(proc)
-                raise AgyPromptTimeoutError()
-            try:
-                client.fail_unclaimed("cancelled")
-            except Exception:
-                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
-            _raise_dead(proc)
+            _expired()
         kind = event[0] if event else ""
+        if kind in {"permission", "update"}:
+            idle_deadline = min(time.monotonic() + idle, hard_deadline)
         if kind == "permission":
             _req_id, params = event[1], event[2]
             worker = propagate_context_to_thread(_handle_permission)
@@ -552,7 +625,13 @@ def _drain_turn(
         if kind == "update":
             params = event[1] if len(event) > 1 else {}
             _note_update(proc, params)
-            parts.append(_chunk_text(params))
+            delta = _chunk_text(params)
+            if delta:
+                parts.append(delta)
+                _emit_callback(agent, "stream_callback", delta)
+            thought = _thought_text(params)
+            if thought:
+                _emit_callback(agent, "reasoning_callback", thought)
             continue
         if kind == "done":
             result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
@@ -702,12 +781,26 @@ def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:
             _note_update(proc, event[1] if len(event) > 1 else {})
 
 
-def _chunk_text(params: Any) -> str:
+def _emit_callback(agent: Any, name: str, delta: str) -> None:
+    if not delta:
+        return
+    callback = getattr(agent, name, None)
+    if not callable(callback):
+        return
+    try:
+        callback(delta)
+    except Exception:
+        logger.debug("%s failed", name, exc_info=True)
+
+
+def _update_dict(params: Any) -> dict:
     update = params.get("update") if isinstance(params, dict) else None
-    if not isinstance(update, dict):
-        update = params if isinstance(params, dict) else {}
-    if update.get("sessionUpdate") != "agent_message_chunk":
-        return ""
+    if isinstance(update, dict):
+        return update
+    return params if isinstance(params, dict) else {}
+
+
+def _content_text(update: dict) -> str:
     content = update.get("content")
     if isinstance(content, dict):
         text = content.get("text")
@@ -715,6 +808,20 @@ def _chunk_text(params: Any) -> str:
     if isinstance(content, str):
         return content
     return ""
+
+
+def _chunk_text(params: Any) -> str:
+    update = _update_dict(params)
+    if update.get("sessionUpdate") != "agent_message_chunk":
+        return ""
+    return _content_text(update)
+
+
+def _thought_text(params: Any) -> str:
+    update = _update_dict(params)
+    if update.get("sessionUpdate") != "agent_thought_chunk":
+        return ""
+    return _content_text(update)
 
 
 def _session_id_of(result: dict, fallback: str) -> str:

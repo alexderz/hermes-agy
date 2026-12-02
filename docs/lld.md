@@ -144,7 +144,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.1.1"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.1.2"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -154,7 +154,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/set_model` `{sessionId, modelId}` success is `{}`. On a JSON-RPC error while the process is alive, `session/set_config_option` sets `model` to the family and `thought_level` to `low|medium|high|xhigh` when the catalog id had a suffix.
 
-`session/prompt` uses `prompt: [{type: "text", text}]`. Result `{stopReason, usage}` with `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`. Observed stop reasons: `end_turn`, `cancelled`.
+`session/prompt` accepts a string, wrapped as one text block, or a list of ACP blocks (`text`, `image`, `resource`, `resource_link`). Result `{stopReason, usage}` with `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`. Observed stop reasons: `end_turn`, `cancelled`. Message chunks are forwarded to `stream_callback`. Thought chunks are forwarded to `reasoning_callback` and are left out of `final_response`.
 
 `session/cancel` is a notification `{sessionId}`. `session/steer` is not sent (`-32601`).
 
@@ -162,7 +162,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/request_permission` params: `sessionId`, `toolCall` (`name`, `kind`, `title`, `args`, `rawInput`, `status`, `toolCallId`), `options` of `{optionId, name, kind}`. Trial options: `allow`/`allow_once` and `deny`/`reject_once`. Native shell is `run_command`, `kind: "execute"`, with `CommandLine`. MCP tools are `kind: "other"` and names `mcp_hermes-tools_*`. `agy` may add `toolSummary`. The Hermes MCP server tolerates it. This plugin does not use `title` or `toolSummary` as the approval reason.
 
-Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s, prompt 120s. Reader is unbuffered.
+Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s. Prompt idle is 300s and resets on each `session/update` or permission request. The hard ceiling is 1800s. A caller timeout under 10s keeps that idle value so tests still observe it. Reader is unbuffered.
 
 **Permission id lock (one mutex).** `acp_client` holds one `threading.Lock` over `_claimed_permission_ids: set` and `_stdin_open: bool`. Shared by the stdout reader, permission workers, `session/cancel`, process EOF, and `close_session`.
 
@@ -370,9 +370,12 @@ Success return:
 ```python
 {
   "final_response": "<assembled agent_message_chunk text>",
-  "messages": messages_out,   # shallow copy plus one assistant row
+  "messages": messages_out,   # caller's list, assistant row appended in place
   "api_calls": 1,
   "interrupted": result.stop_reason == "cancelled" or interrupt_flag,
+  "completed": not interrupted,
+  "partial": interrupted,
+  "error": None,
   "usage": {
     "input_tokens": ...,
     "output_tokens": ...,
@@ -384,7 +387,7 @@ Success return:
 }
 ```
 
-`error` is omitted on success, cancel, and permission deny. `should_review_memory` and `effective_task_id` are accepted and ignored.
+`error` is `None` on success, cancel, and permission deny. `completed` is true unless the turn was interrupted, and `partial` is the opposite. The assistant row is appended to the caller's list. When the agent has a session database and persistence is enabled, that list is flushed and `agent_persisted` is true. `should_review_memory` and `effective_task_id` are accepted and ignored.
 
 **Error table.** Fallback only when `error` is one of `_RATE_LIMIT_REASONS`: `rate_limit`, `billing`, `upstream_rate_limit`. `overloaded` classifies as a transport reason and does not activate fallback unless the error text itself classifies as one of those three. Do not put `overloaded` in the fallback column.
 
@@ -396,12 +399,12 @@ Success return:
 | JSON-RPC `-32602` / `-32601` on a method we sent | `acp_rejected:<method>` | false | 0 | no |
 | Process exit before a prompt result | `agy_exited:<code>` | false | 0 | no |
 | Prompt timeout, process alive | `agy_prompt_timeout` | false | 1 | no |
-| `stopReason: cancelled` | omitted | true | 1 | no |
-| Permission deny (`end_turn`) | omitted | false | 1 | no |
+| `stopReason: cancelled` | `null` | true | 1 | no |
+| Permission deny (`end_turn`) | `null` | false | 1 | no |
 | Text that `classify_api_error` maps to `rate_limit`, `billing`, or `upstream_rate_limit` | that reason, unchanged | false | 1 | yes |
 | `overloaded` or other transport text that is not one of those three | the transport reason, unchanged | false | 1 | no |
-| MCP preload `context deadline exceeded` | omitted (warning only) | false | 1 if the prompt returned | no |
-| Tool-body error inside a completed MCP call | omitted | false | 1 | no |
+| MCP preload `context deadline exceeded` | `null` (warning only) | false | 1 if the prompt returned | no |
+| Tool-body error inside a completed MCP call | `null` | false | 1 | no |
 
 Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `billing`, or `overloaded`.
 
@@ -412,7 +415,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.1.1"
+version: "0.1.2"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -426,7 +429,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.1.1"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.1.2"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

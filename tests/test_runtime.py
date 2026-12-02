@@ -95,6 +95,8 @@ def test_refusal_returns_before_spawn(monkeypatch) -> None:
     assert result["interrupted"] is False
     assert result["messages"] == messages
     assert result["messages"] is not messages
+    assert result["completed"] is False
+    assert result["partial"] is True
     assert "assistant" not in {row.get("role") for row in result["messages"]}
     _clean(result["final_response"])
     assert "cron" in result["final_response"]
@@ -123,26 +125,26 @@ def test_ephemeral_turns_reap_and_persistent_turns_stay(monkeypatch) -> None:
 
     oneshot = Agent(session_id="sess-once-reap")
     oneshot._oneshot_session = True
-    assert "error" not in once(oneshot)
+    assert once(oneshot)["error"] is None
     assert closed == [oneshot]
 
     fork = Agent(session_id="sess-fork-reap")
     fork._persist_disabled = True
-    assert "error" not in once(fork)
+    assert once(fork)["error"] is None
     assert closed == [fork]
 
     blank = Agent(session_id="  ")
-    assert "error" not in once(blank)
+    assert once(blank)["error"] is None
     assert closed == [blank]
 
     with finite_turn_scope(True):
         finite = Agent(session_id="sess-finite-reap")
-        assert "error" not in once(finite)
+        assert once(finite)["error"] is None
         assert closed == [finite]
 
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
     queried = Agent(session_id="sess-query-reap")
-    assert "error" not in once(queried)
+    assert once(queried)["error"] is None
     assert closed == [queried]
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
 
@@ -169,7 +171,7 @@ def test_ephemeral_turns_reap_and_persistent_turns_stay(monkeypatch) -> None:
     masked = Agent(platform="cron", session_id="sess-mask")
     masked_result = once(masked)
     assert masked_result["final_response"] == "ok"
-    assert "error" not in masked_result
+    assert masked_result["error"] is None
     assert closed == [masked]
 
 
@@ -201,13 +203,16 @@ def test_success_copies_messages_and_maps_usage(monkeypatch) -> None:
         should_review_memory=True,
         turn_id="t",
     )
-    assert "error" not in result
+    assert result["error"] is None
+    assert result["completed"] is True
+    assert result["partial"] is False
     assert result["final_response"] == "answer"
     assert result["api_calls"] == 1
     assert result["interrupted"] is False
-    assert messages == [{"role": "user", "content": "q"}]
-    assert result["messages"][0] is messages[0]
-    assert result["messages"][1] == {"role": "assistant", "content": "answer"}
+    assert result["messages"] is messages
+    assert messages[0] == {"role": "user", "content": "q"}
+    assert messages[1] == {"role": "assistant", "content": "answer"}
+    assert "agent_persisted" not in result
     assert result["usage"] == {
         "input_tokens": 2,
         "output_tokens": 0,
@@ -223,7 +228,7 @@ def test_usage_omitted_when_absent(monkeypatch) -> None:
     _passthrough(monkeypatch)
     result = runtime.run_turn(Agent(), user_message="hi", messages=())
     assert "usage" not in result
-    assert "error" not in result
+    assert result["error"] is None
 
 
 def test_cancel_and_end_turn(monkeypatch) -> None:
@@ -234,7 +239,9 @@ def test_cancel_and_end_turn(monkeypatch) -> None:
     result = runtime.run_turn(Agent(), user_message="hi")
     assert result["interrupted"] is True
     assert result["api_calls"] == 1
-    assert "error" not in result
+    assert result["error"] is None
+    assert result["completed"] is False
+    assert result["partial"] is True
 
     def ended(*_args, **_kwargs):
         return {"final_response": "nope", "stop_reason": "end_turn", "interrupted": False}
@@ -243,7 +250,9 @@ def test_cancel_and_end_turn(monkeypatch) -> None:
     denied = runtime.run_turn(Agent(), user_message="hi")
     assert denied["interrupted"] is False
     assert denied["api_calls"] == 1
-    assert "error" not in denied
+    assert denied["error"] is None
+    assert denied["completed"] is True
+    assert denied["partial"] is False
 
 
 @pytest.mark.parametrize(
@@ -271,10 +280,13 @@ def test_error_table(monkeypatch, exc: BaseException, error: str, api_calls: int
     messages = [{"role": "user", "content": "q"}]
     result = runtime.run_turn(Agent(), user_message="hi", messages=messages)
     assert result["error"] == error
+    assert result["completed"] is False
+    assert result["partial"] is True
     assert result["api_calls"] == api_calls
     assert result["interrupted"] is False
     assert messages == [{"role": "user", "content": "q"}]
     assert result["messages"] == messages
+    assert result["messages"] is not messages
     if error == "auth_required":
         _clean(result["final_response"])
         assert result["final_response"] == str(AuthRequiredError())
@@ -358,11 +370,13 @@ def test_seed_joins_only_for_a_new_session(monkeypatch) -> None:
     prior = [{"role": "user", "content": "earlier"}]
     runtime.run_turn(Agent(), user_message="hello", messages=prior)
     assert seen["secrets"] == ("sock-1", "boot-1")
-    assert seen["seed_messages"] == prior
-    assert seen["prompt"] == "SEED\n\nhello"
-    assert "_meta" not in seen["prompt"]
-    assert "systemPrompt" not in seen["prompt"]
+    assert seen["seed_message"] == "hello"
+    assert seen["seed_messages"] == [{"role": "user", "content": "earlier"}]
+    assert seen["prompt"] == [{"type": "text", "text": "SEED\n\nhello"}]
+    assert "_meta" not in seen["prompt"][0]["text"]
+    assert "systemPrompt" not in seen["prompt"][0]["text"]
     assert seen["timeout"] == runtime.PROMPT_TIMEOUT
+    assert prior[-1] == {"role": "assistant", "content": "answer"}
 
     def no_seed(*_args, **_kwargs):
         raise AssertionError("seeded a resumed session")
@@ -375,8 +389,10 @@ def test_seed_joins_only_for_a_new_session(monkeypatch) -> None:
         return {"final_response": "answer", "stop_reason": "end_turn", "interrupted": False}
 
     monkeypatch.setattr(runtime, "prompt", resumed)
-    runtime.run_turn(Agent(), user_message="hello", messages=prior)
-    assert seen["resumed"] == "hello"
+    resumed_messages = [{"role": "user", "content": "earlier"}]
+    runtime.run_turn(Agent(), user_message="hello", messages=resumed_messages)
+    assert seen["resumed"] == [{"type": "text", "text": "hello"}]
+    assert resumed_messages[-1] == {"role": "assistant", "content": "answer"}
 
 
 def test_close_session_delegates(monkeypatch) -> None:
@@ -522,3 +538,62 @@ def test_real_fallback_matrix(monkeypatch) -> None:
 def test_transport_signal_is_the_session_type() -> None:
     assert ProcTransport.__module__.endswith("session_proc")
     assert runtime.run_turn.__globals__["TransportSignal"] is ProcTransport
+
+
+def test_success_flushes_when_the_session_db_accepts(monkeypatch) -> None:
+    flushed: dict = {}
+
+    def flush(messages):
+        flushed["messages"] = messages
+        return True
+
+    def boom(_messages):
+        raise RuntimeError("db down")
+
+    _passthrough(monkeypatch)
+    agent = Agent()
+    agent._session_db = object()
+    agent._flush_messages_to_session_db = flush
+    messages = [{"role": "user", "content": "q"}]
+    result = runtime.run_turn(agent, user_message="hi", messages=messages)
+    assert result["agent_persisted"] is True
+    assert result["completed"] is True
+    assert flushed["messages"] is messages
+    assert messages[-1]["role"] == "assistant"
+
+    skipped = Agent()
+    skipped._session_db = object()
+    skipped._persist_disabled = True
+    skipped._flush_messages_to_session_db = flush
+    flushed.clear()
+    quiet = runtime.run_turn(skipped, user_message="hi", messages=[{"role": "user", "content": "q"}])
+    assert "agent_persisted" not in quiet
+    assert flushed == {}
+
+    broken = Agent()
+    broken._session_db = object()
+    broken._flush_messages_to_session_db = boom
+    survived = runtime.run_turn(broken, user_message="hi", messages=[{"role": "user", "content": "q"}])
+    assert survived["error"] is None
+    assert survived["completed"] is True
+    assert "agent_persisted" not in survived
+
+
+def test_native_image_routing_uses_model_capabilities() -> None:
+    import time
+
+    import agent.models_dev as models_dev
+    from agent.image_routing import decide_image_input_mode
+
+    saved_cache = models_dev._models_dev_cache
+    saved_time = models_dev._models_dev_cache_time
+    models_dev._models_dev_cache = {"google": {"models": {}}}
+    models_dev._models_dev_cache_time = time.time()
+    try:
+        with hermes_agy_registered():
+            assert decide_image_input_mode("hermes-agy", "gemini-4-neon-high", {}) == "native"
+            assert decide_image_input_mode("hermes-agy", "claude-opus-5-5-high", {}) == "native"
+            assert decide_image_input_mode("hermes-agy", "gpt-oss-unknown", {}) == "text"
+    finally:
+        models_dev._models_dev_cache = saved_cache
+        models_dev._models_dev_cache_time = saved_time

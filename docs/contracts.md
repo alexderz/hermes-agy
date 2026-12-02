@@ -179,9 +179,10 @@ def run_turn(
     should_review_memory: bool,
     turn_id: str,
 ) -> dict: ...
-# success keys: final_response, messages, api_calls, interrupted, usage
-# messages: shallow copy of the input list with the assistant reply appended.
-# The caller's list is not mutated.
+# success keys: final_response, messages, api_calls, interrupted, completed, partial, error, usage
+# messages: the caller's list with the assistant reply appended in place.
+# completed is true unless the turn was interrupted. partial is the opposite.
+# error is None on success. agent_persisted is set when the session flush returns true.
 # Calls admit(agent, on_refuse_close=close_proc) before spawn.
 # Computes is_ephemeral_turn at start. finally: dispose(); if ephemeral, close_proc
 # (teardown errors suppressed so they do not mask the turn).

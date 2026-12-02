@@ -167,6 +167,15 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert profile.process_args == ("acp",)
         assert profile.catalog_credential_files == ()
         assert profile.classify_api_error is module.classify_api_error
+        assert profile.supports_vision is True
+        assert profile.models_dev_id == "google"
+        gemini = profile.model_capabilities.get("gemini-4-neon-high", {})
+        claude = profile.model_capabilities.get("claude-opus-5-5-minimal", {})
+        assert gemini["supports_vision"] is True
+        assert gemini["modalities"]["input"] == ["text", "image", "video", "audio", "pdf"]
+        assert claude["supports_vision"] is True
+        assert claude["modalities"]["input"] == ["text", "image", "pdf"]
+        assert profile.model_capabilities.get("gpt-oss-unknown", {"closed": True}) == {"closed": True}
         assert module.classify_api_error("  Billing  ") == {
             "reason": "billing",
             "should_fallback": True,

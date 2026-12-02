@@ -22,6 +22,7 @@ except ImportError:
 
 __all__ = [
     "CatalogRow",
+    "_LazyModelCapabilities",
     "agy_account_status",
     "child_env",
     "fetch_picker_models",
@@ -151,3 +152,46 @@ def _split_effort(model_id: str) -> tuple[str, str | None]:
         if model_id.endswith(suffix) and len(model_id) > len(suffix):
             return model_id[: -len(suffix)], effort
     return model_id, None
+
+
+# Longer suffix first so ``-xhigh`` is not read as ``-high``. ``-minimal`` is a
+# capability-id suffix only; catalog parsing stays on ``_EFFORT_SUFFIXES``.
+_CAPABILITY_EFFORT_SUFFIXES = ("-xhigh", "-high", "-medium", "-low", "-minimal")
+
+
+class _LazyModelCapabilities(dict):
+    """Per-model vision declaration answered from the model id prefix.
+
+    Hermes reads this mapping with ``.get(model, default)``. Gemini and Claude
+    ids declare native vision. Every other prefix returns ``default``.
+    """
+
+    def get(self, model: Any, default: Any = None) -> Any:
+        name = str(model or "").strip().lower()
+        if not name:
+            return default
+        base = _strip_capability_effort(name)
+        if base.startswith("gemini"):
+            return {
+                "supports_vision": True,
+                "modalities": {
+                    "input": ["text", "image", "video", "audio", "pdf"],
+                    "output": ["text"],
+                },
+            }
+        if base.startswith("claude"):
+            return {
+                "supports_vision": True,
+                "modalities": {
+                    "input": ["text", "image", "pdf"],
+                    "output": ["text"],
+                },
+            }
+        return default
+
+
+def _strip_capability_effort(model_id: str) -> str:
+    for suffix in _CAPABILITY_EFFORT_SUFFIXES:
+        if model_id.endswith(suffix) and len(model_id) > len(suffix):
+            return model_id[: -len(suffix)]
+    return model_id

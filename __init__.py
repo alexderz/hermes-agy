@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from typing import Any
 
 from agent.delegated_runtime import DelegatedRuntimeSpec
@@ -15,9 +16,9 @@ except ImportError:
     from approval_policy import set_surface_fn
 
 try:
-    from .model_catalog import agy_account_status, fetch_picker_models
+    from .model_catalog import _LazyModelCapabilities, agy_account_status, fetch_picker_models
 except ImportError:
-    from model_catalog import agy_account_status, fetch_picker_models
+    from model_catalog import _LazyModelCapabilities, agy_account_status, fetch_picker_models
 
 try:
     from .runtime import close_session as runtime_close_session, run_turn
@@ -80,6 +81,14 @@ def register(ctx: Any) -> None:
     if not ctx.has_capability("delegated_runtime"):
         return
     set_surface_fn(ctx.session_surface)
+    extras: dict[str, Any] = {}
+    profile_fields = {item.name for item in fields(ProviderProfile)}
+    if "supports_vision" in profile_fields:
+        extras["supports_vision"] = True
+    if "models_dev_id" in profile_fields:
+        extras["models_dev_id"] = "google"
+    if "model_capabilities" in profile_fields:
+        extras["model_capabilities"] = _LazyModelCapabilities()
     profile = ProviderProfile(
         name="hermes-agy",
         api_mode="agy_acp_delegated",
@@ -98,6 +107,7 @@ def register(ctx: Any) -> None:
         account_status=agy_account_status,
         picker_catalog=fetch_picker_models,
         classify_api_error=classify_api_error,
+        **extras,
     )
     register_provider(profile)
     _PROFILE = profile

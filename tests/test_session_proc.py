@@ -929,3 +929,129 @@ def test_persist_disabled_skips_binding_read_and_write(monkeypatch, tmp_path: Pa
     assert "session/new" in names
     assert world.agent.session_db.calls == []
     assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] == binding
+
+
+class _Live:
+    def poll(self):
+        return None
+
+
+def _turn_proc() -> session_proc.Proc:
+    return session_proc.Proc(popen=_Live(), client=None, cwd="/tmp", dirs_fingerprint="fp")
+
+
+def test_activity_bounds_keep_short_timeouts_exact() -> None:
+    idle, hard = session_proc._activity_bounds(0.3)
+    assert idle == 0.3
+    assert hard == max(0.3 * 4.0, 0.3)
+    assert session_proc._activity_bounds(300.0) == (300.0, 1800.0)
+    assert session_proc._activity_bounds(2000.0) == (2000.0, 2000.0)
+    assert session_proc.PROMPT_TIMEOUT == 300.0
+    assert session_proc.PROMPT_MAX_TIMEOUT == 1800.0
+
+
+def test_prompt_sends_acp_blocks(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    world.write({"session_id": "acp-blocks", "prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}]})
+    blocks = [
+        {"type": "text", "text": "hello"},
+        {"type": "image", "data": "YQ==", "mimeType": "image/png"},
+    ]
+    ensured = ensure(world.agent)
+    result = prompt(world.agent, ensured.proc, blocks, timeout=2)
+    assert result["final_response"] == "ok"
+    sent = [item for item in world.report()["methods"] if item["method"] == "session/prompt"][-1]
+    assert sent["params"]["prompt"] == blocks
+
+
+def test_cache_directories_join_project_dirs(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path)
+    sibling = tmp_path / "sibling"
+    cache = tmp_path / "images"
+    sibling.mkdir()
+    cache.mkdir()
+    cwd = os.path.realpath(str(world.work))
+    parent = os.path.dirname(cwd)
+
+    def _projects(_cwd: str) -> list[str]:
+        return [parent, cwd, str(sibling), str(cache)]
+
+    monkeypatch.setattr(session_proc, "additional_directories", _projects)
+    monkeypatch.setattr(session_proc, "attachment_cache_directories", lambda: [str(cache), str(sibling)])
+    world.write({"session_id": "acp-cache-dirs"})
+    ensure(world.agent)
+    report = world.report()
+    argv = report["argv"]
+    flagged = [argv[index + 1] for index, part in enumerate(argv) if part == "--add-dir"]
+    assert flagged == [str(sibling), str(cache)]
+    created = [item for item in report["methods"] if item["method"] == "session/new"][0]
+    assert created["params"]["additionalDirectories"] == [str(sibling), str(cache)]
+
+
+def test_stream_callbacks_and_activity_timeout() -> None:
+    import queue
+
+    streams: list[str] = []
+    thoughts: list[str] = []
+
+    def _stream(delta: str) -> None:
+        streams.append(delta)
+
+    def _reason(delta: str) -> None:
+        if delta == "boom":
+            raise RuntimeError("callback failed")
+        thoughts.append(delta)
+
+    agent = type("AgentCallbacks", (), {})()
+    agent.stream_callback = _stream
+    agent.reasoning_callback = _reason
+    turn_queue: queue.Queue = queue.Queue()
+
+    def _feed() -> None:
+        time.sleep(0.2)
+        turn_queue.put(("update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "A"}}}))
+        turn_queue.put(("update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": ""}}}))
+        time.sleep(0.2)
+        turn_queue.put(("update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "think"}}}))
+        turn_queue.put(("update", {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"text": "boom"}}}))
+        turn_queue.put(("done", {"stopReason": "end_turn"}))
+
+    threading.Thread(target=_feed, daemon=True).start()
+    result = session_proc._drain_turn(agent, _turn_proc(), None, turn_queue, 0.5)
+    assert result["final_response"] == "A"
+    assert streams == ["A"]
+    assert thoughts == ["think"]
+
+    silent: queue.Queue = queue.Queue()
+    with pytest.raises(AgyPromptTimeoutError):
+        session_proc._drain_turn(agent, _turn_proc(), None, silent, 0.3)
+
+    busy: queue.Queue = queue.Queue()
+
+    def _keep_busy() -> None:
+        deadline = time.monotonic() + 1.8
+        while time.monotonic() < deadline:
+            busy.put(("update", {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "x"}}}))
+            time.sleep(0.05)
+        busy.put(("done", {"stopReason": "end_turn"}))
+
+    threading.Thread(target=_keep_busy, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(AgyPromptTimeoutError):
+        session_proc._drain_turn(agent, _turn_proc(), None, busy, 0.25)
+    elapsed = time.monotonic() - started
+    assert elapsed > 0.7
+    assert elapsed < 3.0
+
+    permitted: queue.Queue = queue.Queue()
+
+    def _permit() -> None:
+        time.sleep(0.2)
+        permitted.put(("permission", 7, {"toolCall": {"name": "read_file"}, "options": []}))
+        time.sleep(0.2)
+        permitted.put(("done", {"stopReason": "end_turn"}))
+
+    threading.Thread(target=_permit, daemon=True).start()
+    allowed = session_proc._drain_turn(agent, _turn_proc(), None, permitted, 0.3)
+    assert allowed["final_response"] == ""
+    assert allowed["stop_reason"] == "end_turn"

@@ -159,7 +159,9 @@ def test_j1_permission_then_cancel(monkeypatch, tmp_path: Path, caplog) -> None:
     assert result["final_response"] == "Hello WHILE"
     assert result["api_calls"] == 1
     assert result["interrupted"] is False
-    assert "error" not in result
+    assert result["error"] is None
+    assert result["completed"] is True
+    assert result["partial"] is False
     assert result["usage"] == {
         "input_tokens": 11,
         "output_tokens": 0,
@@ -168,9 +170,9 @@ def test_j1_permission_then_cancel(monkeypatch, tmp_path: Path, caplog) -> None:
         "thought_tokens": 4,
         "total_tokens": 20,
     }
-    assert messages == [{"role": "user", "content": "hi"}]
-    assert result["messages"][0] is messages[0]
-    assert result["messages"][1] == {"role": "assistant", "content": "Hello WHILE"}
+    assert result["messages"] is messages
+    assert messages[0] == {"role": "user", "content": "hi"}
+    assert messages[1] == {"role": "assistant", "content": "Hello WHILE"}
     report = world.report()
     assert report["argv"][1] == "acp"
     assert "--agent" not in report["argv"]
@@ -236,7 +238,7 @@ def test_j1_permission_then_cancel(monkeypatch, tmp_path: Path, caplog) -> None:
     cancelled = box["result"]
     assert cancelled["interrupted"] is True
     assert cancelled["api_calls"] == 1
-    assert "error" not in cancelled
+    assert cancelled["error"] is None
     binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
     close_session(world.agent)
     assert has_live(world.agent) is False
@@ -257,7 +259,7 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
         {"role": "assistant", "content": "ack"},
     ]
     first = runtime.run_turn(world.agent, user_message="hello-now", messages=list(prior))
-    assert "error" not in first
+    assert first["error"] is None
     text = _prompt_text(world.report())
     assert text.startswith(_FENCE_BEGIN + "\n")
     assert "earlier turn" in text
@@ -281,7 +283,7 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
         user_message="second",
         messages=[{"role": "user", "content": "earlier turn"}],
     )
-    assert "error" not in resumed
+    assert resumed["error"] is None
     assert resumed["final_response"] == "ok"
     report = world.report()
     assert _methods(report) == ["initialize", "session/resume", "session/prompt"]
@@ -305,7 +307,7 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
         user_message="third",
         messages=[{"role": "user", "content": "kept prior"}],
     )
-    assert "error" not in third
+    assert third["error"] is None
     report = world.report()
     assert _methods(report) == [
         "initialize",
@@ -362,8 +364,8 @@ def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp
         world.write(_ok_prompt("ok", "again"))
         first = runtime.run_turn(world.agent, user_message="hi", messages=[])
         second = runtime.run_turn(world.agent, user_message="again", messages=[])
-        assert "error" not in first
-        assert "error" not in second
+        assert first["error"] is None
+        assert second["error"] is None
         assert world.spawns() == 1
         assert has_live(world.agent) is True
         assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]["session_id"]
@@ -379,7 +381,7 @@ def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp
     cron.write(_ok_prompt("cron-ok"))
     cron_result = runtime.run_turn(cron.agent, user_message="hi", messages=[])
     assert cron_result["final_response"] == "cron-ok"
-    assert "error" not in cron_result
+    assert cron_result["error"] is None
     assert has_live(cron.agent) is False
     assert cron.spawns() == 1
     assert cron.agent.session_db.values[(cron.agent.session_id, "hermes_agy_acp")]["session_id"]
@@ -390,14 +392,14 @@ def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp
     oneshot = boot(monkeypatch, tmp_path, name="once", session_id="sess-once")
     oneshot.agent._oneshot_session = True
     oneshot.write(_ok_prompt("once-ok"))
-    assert "error" not in runtime.run_turn(oneshot.agent, user_message="hi", messages=[])
+    assert runtime.run_turn(oneshot.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(oneshot.agent) is False
     assert oneshot.spawns() == 1
 
     fork = boot(monkeypatch, tmp_path, name="fork", session_id="sess-fork")
     fork.agent._persist_disabled = True
     fork.write(_ok_prompt("fork-ok"))
-    assert "error" not in runtime.run_turn(fork.agent, user_message="hi", messages=[])
+    assert runtime.run_turn(fork.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(fork.agent) is False
     assert fork.agent.session_db.calls == []
     assert fork.agent.session_db.values == {}
@@ -434,26 +436,26 @@ def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp
     assert key_b[1].startswith("ephemeral:")
     blank_a.write(_ok_prompt("a"))
     blank_a.activate()
-    assert "error" not in runtime.run_turn(blank_a.agent, user_message="hi", messages=[])
+    assert runtime.run_turn(blank_a.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(blank_a.agent) is False
     assert blank_a.agent.session_db.calls == []
     blank_b.write(_ok_prompt("b"))
     blank_b.activate()
-    assert "error" not in runtime.run_turn(blank_b.agent, user_message="hi", messages=[])
+    assert runtime.run_turn(blank_b.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(blank_b.agent) is False
     assert blank_b.agent.session_db.calls == []
 
     queried = boot(monkeypatch, tmp_path, name="query", session_id="sess-query")
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
     queried.write(_ok_prompt("query-ok"))
-    assert "error" not in runtime.run_turn(queried.agent, user_message="hi", messages=[])
+    assert runtime.run_turn(queried.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(queried.agent) is False
     monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION", raising=False)
 
     finite = boot(monkeypatch, tmp_path, name="finite", session_id="sess-finite")
     finite.write(_ok_prompt("finite-ok"))
     with finite_turn_scope(True):
-        assert "error" not in runtime.run_turn(finite.agent, user_message="hi", messages=[])
+        assert runtime.run_turn(finite.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(finite.agent) is False
 
     telegram = boot(monkeypatch, tmp_path, name="tg", session_id="sess-tg", platform="telegram")
@@ -479,7 +481,7 @@ def test_j3_cron_followup_reuses_then_reaps(monkeypatch, tmp_path: Path) -> None
     monkeypatch.setattr(runtime, "close_proc", spy)
     set_surface_fn(lambda: "local")
     opened = runtime.run_turn(world.agent, user_message="hi", messages=[])
-    assert "error" not in opened
+    assert opened["error"] is None
     assert order == []
     assert world.spawns() == 1
     assert has_live(world.agent) is True
@@ -488,7 +490,7 @@ def test_j3_cron_followup_reuses_then_reaps(monkeypatch, tmp_path: Path) -> None
     world.agent.platform = "cron"
     messages = [{"role": "user", "content": "again"}]
     followed = runtime.run_turn(world.agent, user_message="again", messages=messages)
-    assert "error" not in followed
+    assert followed["error"] is None
     assert followed["final_response"] == "cron-ok"
     assert order == [world.agent]
     assert has_live(world.agent) is False
@@ -522,7 +524,7 @@ def test_j4_add_dir_keeps_only_the_sibling(monkeypatch, tmp_path: Path) -> None:
     ])
     world.write({"prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}]})
     result = runtime.run_turn(world.agent, user_message="hi", messages=[])
-    assert "error" not in result
+    assert result["error"] is None
     sib = os.path.realpath(sibling)
     argv = world.report()["argv"]
     assert argv == [argv[0], "acp", "--add-dir", sib]
@@ -536,7 +538,7 @@ def test_j4_missing_db_and_degraded_mcp(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "parent-boot")
     world.write({"prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}]})
     result = runtime.run_turn(world.agent, user_message="hi", messages=[])
-    assert "error" not in result
+    assert result["error"] is None
     report = world.report()
     assert report["argv"] == [report["argv"][0], "acp"]
     assert report["env"]["HERMES_DELEGATED_MCP_SOCKET"] is None
@@ -558,7 +560,7 @@ def test_j4_full_attach_registers_and_releases_once(monkeypatch, tmp_path: Path)
     monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "parent-boot")
     world.write({"prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}]})
     result = runtime.run_turn(world.agent, user_message="hi", messages=[])
-    assert "error" not in result
+    assert result["error"] is None
     report = world.report()
     assert report["argv"] == [report["argv"][0], "acp"]
     assert report["env"]["HERMES_DELEGATED_MCP_SOCKET"] is None
@@ -651,7 +653,7 @@ def test_cold_preload_and_tool_body_omit_error(monkeypatch, tmp_path: Path, capl
     })
     caplog.set_level(logging.DEBUG, logger="session_proc")
     result = runtime.run_turn(world.agent, user_message="hi", messages=[])
-    assert "error" not in result
+    assert result["error"] is None
     assert result["api_calls"] == 1
     assert result["final_response"] == "done"
     assert result["interrupted"] is False
@@ -674,7 +676,7 @@ def test_cold_preload_and_tool_body_omit_error(monkeypatch, tmp_path: Path, capl
     })
     # Same binding resumes. The tool text stays inside the completed turn.
     body = runtime.run_turn(world.agent, user_message="next", messages=[])
-    assert "error" not in body
+    assert body["error"] is None
     assert body["api_calls"] == 1
     assert body["final_response"] == "tool said resource exhausted"
     assert activate_delegated_runtime_fallback(FallbackAgent(), body) is False
@@ -802,5 +804,5 @@ def test_two_session_allowlist_isolation(monkeypatch, tmp_path: Path) -> None:
     assert all("title text" not in reason and "summary text" not in reason for _tool, reason, _rule in seen)
     assert box["A"]["final_response"] == "A"
     assert box["B"]["final_response"] == "B"
-    assert "error" not in box["A"]
-    assert "error" not in box["B"]
+    assert box["A"]["error"] is None
+    assert box["B"]["error"] is None

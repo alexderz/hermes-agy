@@ -88,6 +88,16 @@ The plugin never reads, copies, or symlinks Antigravity OAuth tokens or macOS Ke
 
 `agy acp` and `agy models` receive a copy of the parent environment with `HERMES_HOME`, `HERMES_DELEGATED_MCP_SOCKET`, and `HERMES_DELEGATED_MCP_BOOTSTRAP` removed. `HOME` remains the operator's real home directory. The parent environment is left unchanged. Bridge socket and bootstrap values are placed only on the `hermes-tools` child when the local listener is held. They are not written to the shell environment, the session binding, or info logs.
 
+## Images, files, and streaming
+
+`agy` 1.5.21 accepts ACP image blocks, embedded text resources, and file links. Hermes image parts and files that already live in the inbound attachment cache are sent that way. Remote URLs stay in the text. Only regular files inside those cache directories are read.
+
+Message chunks from `session/update` go to `stream_callback`. Thought chunks go to `reasoning_callback` and stay out of the final reply.
+
+A prompt ends after 300 seconds without an update or a permission request. Each of those events resets the idle timer. The turn also ends at 1800 seconds.
+
+A finished turn sets `completed`, `partial`, and `error`. `completed` is true when the turn was not interrupted. The assistant reply is appended to the caller's message list. When that agent has a session database, the list is flushed and `agent_persisted` is set.
+
 ## Known `agy` 1.5.21 cold start
 
 On `agy` 1.5.21, the first prompt can log `context deadline exceeded` while a cold MCP preload of `hermes-tools` runs past about 11.5 seconds. The plugin records that as a warning only. The session continues, the text is not treated as quota or billing, and no CLI flag changes `agy`'s deadline. Tool calls succeed normally once the child is warm.
