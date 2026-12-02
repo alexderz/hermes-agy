@@ -189,16 +189,6 @@ def test_two_attachments_release_one_to_one(monkeypatch) -> None:
 # --- forwarded user MCP servers -------------------------------------------
 
 
-def _forwarded_config(monkeypatch, entries=(), fingerprint="", secrets=()) -> None:
-    monkeypatch.setattr(
-        mcp_attach,
-        "load_forwarded_mcp_servers",
-        lambda: ForwardedMcpConfig(
-            entries=tuple(entries), fingerprint=fingerprint, secrets=tuple(secrets)
-        ),
-    )
-
-
 _STDIO_ENTRY = {
     "name": "docs",
     "command": "run-docs",
@@ -215,13 +205,12 @@ _HTTP_ENTRY = {
 
 def test_hermes_tools_is_always_entries_zero(monkeypatch) -> None:
     _install(monkeypatch, acquire=lambda: False)
-    _forwarded_config(
-        monkeypatch,
-        entries=[_STDIO_ENTRY, _HTTP_ENTRY],
+    forwarded = ForwardedMcpConfig(
+        entries=(_STDIO_ENTRY, _HTTP_ENTRY),
         fingerprint="fp-123",
         secrets=("docs-token-value", "Bearer remote-token-value"),
     )
-    att = attachment(object(), hermes_root="/opt/hermes")
+    att = attachment(object(), forwarded_mcp=forwarded, hermes_root="/opt/hermes")
     assert att["entries"][0] is att["entry"]
     assert att["entries"][0]["name"] == HERMES_TOOLS_MCP_SERVER_NAME
     assert att["entries"][1:] == [_STDIO_ENTRY, _HTTP_ENTRY]
@@ -240,8 +229,13 @@ def test_full_attach_carries_forwarded_servers(monkeypatch, tmp_path) -> None:
         bridge=lambda: tmp_path / "bridge.sock",
         release=lambda: None,
     )
-    _forwarded_config(monkeypatch, entries=[_STDIO_ENTRY], fingerprint="fp-abc")
-    att = attachment(object(), hermes_root=str(tmp_path / "root"))
+    att = attachment(
+        object(),
+        forwarded_mcp=ForwardedMcpConfig(
+            entries=(_STDIO_ENTRY,), fingerprint="fp-abc", secrets=()
+        ),
+        hermes_root=str(tmp_path / "root"),
+    )
     assert att["degraded"] is False
     assert [entry["name"] for entry in att["entries"]] == [
         HERMES_TOOLS_MCP_SERVER_NAME,
@@ -259,12 +253,15 @@ def test_attachment_secrets_bridge_first_then_forwarded(monkeypatch, tmp_path) -
         bridge=lambda: tmp_path / "bridge.sock",
         release=lambda: None,
     )
-    _forwarded_config(
-        monkeypatch,
-        entries=[_STDIO_ENTRY],
-        secrets=("docs-token-value", "boot-secret", "", "docs-token-value"),
+    att = attachment(
+        object(),
+        forwarded_mcp=ForwardedMcpConfig(
+            entries=(_STDIO_ENTRY,),
+            fingerprint="",
+            secrets=("docs-token-value", "boot-secret", "", "docs-token-value"),
+        ),
+        hermes_root=str(tmp_path / "root"),
     )
-    att = attachment(object(), hermes_root=str(tmp_path / "root"))
     assert attachment_secrets(att) == (
         str(tmp_path / "bridge.sock"),
         "boot-secret",
@@ -279,7 +276,7 @@ def test_forwarded_lookup_failure_degrades_to_hermes_tools_only(monkeypatch) -> 
         raise RuntimeError("config exploded")
 
     monkeypatch.setattr(mcp_attach, "load_forwarded_mcp_servers", _boom)
-    att = attachment(object(), hermes_root="/opt/hermes")
+    att = attachment(object(), include_forwarded_mcp=True, hermes_root="/opt/hermes")
     assert att["entries"] == [att["entry"]]
     assert att["mcp_fingerprint"] == ""
     assert att["forwarded_secrets"] == ()
@@ -295,19 +292,63 @@ def test_forwarded_secrets_are_never_logged(monkeypatch, tmp_path, caplog) -> No
         bridge=lambda: tmp_path / "bridge.sock",
         release=lambda: None,
     )
-    _forwarded_config(
-        monkeypatch,
-        entries=[_HTTP_ENTRY],
-        fingerprint="fp",
-        secrets=("Bearer remote-token-value",),
-    )
     with caplog.at_level(logging.DEBUG):
-        attachment(object(), hermes_root=str(tmp_path / "root"))
+        att = attachment(
+            object(),
+            forwarded_mcp=ForwardedMcpConfig(
+                entries=(_HTTP_ENTRY,),
+                fingerprint="fp",
+                secrets=("Bearer remote-token-value",),
+            ),
+            hermes_root=str(tmp_path / "root"),
+        )
     assert "remote-token-value" not in caplog.text
     assert "boot-secret" not in caplog.text
+    assert att["forwarded_secrets"] == ("Bearer remote-token-value",)
 
 
-def test_default_attachment_forwards_config_servers(monkeypatch, tmp_path) -> None:
+def test_default_attachment_reads_no_host_config(monkeypatch, tmp_path) -> None:
+    """The v0.1.2 call shape must never touch config.yaml MCP servers or secrets."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_SAFE_MODE", raising=False)
+    _install(monkeypatch, acquire=lambda: False)
+
+    def _forbidden():
+        raise AssertionError("default attachment must not read host config.yaml")
+
+    monkeypatch.setattr(mcp_attach, "load_forwarded_mcp_servers", _forbidden)
+    monkeypatch.setattr(session_config, "load_config_readonly", _forbidden)
+    att = attachment(object(), add_dirs=["/tmp/ws"], hermes_root="/opt/hermes")
+    assert att["entries"] == [att["entry"]]
+    assert att["mcp_fingerprint"] == ""
+    assert att["forwarded_secrets"] == ()
+    assert att["add_dirs_argv"] == ["--add-dir", "/tmp/ws"]
+    assert attachment_secrets(att) == ()
+
+
+def test_explicit_forwarded_mcp_wins_over_host_lookup(monkeypatch) -> None:
+    _install(monkeypatch, acquire=lambda: False)
+
+    def _forbidden():
+        raise AssertionError("explicit forwarded_mcp must not trigger a lookup")
+
+    monkeypatch.setattr(mcp_attach, "load_forwarded_mcp_servers", _forbidden)
+    att = attachment(
+        object(),
+        forwarded_mcp=ForwardedMcpConfig(
+            entries=(_STDIO_ENTRY,), fingerprint="fp-explicit", secrets=()
+        ),
+        include_forwarded_mcp=True,
+        hermes_root="/opt/hermes",
+    )
+    assert [entry["name"] for entry in att["entries"]] == [
+        HERMES_TOOLS_MCP_SERVER_NAME,
+        "docs",
+    ]
+    assert att["mcp_fingerprint"] == "fp-explicit"
+
+
+def test_include_forwarded_mcp_opt_in_reads_config_servers(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv("HERMES_SAFE_MODE", raising=False)
     _install(monkeypatch, acquire=lambda: False)
@@ -323,7 +364,7 @@ def test_default_attachment_forwards_config_servers(monkeypatch, tmp_path) -> No
             }
         },
     )
-    att = attachment(object(), hermes_root="/opt/hermes")
+    att = attachment(object(), include_forwarded_mcp=True, hermes_root="/opt/hermes")
     assert [entry["name"] for entry in att["entries"]] == [
         HERMES_TOOLS_MCP_SERVER_NAME,
         "docs",

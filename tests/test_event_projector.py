@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -34,13 +35,21 @@ class RecordingAgent:
         self.completions: list[tuple] = []
         self.interim: list[dict] = []
         self.show_commentary = True
-        self._current_streamed_assistant_text = "partial"
-        # Instance-level hooks so a test can drop them to exercise the fallback path.
-        self._fire_stream_delta = self.deltas.append
-        self._fire_reasoning_delta = self.reasoning_deltas.append
+        # Mirrors Hermes: the delivered-text record accumulates exactly what the stream
+        # callbacks were handed and is cleared per interim flush and at turn end.
+        self._current_streamed_assistant_text = ""
+        self.record_streamed_deltas = True
 
     def _touch_activity(self, label: str) -> None:
         self.labels.append(label)
+
+    def _fire_stream_delta(self, text: str) -> None:
+        self.deltas.append(text)
+        if self.record_streamed_deltas:
+            self._current_streamed_assistant_text += text
+
+    def _fire_reasoning_delta(self, text: str) -> None:
+        self.reasoning_deltas.append(text)
 
     def tool_progress_callback(self, kind, name, preview, display_args, **kwargs) -> None:
         self.progress.append((kind, name, preview, display_args, kwargs))
@@ -404,11 +413,12 @@ def test_interim_commentary_is_flushed_and_separated_from_final_answer() -> None
     projector.on_update(_chunk("agent_message_chunk", "..."))
     projector.on_update(_chunk("agent_thought_chunk", "tool time"))
     projector.on_update(_tool_call())
-    projector.on_update(_completed_update())
-    projector.on_update(_chunk("agent_message_chunk", "All done."))
 
     assert agent.interim == [{"role": "assistant", "content": "Checking..."}]
     assert agent._current_streamed_assistant_text == ""
+
+    projector.on_update(_completed_update())
+    projector.on_update(_chunk("agent_message_chunk", "All done."))
 
     projection = projector.finish()
     assert projection.final_response == "All done."
@@ -618,6 +628,12 @@ def test_finish_is_idempotent() -> None:
 
 def test_faulty_ui_callbacks_do_not_break_projection() -> None:
     class HostileAgent(RecordingAgent):
+        # No ``__init__``-level hook attributes: each raising method below is the one the
+        # projector actually reaches (an instance attribute would silently shadow it).
+        def __init__(self) -> None:
+            super().__init__()
+            self.hook_calls: list[str] = []
+
         def _touch_activity(self, label: str) -> None:
             raise RuntimeError("watchdog down")
 
@@ -634,12 +650,16 @@ def test_faulty_ui_callbacks_do_not_break_projection() -> None:
             raise RuntimeError("ui down")
 
         def _fire_stream_delta(self, text: str) -> None:
+            self.hook_calls.append("stream")
             raise RuntimeError("stream down")
 
         def _fire_reasoning_delta(self, text: str) -> None:
+            self.hook_calls.append("reasoning")
             raise RuntimeError("stream down")
 
     agent = HostileAgent()
+    assert "_fire_stream_delta" not in agent.__dict__
+    assert "_fire_reasoning_delta" not in agent.__dict__
     projector = AcpTurnProjector(agent)
 
     projector.on_permission_request({})
@@ -658,6 +678,8 @@ def test_faulty_ui_callbacks_do_not_break_projection() -> None:
         "tool",
         "assistant",
     ]
+    # The raising hooks really were the ones invoked, so projection survived them.
+    assert agent.hook_calls == ["stream", "reasoning", "stream"]
 
 
 def test_touch_activity_never_raises_and_ignores_empty_label() -> None:
@@ -723,3 +745,102 @@ def test_duration_ms_is_preferred_over_wall_clock() -> None:
 
     completed = [entry for entry in agent.progress if entry[0] == "tool.completed"]
     assert completed[0][4]["duration"] == pytest.approx(1.5)
+
+
+class TransformingStreamAgent(RecordingAgent):
+    """Mirrors Hermes ``_fire_stream_delta``: prepends a paragraph break and records the delivered text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stream_needs_break = True
+
+    def _fire_stream_delta(self, text: str) -> None:
+        delivered = text
+        if self.stream_needs_break and text.strip():
+            self.stream_needs_break = False
+            delivered = "\n\n" + text
+        self.deltas.append(delivered)
+        self._current_streamed_assistant_text += delivered
+
+
+def test_interim_flush_emits_the_delivered_streamed_text_not_the_raw_join() -> None:
+    agent = TransformingStreamAgent()
+    projector = AcpTurnProjector(agent)
+
+    projector.on_update(_chunk("agent_message_chunk", "Checking"))
+    projector.on_update(_chunk("agent_message_chunk", " the tool"))
+    projector.on_update(_tool_call())
+
+    # Hermes dedupes its interim bubble against the exact string it streamed.
+    assert agent.interim == [{"role": "assistant", "content": "\n\nChecking the tool"}]
+    # The record is still cleared, so the next item starts from nothing.
+    assert agent._current_streamed_assistant_text == ""
+
+    projection = projector.finish()
+    # The projected transcript keeps our own text, not Hermes's display transformation.
+    assert projection.projected_messages[0] == {"role": "assistant", "content": "Checking the tool"}
+
+
+def test_finish_clears_streamed_text_so_the_next_turn_never_reuses_it() -> None:
+    agent = RecordingAgent()
+    first = AcpTurnProjector(agent)
+    first.on_update(_chunk("agent_message_chunk", "previous answer"))
+
+    assert first.finish().final_response == "previous answer"
+    assert agent._current_streamed_assistant_text == ""
+
+    # Turn two delivers its deltas through another channel, so nothing is recorded here: the
+    # flush must emit its own commentary instead of the previous turn's answer.
+    agent.record_streamed_deltas = False
+    second = AcpTurnProjector(agent)
+    second.on_update(_chunk("agent_message_chunk", "new commentary"))
+    second.on_update(_tool_call())
+
+    assert agent.interim == [{"role": "assistant", "content": "new commentary"}]
+
+
+def test_duration_ms_true_is_ignored_in_favour_of_the_wall_clock(monkeypatch) -> None:
+    agent = RecordingAgent()
+    projector = AcpTurnProjector(agent)
+
+    monkeypatch.setattr(event_projector.time, "monotonic", lambda: 100.0)
+    projector.on_update(_tool_call())
+    monkeypatch.setattr(event_projector.time, "monotonic", lambda: 102.5)
+    projector.on_update(_completed_update(durationMs=True))
+
+    completed = [entry for entry in agent.progress if entry[0] == "tool.completed"]
+    assert completed[0][4]["duration"] == pytest.approx(2.5)
+
+
+def test_unserialisable_tool_args_never_abort_the_turn() -> None:
+    class Unstringable:
+        def __str__(self) -> str:
+            raise RuntimeError("no string form")
+
+    agent = RecordingAgent()
+    projector = AcpTurnProjector(agent)
+
+    projector.on_update(_tool_call(rawInput={"blob": Unstringable()}))
+    projector.on_update(_completed_update())
+
+    projection = projector.finish()
+    assert projection.tool_iterations == 1
+    assert projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"] == "{}"
+
+
+def test_display_redaction_fails_closed_when_redaction_raises(monkeypatch, caplog) -> None:
+    def explode(text: str, **kwargs) -> str:
+        raise RuntimeError("pattern table corrupt")
+
+    monkeypatch.setattr(event_projector, "redact_sensitive_text", explode)
+
+    with caplog.at_level(logging.DEBUG, logger="event_projector"):
+        shown = redact_display_args("read_file", {"path": "notes.txt", "n": 5, "nested": {"k": ["v"]}})
+        preview = tool_preview("read_file", {}, "Read notes.txt")
+
+    assert shown == {"path": "***", "n": 5, "nested": {"k": ["***"]}}
+    assert preview == "***"
+    # Only the exception type is logged: never the text that failed to redact.
+    assert "RuntimeError" in caplog.text
+    assert "notes.txt" not in caplog.text
+

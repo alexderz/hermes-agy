@@ -7,9 +7,10 @@ usage sums every hop of a multi-hop (tool) turn, while ``usage_update`` carries
 the live context size; the context meter therefore reads the live value and the
 session counters keep the full turn total.
 
-The module also owns the storage-boundary redaction of projected assistant rows,
-the ``_hold_stream`` display pass, an optional output-transform seam, the
-post-turn skill nudge / external-memory sync / background review triggers, and
+The module also owns the storage-boundary redaction of projected assistant rows
+(pattern scrubbing plus exact ``extra_secrets`` removal, including tool-call
+arguments), the ``_hold_stream`` display pass, an optional output-transform seam,
+the post-turn skill nudge / external-memory sync / background review triggers, and
 interrupt consumption. Every agent attribute is reached through ``getattr`` and
 ``setattr``: no plugin may hold a private Hermes core surface (catalog rule 9).
 
@@ -22,6 +23,7 @@ UsageDelta}`` exactly, and the durable queue falls back to
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from typing import Any
@@ -82,6 +84,9 @@ _COUNTER_FIELDS = (
 )
 
 _PHONE_POLICY_WARNED: set[str] = set()
+
+# Placeholder written over an exact secret before the message reaches ``state.db``.
+_REDACTED = "<REDACTED>"
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,24 +301,48 @@ def chat_keeps_phone_numbers() -> bool:
     return False
 
 
-def redact_projected_messages(messages: list[dict[str, Any]]) -> None:
-    """Scrub projected assistant ``content``/``reasoning`` in place, before storage.
+def redact_projected_messages(
+    messages: list[dict[str, Any]],
+    *,
+    keep_phone_numbers: bool | None = None,
+    extra_secrets: tuple[str, ...] | list[str] = (),
+) -> list[dict[str, Any]]:
+    """Scrub projected rows in place before they reach ``state.db``; returns ``messages``.
 
-    Tool-call arguments and non-assistant rows stay verbatim (the transcript keeps
-    what the tools actually ran with).
+    Pattern scrubbing (``redact_sensitive_text``) covers assistant ``content`` and
+    ``reasoning``. When ``extra_secrets`` holds non-empty strings they are removed
+    exactly — longest first, deduplicated — from those two fields, from ``tool``
+    row ``content``, and from assistant ``tool_calls[*].function.arguments``, so a
+    forwarded MCP credential can never be persisted. With no ``extra_secrets``,
+    ``tool`` rows and tool-call arguments stay verbatim (the transcript keeps what
+    the tools actually ran with).
     """
     if not isinstance(messages, list):
-        return
-    keep_phone = chat_keeps_phone_numbers()
+        return []
+    keep_phone = chat_keeps_phone_numbers() if keep_phone_numbers is None else bool(keep_phone_numbers)
+    secrets = _exact_secrets(extra_secrets)
     for message in messages:
-        if not isinstance(message, dict) or message.get("role") != "assistant":
+        if not isinstance(message, dict):
             continue
-        content = message.get("content")
-        if isinstance(content, str) and content:
-            message["content"] = redact_sensitive_text(content, keep_phone_numbers=keep_phone)
-        reasoning = message.get("reasoning")
-        if isinstance(reasoning, str) and reasoning:
-            message["reasoning"] = redact_sensitive_text(reasoning, keep_phone_numbers=keep_phone)
+        role = message.get("role")
+        if role == "assistant":
+            content = message.get("content")
+            if isinstance(content, str) and content:
+                message["content"] = _scrub_exact(
+                    redact_sensitive_text(content, keep_phone_numbers=keep_phone), secrets
+                )
+            reasoning = message.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                message["reasoning"] = _scrub_exact(
+                    redact_sensitive_text(reasoning, keep_phone_numbers=keep_phone), secrets
+                )
+            if secrets:
+                _scrub_tool_calls(message.get("tool_calls"), secrets)
+        elif role == "tool" and secrets:
+            content = message.get("content")
+            if isinstance(content, str) and content:
+                message["content"] = _scrub_exact(content, secrets)
+    return messages
 
 
 def apply_output_hooks(
@@ -439,6 +468,9 @@ def consume_user_interrupt(agent: Any, *, active: bool = True) -> tuple[bool, An
             clear_fn()
         except Exception:
             logger.debug("clear_interrupt raised", exc_info=True)
+            # A raising clear_interrupt must not leave the latch armed for the next turn.
+            _safe_set(agent, "_interrupt_requested", False)
+            _safe_set(agent, "_interrupt_message", None)
     else:
         _safe_set(agent, "_interrupt_requested", False)
         _safe_set(agent, "_interrupt_message", None)
@@ -503,6 +535,71 @@ def _safe_set(target: Any, name: str, value: Any) -> None:
         logger.debug("could not set %s on agent", name, exc_info=True)
 
 
+def _exact_secrets(extra_secrets: Any) -> tuple[str, ...]:
+    """Usable secrets, deduplicated, longest first so a shorter prefix cannot win."""
+    if isinstance(extra_secrets, str):
+        extra_secrets = (extra_secrets,)
+    if not isinstance(extra_secrets, (list, tuple)):
+        return ()
+    seen: set[str] = set()
+    unique: list[str] = []
+    for secret in extra_secrets:
+        if not isinstance(secret, str) or not secret or secret in seen:
+            continue
+        seen.add(secret)
+        unique.append(secret)
+    unique.sort(key=len, reverse=True)
+    return tuple(unique)
+
+
+def _scrub_exact(text: str, secrets: tuple[str, ...]) -> str:
+    """Replace every exact occurrence of each secret; unchanged when ``secrets`` is empty."""
+    for secret in secrets:
+        if secret in text:
+            text = text.replace(secret, _REDACTED)
+    return text
+
+
+def _scrub_tool_calls(tool_calls: Any, secrets: tuple[str, ...]) -> None:
+    """Scrub assistant ``tool_calls[*].function.arguments`` strings in place."""
+    if not isinstance(tool_calls, list):
+        return
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            continue
+        function = call.get("function")
+        if not isinstance(function, dict):
+            continue
+        arguments = function.get("arguments")
+        if isinstance(arguments, str) and arguments:
+            scrubbed = _scrub_arguments(arguments, secrets)
+            if scrubbed != arguments:
+                function["arguments"] = scrubbed
+
+
+def _scrub_arguments(arguments: str, secrets: tuple[str, ...]) -> str:
+    """Scrub a JSON argument payload by value, then by exact text as a backstop."""
+    if not any(secret in arguments for secret in secrets):
+        return arguments
+    try:
+        parsed = json.loads(arguments)
+    except (TypeError, ValueError):
+        return _scrub_exact(arguments, secrets)
+    dumped = json.dumps(_scrub_json_value(parsed, secrets), ensure_ascii=False, sort_keys=True)
+    # Keys and JSON escapes can still carry a secret after the value pass.
+    return _scrub_exact(dumped, secrets)
+
+
+def _scrub_json_value(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return _scrub_exact(value, secrets)
+    if isinstance(value, list):
+        return [_scrub_json_value(item, secrets) for item in value]
+    if isinstance(value, dict):
+        return {key: _scrub_json_value(item, secrets) for key, item in value.items()}
+    return value
+
+
 def _update_context_meter(
     agent: Any,
     usage: NormalizedUsage | None,
@@ -510,25 +607,34 @@ def _update_context_meter(
     context_used: int | None,
     context_window: int | None,
 ) -> None:
-    """Refresh ``context_compressor`` from live context size, not the summed turn total."""
+    """Refresh ``context_compressor`` from live context size, not the summed turn total.
+
+    ACP ``usage_update.used`` already counts the whole per-hop prompt including the
+    output, so it is passed straight through as the prompt count with no completion
+    added. ``context_length`` is set before ``update_from_response`` and in its own
+    guard: a failing usage update must never cost the window.
+    """
     compressor = getattr(agent, "context_compressor", None)
     if compressor is None:
         return
     live_used = _positive_int(context_used)
     window = _positive_int(context_window)
+    if window is not None:
+        try:
+            compressor.context_length = window
+        except Exception:
+            logger.debug("context window update failed", exc_info=True)
     try:
-        if usage is not None:
-            meter_prompt = live_used or usage.prompt_tokens
-            total = (
-                meter_prompt + usage.completion_tokens
-                if meter_prompt != usage.prompt_tokens
-                else usage.total_tokens
+        if live_used is not None:
+            compressor.update_from_response(
+                {"prompt_tokens": live_used, "completion_tokens": 0, "total_tokens": live_used}
             )
+        elif usage is not None:
             compressor.update_from_response(
                 {
-                    "prompt_tokens": meter_prompt,
+                    "prompt_tokens": usage.prompt_tokens,
                     "completion_tokens": usage.completion_tokens,
-                    "total_tokens": total,
+                    "total_tokens": usage.total_tokens,
                     "input_tokens": usage.input_tokens,
                     "output_tokens": usage.output_tokens,
                     "cache_read_tokens": usage.cache_read_tokens,
@@ -536,18 +642,12 @@ def _update_context_meter(
                     "reasoning_tokens": usage.reasoning_tokens,
                 }
             )
-        elif live_used:
-            compressor.update_from_response(
-                {"prompt_tokens": live_used, "completion_tokens": 0, "total_tokens": live_used}
-            )
         else:
             if getattr(compressor, "awaiting_real_usage_after_compression", False):
                 compressor.update_from_response({})
             note = getattr(compressor, "note_usage_less_response", None)
             if callable(note):
                 note()
-        if window:
-            compressor.context_length = window
     except Exception:
         logger.debug("context compressor update failed", exc_info=True)
 

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Sequence, TypedDict
 
 from agent.transports.delegated_mcp_uds import (
     acquire_listener,
@@ -58,11 +58,19 @@ class Attachment(TypedDict):
 def attachment(
     agent: Any,
     *,
-    add_dirs: tuple[str, ...] | list[str] = (),
+    add_dirs: Sequence[str] = (),
+    forwarded_mcp: ForwardedMcpConfig | None = None,
+    include_forwarded_mcp: bool = False,
     hermes_python: str | None = None,
     hermes_root: str | None = None,
 ) -> Attachment:
     """Return the ``mcpServers`` list, degraded when no listener is held.
+
+    Forwarded user servers are opt-in: ``forwarded_mcp`` is used as given, else
+    ``include_forwarded_mcp`` reads the host ``config.yaml``, else nothing is
+    forwarded. The default therefore never touches host ``config.yaml`` or its
+    secrets, so a caller (or a test) cannot pick up live MCP credentials by
+    accident.
 
     A ``True`` acquire that then fails in ``register_child`` or ``bridge_path``
     releases that acquire before the exception propagates.
@@ -70,7 +78,7 @@ def attachment(
     command = hermes_python or sys.executable
     root = hermes_root if hermes_root is not None else _DEFAULT_HERMES_ROOT
     argv = _add_dirs_argv(add_dirs)
-    forwarded = _forwarded()
+    forwarded = _forwarded(forwarded_mcp, include_forwarded_mcp)
     if not acquire_listener():
         entry = _entry(command, _base_env(root))
         return _attachment(
@@ -127,8 +135,18 @@ def attachment_secrets(att: Attachment) -> tuple[str, ...]:
     return tuple(values)
 
 
-def _forwarded() -> ForwardedMcpConfig:
-    """User MCP servers; an unreadable config is already empty, never fatal."""
+def _forwarded(
+    forwarded_mcp: ForwardedMcpConfig | None, include_forwarded_mcp: bool
+) -> ForwardedMcpConfig:
+    """Explicit servers, else opt-in host lookup, else nothing.
+
+    The empty default is what keeps a v0.1.2 caller from inheriting live
+    ``config.yaml`` MCP servers and their credentials.
+    """
+    if forwarded_mcp is not None:
+        return forwarded_mcp
+    if not include_forwarded_mcp:
+        return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
     try:
         return load_forwarded_mcp_servers()
     except (Exception, SystemExit):
@@ -173,7 +191,7 @@ def _item(name: str, value: str) -> dict[str, str]:
     return {"name": name, "value": value}
 
 
-def _add_dirs_argv(add_dirs: tuple[str, ...] | list[str]) -> list[str]:
+def _add_dirs_argv(add_dirs: Sequence[str]) -> list[str]:
     argv: list[str] = []
     for directory in add_dirs:
         argv.extend(["--add-dir", str(directory)])
