@@ -35,6 +35,7 @@ __all__ = [
     "decide",
     "get_surface_fn",
     "is_ephemeral_turn",
+    "resolve_agent_approval_callback",
     "set_surface_fn",
 ]
 
@@ -56,6 +57,17 @@ def set_surface_fn(fn: Callable[[], Any] | None) -> None:
 def get_surface_fn() -> Callable[[], Any] | None:
     """Return the stored surface callable, or ``None`` before register and after unload."""
     return _SURFACE_FN
+
+
+def resolve_agent_approval_callback(agent: Any) -> Any | None:
+    """The agent's own approval callback, or ``None`` when it has none.
+
+    Passing this into ``decide`` adds explicit callback support on top of the
+    CLI callback ``tools.thread_context`` already replays onto the permission
+    worker thread. A read of a public attribute, so no private import is needed.
+    """
+    cb = getattr(agent, "approval_callback", None)
+    return cb if callable(cb) else None
 
 
 def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -> None:
@@ -102,11 +114,14 @@ def decide(
     raw_input: Any = None,
     args: Any = None,
     cancel: Any = None,
+    approval_callback: Any = None,
 ) -> dict:
     """Return one ACP permission result. Never selects a standing allow option.
 
     ``reason`` is not sent to the approval gate. Non-shell calls build a
-    redacted canonical JSON document from ``raw_input`` or ``args``.
+    redacted canonical JSON document from ``raw_input`` or ``args``. An explicit
+    ``approval_callback`` is forwarded to both guards; ``None`` keeps the v0.1.2
+    behaviour of letting the propagated CLI callback decide.
     """
     del reason
     if cancel is not None and callable(getattr(cancel, "is_set", None)) and cancel.is_set():
@@ -116,7 +131,7 @@ def decide(
         res = check_all_command_guards(
             command_text,
             "local",
-            approval_callback=None,
+            approval_callback=approval_callback,
             has_host_access=True,
         )
         approved = isinstance(res, dict) and res.get("approved") is True
@@ -132,7 +147,7 @@ def decide(
             tool_name,
             canonical,
             rule_key="",
-            approval_callback=None,
+            approval_callback=approval_callback,
         )
         approved = isinstance(res, dict) and res.get("approved") is True
     return _select_option(options, approved)

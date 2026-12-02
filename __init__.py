@@ -21,16 +21,24 @@ except ImportError:
     from model_catalog import _LazyModelCapabilities, agy_account_status, fetch_picker_models
 
 try:
-    from .runtime import close_session as runtime_close_session, run_turn
+    from .runtime import (
+        close_session as runtime_close_session,
+        compact_session,
+        run_turn,
+    )
 except ImportError:
-    from runtime import close_session as runtime_close_session, run_turn
+    from runtime import (
+        close_session as runtime_close_session,
+        compact_session,
+        run_turn,
+    )
 
 try:
     from .session_proc import close_all
 except ImportError:
     from session_proc import close_all
 
-__all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "register"]
+__all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "compact_session", "register"]
 
 AGY_ACCOUNT_CARD = {
     "name": "Antigravity (ACP)",

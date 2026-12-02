@@ -15,7 +15,7 @@ import mcp_attach
 from acp_client import AcpClient
 from errors import AcpRejectedError, AgyNotFoundError, AgyPromptTimeoutError, AuthRequiredError
 from fakes import StdioPeer
-from fakes_proc import PERMISSION_OPTIONS, McpProbe, MemoryStore, ScopedStore, boot
+from fakes_proc import PERMISSION_OPTIONS, Agent, McpProbe, MemoryStore, ScopedStore, boot
 from project_dirs import dirs_fingerprint
 import session_proc
 from session_proc import close_session, ensure, has_live, prompt
@@ -103,10 +103,20 @@ def test_spawn_copies_env_and_keeps_parent_unchanged(monkeypatch, tmp_path: Path
     assert report["env"]["HOME"] == before["HOME"]
     assert world.mcp.acquires == 1
     assert world.mcp.registers == [world.agent]
+    # The binding is written by the runtime after the turn commits, never here.
+    assert (world.agent.session_id, "hermes_agy_acp") not in world.agent.session_db.values
+    assert session_proc.persist_binding(world.agent, result.proc) is True
     binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
     assert binding["agy_version"] == "9.9.9"
     assert binding["session_id"] == "acp-env"
-    assert set(binding) == {"session_id", "cwd", "dirs_fingerprint", "agy_version"}
+    assert set(binding) == {
+        "session_id",
+        "cwd",
+        "dirs_fingerprint",
+        "prompt_fingerprint",
+        "mcp_fingerprint",
+        "agy_version",
+    }
     created = [item for item in report["methods"] if item["method"] == "session/new"][0]
     assert "additionalDirectories" not in created["params"]
     assert created["params"]["mcpServers"][0]["name"]
@@ -178,6 +188,7 @@ def test_resume_then_load_falls_through_to_new(monkeypatch, tmp_path: Path) -> N
     world.write({"initialize": {"agentInfo": {"version": "1.5.21"}}, "session_id": "acp-first"})
     created = ensure(world.agent)
     assert created.is_new_session is True
+    assert session_proc.persist_binding(world.agent, created.proc) is True
     close_session(world.agent)
     assert has_live(world.agent) is False
     kept = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
@@ -227,7 +238,8 @@ def test_scoped_store_shape(monkeypatch, tmp_path: Path) -> None:
     store = ScopedStore()
     world = boot(monkeypatch, tmp_path, session_id="sess-scoped", store=store)
     world.write({"session_id": "acp-scoped"})
-    ensure(world.agent)
+    ensured = ensure(world.agent)
+    assert session_proc.persist_binding(world.agent, ensured.proc) is True
     assert store.values["hermes_agy_acp"]["session_id"] == "acp-scoped"
     assert any(call[0] == "patch" and len(call[1]) == 1 for call in store.calls)
 
@@ -405,6 +417,7 @@ def test_close_is_idempotent_and_isolates_listeners(monkeypatch, tmp_path: Path)
     second.activate()
     right = ensure(second.agent)
     assert first.mcp.acquires == 2
+    assert session_proc.persist_binding(first.agent, left.proc) is True
     binding = dict(first.agent.session_db.values[(first.agent.session_id, "hermes_agy_acp")])
     close_session(first.agent)
     close_session(first.agent)
@@ -595,7 +608,8 @@ def test_writable_persistence_sessions_store_the_binding(monkeypatch, tmp_path: 
     world = boot(monkeypatch, tmp_path, session_id="sess-persist", store=decoy)
     world.agent.persistence = _Persistence(sessions, read_only=False)
     world.write({"session_id": "acp-persist"})
-    ensure(world.agent)
+    ensured = ensure(world.agent)
+    assert session_proc.persist_binding(world.agent, ensured.proc) is True
     stored = sessions.values[(world.agent.session_id, "hermes_agy_acp")]
     assert stored["session_id"] == "acp-persist"
     assert stored["cwd"] == os.path.realpath(world.work)
@@ -622,7 +636,8 @@ def test_client_store_writes_when_persistence_is_missing(monkeypatch, tmp_path: 
     world.agent.session_db = None
     setattr(world.agent, "_session_db", client)
     world.write({"session_id": "acp-client"})
-    ensure(world.agent)
+    ensured = ensure(world.agent)
+    assert session_proc.persist_binding(world.agent, ensured.proc) is True
     stored = client.values[(world.agent.session_id, "hermes_agy_acp")]
     assert stored["session_id"] == "acp-client"
     assert client.patches == 1
@@ -641,7 +656,8 @@ def test_client_store_writes_when_persistence_is_read_only(monkeypatch, tmp_path
     world.agent.session_db = None
     setattr(world.agent, "_session_db", client)
     world.write({"session_id": "acp-ro-client"})
-    ensure(world.agent)
+    ensured = ensure(world.agent)
+    assert session_proc.persist_binding(world.agent, ensured.proc) is True
     assert readonly.patches == 0
     assert client.values[(world.agent.session_id, "hermes_agy_acp")]["session_id"] == "acp-ro-client"
     assert client.patches == 1
@@ -663,6 +679,7 @@ def test_readonly_persistence_is_only_a_fallback_reader(monkeypatch, tmp_path: P
     resumed = ensure(world.agent)
     assert resumed.is_new_session is False
     assert sessions.patches == 0
+    assert session_proc.persist_binding(world.agent, resumed.proc) is True
     written = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
     assert written["session_id"] == "acp-from-readonly"
     assert world.report()["methods"][1]["params"]["sessionId"] == "acp-from-readonly"
@@ -676,7 +693,8 @@ def test_noop_gateway_store_falls_through_after_readback(monkeypatch, tmp_path: 
     world.agent.persistence = _Persistence(noop_sessions, read_only=False)
     setattr(world.agent, "_session_db", client)
     world.write({"session_id": "acp-gateway"})
-    ensure(world.agent)
+    ensured = ensure(world.agent)
+    assert session_proc.persist_binding(world.agent, ensured.proc) is True
     assert noop_sessions.patches >= 1
     assert gateway.patches >= 1
     stored = client.values[(world.agent.session_id, "hermes_agy_acp")]
@@ -796,7 +814,8 @@ def test_prompt_timeout_cancels_and_next_ensure_replaces(monkeypatch, tmp_path: 
     assert proc.popen.poll() is not None
     assert replaced.proc is not proc
     assert replaced.proc.stale is False
-    assert replaced.is_new_session is False
+    # A retired child costs its binding: the replacement opens a fresh session.
+    assert replaced.is_new_session is True
 
 
 def test_proc_map_mutations_hold_the_guard(monkeypatch, tmp_path: Path) -> None:
@@ -1096,3 +1115,289 @@ def test_stream_delta_callback_receives_live_chunks_in_order() -> None:
     once = session_proc._drain_turn(twin, _turn_proc(), None, again, 2)
     assert once["final_response"] == "Z"
     assert both == ["Z"]
+
+
+def _params(report: dict, method: str) -> dict:
+    for item in report.get("methods") or []:
+        if item.get("method") == method:
+            return item.get("params") or {}
+    return {}
+
+
+def _config_options(report: dict) -> list[tuple[str, str]]:
+    return [
+        (str(item["params"].get("configId")), str(item["params"].get("value")))
+        for item in report.get("methods") or []
+        if item.get("method") == "session/set_config_option"
+    ]
+
+
+def _capabilities(flag: object) -> dict:
+    return {"agentCapabilities": {"_meta": {"antigravity": {"systemPrompt": {"append": flag}}}}}
+
+
+class _Meter:
+    def __init__(self) -> None:
+        self.compression_count = 0
+        self.context_length = 0
+        self.updates: list[dict] = []
+
+    def update_from_response(self, payload: dict) -> None:
+        self.updates.append(payload)
+
+
+def test_session_cwd_prefers_an_existing_agent_directory(monkeypatch, tmp_path: Path) -> None:
+    preferred = tmp_path / "preferred"
+    preferred.mkdir()
+    fallback = tmp_path / "fallback"
+    agent = type("CwdAgent", (), {})()
+    monkeypatch.setattr(session_proc, "resolve_agent_cwd", lambda: fallback)
+
+    setattr(agent, "session_cwd", str(preferred))
+    assert session_proc._session_cwd(agent) == os.path.realpath(preferred)
+
+    setattr(agent, "session_cwd", str(tmp_path / "gone"))
+    assert session_proc._session_cwd(agent) == os.path.realpath(fallback)
+
+    setattr(agent, "session_cwd", "   ")
+    assert session_proc._session_cwd(agent) == os.path.realpath(fallback)
+    assert session_proc._session_cwd() == os.path.realpath(fallback)
+
+
+def test_proc_defaults_keep_system_prompt_append_off() -> None:
+    proc = session_proc.Proc(popen=_Live(), client=None, cwd="/tmp", dirs_fingerprint="fp")
+    assert proc.supports_system_prompt_append is False
+    assert proc.prompt_fingerprint == ""
+    assert proc.mcp_fingerprint == ""
+    assert proc.applied_thought_level is None
+    assert proc.applied_mode == "default"
+
+
+def test_system_prompt_append_is_sent_when_agy_advertises_it(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-prompt")
+    setattr(world.agent, "_cached_system_prompt", "You are Hermes.")
+    world.write({"initialize": _capabilities(True), "session_id": "acp-prompt"})
+    created = ensure(world.agent)
+    assert created.proc.supports_system_prompt_append is True
+    assert created.proc.prompt_fingerprint
+    created_params = _params(world.report(), "session/new")
+    assert created_params["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "You are Hermes."}}
+    }
+
+
+def test_system_prompt_append_stays_off_without_an_explicit_true(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-no-prompt")
+    setattr(world.agent, "_cached_system_prompt", "You are Hermes.")
+    world.write({"initialize": _capabilities("yes"), "session_id": "acp-no-meta"})
+    created = ensure(world.agent)
+    assert created.proc.supports_system_prompt_append is False
+    created_params = _params(world.report(), "session/new")
+    assert "_meta" not in created_params
+    assert created.proc.prompt_fingerprint
+
+    bare = boot(monkeypatch, tmp_path, name="bare", session_id="sess-no-caps")
+    setattr(bare.agent, "_cached_system_prompt", "You are Hermes.")
+    bare.write({"session_id": "acp-bare"})
+    assert ensure(bare.agent).proc.supports_system_prompt_append is False
+    assert "_meta" not in _params(bare.report(), "session/new")
+
+
+def test_prompt_change_retires_the_child_and_clears_the_binding(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-prompt-change")
+    setattr(world.agent, "_cached_system_prompt", "prompt A")
+    world.write({"initialize": _capabilities(True), "session_id": "acp-a"})
+    first = ensure(world.agent)
+    assert first.is_new_session is True
+    assert session_proc.persist_binding(world.agent, first.proc) is True
+
+    setattr(world.agent, "_cached_system_prompt", "prompt B")
+    world.write({"initialize": _capabilities(True), "session_id": "acp-b"})
+    second = ensure(world.agent)
+    assert second.proc is not first.proc
+    assert second.is_new_session is True
+    assert world.spawns() == 2
+    assert first.proc.popen.poll() is not None
+    assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] is None
+    assert _params(world.report(), "session/new")["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": "prompt B"}}
+    }
+
+
+def test_mcp_inventory_change_retires_the_child(monkeypatch, tmp_path: Path) -> None:
+    from session_config import ForwardedMcpConfig
+
+    state = {"fingerprint": "fp-one"}
+
+    def forwarded() -> ForwardedMcpConfig:
+        return ForwardedMcpConfig(entries=(), fingerprint=state["fingerprint"], secrets=())
+
+    world = boot(monkeypatch, tmp_path, session_id="sess-mcp-change")
+    monkeypatch.setattr(session_proc, "load_forwarded_mcp_servers", forwarded)
+    world.write({"session_id": "acp-mcp-one"})
+    first = ensure(world.agent)
+    assert ensure(world.agent).proc is first.proc
+
+    state["fingerprint"] = "fp-two"
+    world.write({"session_id": "acp-mcp-two"})
+    second = ensure(world.agent)
+    assert second.proc is not first.proc
+    assert second.is_new_session is True
+    assert second.proc.mcp_fingerprint == "fp-two"
+    assert world.spawns() == 2
+
+
+def test_resume_failure_clears_the_binding_and_reports_it(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-notice")
+    cwd = os.path.realpath(str(world.work))
+    world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = {
+        "session_id": "acp-gone",
+        "cwd": cwd,
+        "dirs_fingerprint": dirs_fingerprint([]),
+        "prompt_fingerprint": "",
+        "mcp_fingerprint": "",
+        "agy_version": "1.5.21",
+    }
+    notices: list[str] = []
+    setattr(world.agent, "_emit_diagnostic_status", notices.append)
+    world.write({
+        "session_id": "acp-fresh",
+        "errors": {
+            "session/resume": {"code": -32601, "message": "missing"},
+            "session/load": {"code": -32601, "message": "missing"},
+        },
+    })
+    fresh = ensure(world.agent)
+    assert fresh.is_new_session is True
+    assert notices == [session_proc._RESUME_FALLBACK_NOTICE]
+    assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] is None
+
+
+def test_identity_mismatch_clears_the_binding_and_opens_a_new_session(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-mismatch")
+    cwd = os.path.realpath(str(world.work))
+    world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = {
+        "session_id": "acp-other-prompt",
+        "cwd": cwd,
+        "dirs_fingerprint": dirs_fingerprint([]),
+        "prompt_fingerprint": "not-the-current-prompt",
+        "mcp_fingerprint": "",
+        "agy_version": "1.5.21",
+    }
+    world.write({"session_id": "acp-fresh-prompt"})
+    created = ensure(world.agent)
+    assert created.is_new_session is True
+    assert "session/resume" not in _methods(world.report())
+    assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] is None
+
+
+def test_clean_close_sends_session_close(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-close")
+    world.write({"session_id": "acp-close"})
+    ensure(world.agent)
+    close_session(world.agent)
+    closes = [item for item in world.report()["methods"] if item["method"] == "session/close"]
+    assert len(closes) == 1
+    assert closes[0]["params"]["sessionId"] == "acp-close"
+    assert has_live(world.agent) is False
+
+
+def test_stale_and_dead_children_skip_session_close(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-skip-close")
+    world.write({"session_id": "acp-stale-close"})
+    stale = ensure(world.agent).proc
+    stale.stale = True
+    close_session(world.agent)
+    assert "session/close" not in _methods(world.report())
+
+    world.write({"session_id": "acp-dead-close"})
+    dead = ensure(world.agent).proc
+    dead.popen.kill()
+    dead.popen.wait(timeout=2)
+    close_session(world.agent)
+    assert "session/close" not in _methods(world.report())
+
+
+def test_thought_level_override_is_sent_when_it_differs_from_the_suffix(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, model="gemini-3-pro-low")
+    setattr(world.agent, "reasoning_config", {"effort": "max"})
+    world.write({"session_id": "acp-thought"})
+    proc = ensure(world.agent).proc
+    assert _config_options(world.report()) == [("thought_level", "xhigh")]
+    assert proc.applied_thought_level == "xhigh"
+
+
+def test_thought_level_override_is_skipped_when_the_suffix_already_matches(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, model="gemini-3-pro-xhigh")
+    setattr(world.agent, "reasoning_config", {"effort": "max"})
+    world.write({"session_id": "acp-thought-skip"})
+    proc = ensure(world.agent).proc
+    assert _config_options(world.report()) == []
+    assert proc.applied_thought_level is None
+
+
+def test_plan_mode_is_sent_and_default_is_not(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-mode")
+    world.write({"session_id": "acp-mode"})
+    assert ensure(world.agent).proc.applied_mode == "default"
+    assert _config_options(world.report()) == []
+
+    setattr(world.agent, "acp_mode", "plan")
+    ensure(world.agent)
+    assert _config_options(world.report()) == [("mode", "plan")]
+
+    setattr(world.agent, "acp_mode", "")
+    ensure(world.agent)
+    assert _config_options(world.report()) == [("mode", "plan"), ("mode", "default")]
+
+
+def test_compact_session_needs_a_live_child() -> None:
+    assert session_proc.compact_session(Agent(session_id="sess-compact-none")) == {
+        "compacted": False,
+        "error": "no_live_session",
+    }
+
+
+def test_compact_session_prompts_and_updates_the_meter(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-compact")
+    meter = _Meter()
+    setattr(world.agent, "context_compressor", meter)
+    world.write({
+        "session_id": "acp-compact",
+        "prompts": [{
+            "updates_before": ["compacted"],
+            "raw_updates_before": [{"sessionUpdate": "usage_update", "used": 640, "size": 8192}],
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 40, "outputTokens": 2, "totalTokens": 42},
+        }],
+    })
+    ensure(world.agent)
+    outcome = session_proc.compact_session(world.agent)
+    assert outcome["compacted"] is True
+    assert outcome["stop_reason"] == "end_turn"
+    assert outcome["context_used"] == 640
+    assert outcome["context_window"] == 8192
+    assert _prompt_text(world.report()) == "/compact"
+    assert meter.compression_count == 1
+    assert meter.context_length == 8192
+    assert meter.updates == [{"prompt_tokens": 640, "completion_tokens": 0, "total_tokens": 640}]
+
+
+def test_binding_helpers_need_a_persisted_session() -> None:
+    proc = session_proc.Proc(popen=_Live(), client=None, cwd="/tmp", dirs_fingerprint="fp")
+    assert session_proc.persist_binding(Agent(session_id="sess-empty"), proc) is False
+
+    blank = Agent(session_id="   ")
+    assert session_proc.persist_binding(blank, proc) is False
+    assert session_proc.clear_binding(blank) is False
+    assert blank.session_db.calls == []

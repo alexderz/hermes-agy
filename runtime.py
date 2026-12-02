@@ -3,6 +3,11 @@
 Admission runs before any child is spawned. Permission workers stay inside
 ``session_proc``. Steer text is recorded and returned to Hermes so the core
 requeues it; this module does not send ``session/steer``.
+
+The turn's projected transcript rows come from ``event_projector`` through
+``session_proc``. They are scrubbed for storage, spliced into the caller's
+message list, and flushed before the session binding is written, so a binding
+never names a turn that was not persisted.
 """
 
 from __future__ import annotations
@@ -63,8 +68,11 @@ try:
         PROMPT_TIMEOUT,
         TransportSignal,
         cancel,
+        clear_binding,
         close_session as close_proc,
+        compact_session,
         ensure,
+        persist_binding,
         prompt,
     )
 except ImportError:
@@ -72,26 +80,46 @@ except ImportError:
         PROMPT_TIMEOUT,
         TransportSignal,
         cancel,
+        clear_binding,
         close_session as close_proc,
+        compact_session,
         ensure,
+        persist_binding,
         prompt,
     )
 
-__all__ = ["close_session", "requeued_steers", "run_turn"]
+try:
+    from .turn_accounting import (
+        apply_output_hooks,
+        consume_user_interrupt,
+        map_legacy_usage,
+        record_turn_usage,
+        redact_projected_messages,
+        run_post_turn_hooks,
+    )
+except ImportError:
+    from turn_accounting import (
+        apply_output_hooks,
+        consume_user_interrupt,
+        map_legacy_usage,
+        record_turn_usage,
+        redact_projected_messages,
+        run_post_turn_hooks,
+    )
+
+__all__ = ["close_session", "compact_session", "requeued_steers", "run_turn"]
 
 logger = logging.getLogger(__name__)
 
 _STEER_LIMIT = 32
 requeued_steers: list[str] = []
 
-_USAGE_FIELDS = (
-    ("inputTokens", "input_tokens"),
-    ("outputTokens", "output_tokens"),
-    ("cachedReadTokens", "cached_read_tokens"),
-    ("cachedWriteTokens", "cached_write_tokens"),
-    ("thoughtTokens", "thought_tokens"),
-    ("totalTokens", "total_tokens"),
+_CHECKPOINT_BLOCKED = (
+    "BLOCKED_MISSING_PREREQUISITE: required pre-compress checkpoint unavailable: "
+    "agy_acp_delegated owns the authoritative thread and compacts it "
+    "without a truthful pre-compaction transcript boundary"
 )
+
 _RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
 _RPC_REJECT = frozenset({-32601, -32602, "-32601", "-32602"})
 
@@ -106,7 +134,12 @@ def run_turn(
     turn_id: str | None = None,
 ) -> dict:
     """Run one delegated turn. Accepts the delegated-runtime positional and keyword forms."""
-    del original_user_message, effective_task_id, should_review_memory, turn_id
+    del effective_task_id
+    if getattr(agent, "compression_checkpoint_required", False) is True:
+        # ``agy`` owns the thread and compacts it itself. A pre-compaction
+        # transcript boundary Hermes never observed cannot be promised, so the
+        # turn stops before a child is spawned rather than reporting a false one.
+        raise RuntimeError(_CHECKPOINT_BLOCKED)
     copied = _copy_messages(messages)
     ephemeral = is_ephemeral_turn(agent)
     try:
@@ -134,9 +167,17 @@ def run_turn(
                 blocks = apply_history_seed(blocks, seed)
         outcome = prompt(agent, ensured.proc, blocks, timeout=PROMPT_TIMEOUT)
         live = messages if isinstance(messages, list) else copied
-        return _success(live, outcome, agent)
+        return _success(
+            live,
+            outcome,
+            agent,
+            proc=ensured.proc,
+            original_user_message=original_user_message or user_message,
+            should_review_memory=should_review_memory,
+            turn_id=turn_id,
+        )
     except Exception as exc:
-        return _failure(exc, copied)
+        return _failure(exc, copied, agent=agent)
     finally:
         dispose()
         if ephemeral:
@@ -160,36 +201,143 @@ def _remember_steer(text: str) -> None:
         del requeued_steers[:extra]
 
 
-def _success(messages: list, outcome: dict, agent: Any = None) -> dict:
-    text = outcome.get("final_response") if isinstance(outcome, dict) else ""
-    if not isinstance(text, str):
-        text = "" if text is None else str(text)
-    stop_reason = outcome.get("stop_reason") if isinstance(outcome, dict) else ""
-    interrupted = bool(
-        (isinstance(outcome, dict) and outcome.get("interrupted"))
-        or stop_reason == "cancelled"
+def _success(
+    messages: Any,
+    outcome: dict,
+    agent: Any = None,
+    *,
+    proc: Any = None,
+    original_user_message: str = "",
+    should_review_memory: bool = False,
+    turn_id: str | None = None,
+) -> dict:
+    """Fold one finished prompt into the caller's transcript, accounting, and binding."""
+    payload = outcome if isinstance(outcome, dict) else {}
+    raw_text = payload.get("final_response", "")
+    if not isinstance(raw_text, str):
+        raw_text = "" if raw_text is None else str(raw_text)
+    projected = _projected_rows(payload.get("projected_messages"), raw_text)
+    tool_iterations = _tool_iterations(payload.get("tool_iterations"))
+    stop_reason = payload.get("stop_reason", "")
+    outcome_interrupted = bool(payload.get("interrupted")) or stop_reason == "cancelled"
+    user_interrupted, interrupt_message = consume_user_interrupt(agent, active=True)
+    interrupted = bool(outcome_interrupted or user_interrupted)
+    hook_out = apply_output_hooks(
+        agent, projected, raw_text, interrupted=interrupted, turn_id=turn_id
     )
-    completed = not interrupted
-    if isinstance(messages, list):
-        messages_out = messages
-    else:
-        messages_out = [] if messages is None else list(messages)
-    messages_out.append({"role": "assistant", "content": text})
+    final_text = hook_out.final_response
+    redact_projected_messages(projected, extra_secrets=_attachment_secrets(proc))
+    messages_out = messages if isinstance(messages, list) else _copy_messages(messages)
+    messages_out.extend(projected)
+    persisted = _persist_turn(agent, messages_out)
+    _persist_binding(agent, proc, persisted)
+    usage_summary = record_turn_usage(
+        agent,
+        payload.get("usage"),
+        context_used=payload.get("context_used"),
+        context_window=payload.get("context_window"),
+    )
+    legacy_usage = map_legacy_usage(payload.get("usage"))
+    run_post_turn_hooks(
+        agent,
+        messages=messages_out,
+        original_user_message=original_user_message,
+        final_response=final_text,
+        tool_iterations=tool_iterations,
+        interrupted=interrupted,
+        error=None,
+        should_review_memory=bool(should_review_memory),
+    )
+    session_title = _session_title(agent, payload.get("session_title"))
     result: dict[str, Any] = {
-        "final_response": text,
+        "final_response": final_text,
         "messages": messages_out,
         "api_calls": 1,
         "interrupted": interrupted,
-        "completed": completed,
-        "partial": not completed,
+        "completed": not interrupted,
+        "partial": interrupted,
         "error": None,
     }
-    usage = _map_usage(outcome.get("usage") if isinstance(outcome, dict) else None)
-    if usage is not None:
-        result["usage"] = usage
-    if _persist_turn(agent, messages_out):
+    if interrupt_message is not None:
+        result["interrupt_message"] = interrupt_message
+    if hook_out.response_transformed:
+        result["response_transformed"] = True
+        result["pre_transform_response"] = hook_out.pre_transform_response
+    if legacy_usage is not None:
+        result["usage"] = legacy_usage
+    if isinstance(usage_summary, dict):
+        for key, value in usage_summary.items():
+            result[key] = value
+    if persisted:
         result["agent_persisted"] = True
+    if session_title:
+        result["session_title"] = session_title
     return result
+
+
+def _projected_rows(projected: Any, raw_text: str) -> list[dict[str, Any]]:
+    """Projected transcript rows, synthesised when a test double omits them."""
+    rows: list[dict[str, Any]] = []
+    if isinstance(projected, list):
+        rows = [dict(row) for row in projected if isinstance(row, dict)]
+    if not rows:
+        rows = [{"role": "assistant", "content": raw_text}]
+    return rows
+
+
+def _tool_iterations(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(value, 0)
+
+
+def _attachment_secrets(proc: Any) -> tuple[str, ...]:
+    """Bridge and forwarded MCP secrets for the storage-boundary scrub."""
+    if proc is None:
+        return ()
+    att = getattr(proc, "attachment", None)
+    if not isinstance(att, dict):
+        return ()
+    try:
+        return attachment_secrets(att)  # pyright: ignore[reportArgumentType] - TypedDict is a dict
+    except (Exception, SystemExit):
+        logger.debug("attachment secrets were not readable", exc_info=True)
+        return ()
+
+
+def _persist_binding(agent: Any, proc: Any, persisted: bool) -> bool:
+    """Write the binding only once the transcript is committed.
+
+    When the agent has no flushable session database there is nothing to commit,
+    so the binding is written directly unless persistence is disabled.
+    """
+    if proc is None or getattr(proc, "stale", False):
+        return False
+    has_flushable_db = (
+        agent is not None
+        and getattr(agent, "_session_db", None) is not None
+        and callable(getattr(agent, "_flush_messages_to_session_db", None))
+    )
+    if persisted or (not has_flushable_db and not getattr(agent, "_persist_disabled", False)):
+        try:
+            return bool(persist_binding(agent, proc))
+        except (Exception, SystemExit):
+            logger.debug("session binding was not persisted", exc_info=True)
+    return False
+
+
+def _session_title(agent: Any, title: Any) -> str:
+    """Surface a title ``agy`` reported, and hand it to the agent when it listens."""
+    if not isinstance(title, str) or not title.strip():
+        return ""
+    name = title.strip()
+    notify = getattr(agent, "on_session_title", None)
+    if callable(notify):
+        try:
+            notify(name)
+        except Exception:
+            logger.debug("session title callback raised", exc_info=True)
+    return name
 
 
 def _persist_turn(agent: Any, messages_out: list) -> bool:
@@ -223,9 +371,27 @@ def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
     }
 
 
-def _failure(exc: BaseException, messages: list) -> dict:
+def _failure(exc: BaseException, messages: list, agent: Any = None) -> dict:
+    """Map a failed turn onto ``error`` and consume any pending interrupt."""
     if isinstance(exc, CallerKindRefusedError):
         return _refusal(exc, messages)
+    user_interrupted, interrupt_message = consume_user_interrupt(agent, active=True)
+    if isinstance(exc, (AgyExitedError, AgyPromptTimeoutError)):
+        # The child could not be trusted to hold the session, so the stored
+        # binding must not be resumed next turn.
+        try:
+            clear_binding(agent)
+        except (Exception, SystemExit):
+            logger.debug("session binding was not cleared", exc_info=True)
+    result = _error_result(exc, messages)
+    if user_interrupted:
+        result["interrupted"] = True
+    if interrupt_message is not None:
+        result["interrupt_message"] = interrupt_message
+    return result
+
+
+def _error_result(exc: BaseException, messages: list) -> dict:
     if isinstance(exc, AgyNotFoundError):
         return _fail("agy_not_found", messages, api_calls=0)
     if isinstance(exc, AuthRequiredError):
@@ -272,15 +438,3 @@ def _copy_messages(messages: Any) -> list:
         return list(messages)
     except TypeError:
         return []
-
-
-def _map_usage(usage: Any) -> dict | None:
-    if not isinstance(usage, dict):
-        return None
-    mapped: dict[str, Any] = {}
-    for camel, snake in _USAGE_FIELDS:
-        if camel in usage:
-            mapped[snake] = usage[camel]
-        elif snake in usage:
-            mapped[snake] = usage[snake]
-    return mapped or None

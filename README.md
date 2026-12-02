@@ -6,6 +6,15 @@ Antigravity stays the agent. The plugin starts the unmodified `agy acp` command 
 
 The plugin is standalone. `plugin.yaml` sits next to `__init__.py` at the repository root. Runtime code uses the Python standard library only.
 
+## What 0.2.0 adds
+
+- **System prompt append.** When `agy` advertises `agentCapabilities._meta.antigravity.systemPrompt.append`, the composed Hermes system prompt is sent as `_meta` on `session/new`, `session/resume`, and `session/load`. An `agy` that does not advertise it explicitly gets no `_meta`, so a prompt is never silently dropped.
+- **Tool cards and transcript rows.** `tool_call` / `tool_call_update` events become one deduplicated tool card each plus OpenAI-shaped `assistant` + `tool` transcript rows. Interim commentary before a tool call is separated from the final answer, and the stored transcript never ends on a `tool` row.
+- **Usage accounting.** ACP `inputTokens` is already uncached input, so the prompt size is `inputTokens + cachedReadTokens + cachedWriteTokens`. Session counters, the context meter (`context_length` from `usage_update.size`), and the durable usage queue are all updated per turn.
+- **Forwarded MCP servers.** User `mcp_servers` entries from the profile `config.yaml` are attached after the `hermes-tools` bridge entry. `${VAR}` references resolve through the secret scope, OAuth-only servers without static headers are skipped, and a non-secret fingerprint decides session reuse.
+- **Reasoning effort and modes.** `reasoning_config` effort is clamped onto `low` / `medium` / `high` / `xhigh` and sent as `thought_level` only when it differs from the model id suffix. The ACP mode is `default` or `plan`, chosen from `agent.acp_mode`, the plugin config, or a read-only security mode. No bypass mode is ever forwarded.
+- **Session hygiene and `/compact`.** A live child is reused only when the working directory, project directories, system prompt fingerprint, and MCP fingerprint all still match; otherwise it is retired and its stored binding is cleared. `compact_session(agent)` prompts the live session with `/compact` and folds the returned context figures into the meter.
+
 ## Prerequisites
 
 - Hermes Agent `>=0.23.4`.
@@ -92,11 +101,17 @@ The plugin never reads, copies, or symlinks Antigravity OAuth tokens or macOS Ke
 
 `agy` 1.5.21 accepts ACP image blocks, embedded text resources, and file links. Hermes image parts and files that already live in the inbound attachment cache are sent that way. Remote URLs stay in the text. Only regular files inside those cache directories are read.
 
-Message chunks from `session/update` go to `stream_delta_callback`, and also to `stream_callback` when that is a different callable. Thought chunks go to `reasoning_callback` and stay out of the final reply.
+Message chunks from `session/update` go to `_fire_stream_delta` when the agent has it, else to `stream_delta_callback` and to `stream_callback` when that is a different callable. Thought chunks go to `_fire_reasoning_delta`, else `reasoning_callback`, and stay out of the final reply. With `_hold_stream` set, the fallback callbacks stay silent and only non-final commentary is marked hidden.
+
+Tool calls become one card per `toolCallId`: `tool_progress_callback("tool.started", ...)` once, then `tool_progress_callback("tool.completed", ...)` with the duration and error flag, plus `tool_complete_callback` with the display-safe arguments and the result.
 
 A prompt ends after 300 seconds without an update or a permission request. Each of those events resets the idle timer. The turn also ends at 1800 seconds.
 
-A finished turn sets `completed`, `partial`, and `error`. `completed` is true when the turn was not interrupted. The assistant reply is appended to the caller's message list. When that agent has a session database, the list is flushed and `agent_persisted` is set.
+A finished turn sets `completed`, `partial`, and `error`. `completed` is true when the turn was not interrupted. The projected rows are scrubbed for storage and appended to the caller's message list. When that agent has a session database, the list is flushed and `agent_persisted` is set. The ACP session binding is written only after that flush succeeds, so a turn that fails to commit is never resumed. `session_title` from `session_info_update` is returned, and passed to `agent.on_session_title` when that callable exists.
+
+A pending user interrupt is consumed on success and on failure, and reported as `interrupted` with its `interrupt_message`. An `agy` exit or prompt timeout also clears the stored binding, because that child can no longer be trusted to hold the session.
+
+`agy` owns the conversation thread and compacts it itself. A turn whose agent reports `compression_checkpoint_required` therefore fails closed with `BLOCKED_MISSING_PREREQUISITE` before any child is spawned, instead of claiming a pre-compaction boundary Hermes never observed.
 
 ## Known `agy` 1.5.21 cold start
 
@@ -112,4 +127,4 @@ Adapted `project_sync` SQLite lookup patterns come from Hermes Agent ([NousResea
 
 ## Rollback
 
-Disable `hermes-agy`, or stop selecting `agy_acp_delegated`. Unload reaps each process group and releases each acquired listener once. There is no `state.db` migration to undo. A saved binding may remain. It holds no bootstrap and no socket path. The ACP session id inside it is still a bearer handle for `agy`'s store, so treat a restored profile as sensitive even after uninstall.
+Disable `hermes-agy`, or stop selecting `agy_acp_delegated`. Unload reaps each process group and releases each acquired listener once. There is no `state.db` migration to undo. A saved binding may remain. It holds no bootstrap and no socket path: only the ACP session id, the working directory, the directory, system prompt, and MCP fingerprints, and the `agy` version. The ACP session id inside it is still a bearer handle for `agy`'s store, so treat a restored profile as sensitive even after uninstall.

@@ -406,6 +406,7 @@ class _Server:
             return
         for text in spec.get("updates_before") or []:
             self._update(str(text))
+        self._raw_updates(spec.get("raw_updates_before"))
         if spec.get("cold_update"):
             self._update("context deadline exceeded during mcp preload")
         perms: list[dict] = []
@@ -421,11 +422,13 @@ class _Server:
             self._send_permission(perm_id, perm)
         for text in spec.get("updates_during") or []:
             self._update(str(text))
+        self._raw_updates(spec.get("raw_updates_during"))
         if pending:
             self.waiting = {"msg_id": msg_id, "spec": spec, "pending": pending}
             return
         for text in spec.get("updates_after") or []:
             self._update(str(text))
+        self._raw_updates(spec.get("raw_updates_after"))
         self._send_result(msg_id, _prompt_result(spec))
 
     def _finish_prompt(self) -> None:
@@ -436,7 +439,22 @@ class _Server:
         self.waiting = None
         for text in spec.get("updates_after") or []:
             self._update(str(text))
+        self._raw_updates(spec.get("raw_updates_after"))
         self._send_result(msg_id, _prompt_result(spec))
+
+    def _raw_updates(self, updates: Any) -> None:
+        """Emit verbatim ``session/update`` payloads from the prompt spec."""
+        if not isinstance(updates, list):
+            return
+        for payload in updates:
+            if isinstance(payload, dict):
+                self._emit(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {"update": payload},
+                    }
+                )
 
     def _next_prompt(self) -> dict:
         prompts = self.cfg.get("prompts")

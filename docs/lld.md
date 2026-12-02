@@ -29,6 +29,9 @@ hermes-agy/
   history_seed.py
   approval_policy.py
   model_catalog.py
+  event_projector.py
+  turn_accounting.py
+  session_config.py
   session_proc.py
   runtime.py
   errors.py
@@ -144,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.1.2"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.0"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -323,7 +326,9 @@ The worker's result is written only when `claim_permission(req_id)` returns true
 
 Map key is `(os.path.realpath(str(get_hermes_home())), session_id)`. A blank session id uses `(home, f"ephemeral:{id(agent)}")` so concurrent oneshots never share `(home, "")`. `close_session` drops that ephemeral key from `_LOCKS` when it is the last holder and the process entry is gone. Do not import `hermes_home_key`.
 
-Binding `{session_id, cwd, dirs_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. Read and write are skipped when the Hermes session id is blank or `_persist_disabled` is true, so a fork or a session-less turn cannot read or overwrite another session's `hermes_agy_acp` row. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
+Binding `{session_id, cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. Read and write are skipped when the Hermes session id is blank or `_persist_disabled` is true, so a fork or a session-less turn cannot read or overwrite another session's `hermes_agy_acp` row. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
+
+`persist_binding(agent, proc)` writes all six keys and returns true only when a read-back matches the five identity keys. A v0.1.2 row without fingerprints matches when both are `""`. `clear_binding(agent)` writes `None` through the same writers. Neither is called from `ensure`: the runtime writes the binding after `_persist_turn` succeeds, so a turn that fails to commit is never resumed. Any retire path (`cwd`, dirs, prompt, MCP mismatch, stale, dead) clears the binding before the replacement child opens a session.
 
 ```python
 def _child_env() -> dict:
@@ -338,9 +343,17 @@ def _child_env() -> dict:
 
 `Proc.listener_acquired` copies `attachment["listener_acquired"]`. Close and reap call `release_acquired` once for that flag, then `unregister_child` when a child was registered. `SIGTERM`, wait 3s, `SIGKILL` the process group. The binding stays. The map entry goes.
 
-`ensure` order: dirs, respawn on death or cwd or fingerprint drift, `initialize`, resume, else load, else new (turn-1 seed flag), model selection, patch the binding.
+`ensure` order: resolve `cwd` (`agent.session_cwd` when it names an existing directory, else the cwd rule), merged dirs, forwarded MCP servers (loaded once), reuse when alive and `(cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint)` all match, else retire and clear the binding, then `initialize`, resume, else load, else new (turn-1 seed flag), `set_model`, `set_config_option` for a `thought_level` override that differs from the model suffix, `mode`. No binding write.
+
+`initialize` reads `agentCapabilities._meta.antigravity.systemPrompt.append`; only an explicit `true` sets `Proc.supports_system_prompt_append`. When it is set and the composed prompt is non-empty, `session/new`, `session/resume`, and `session/load` carry `_meta = {"antigravity": {"systemPrompt": {"append": prompt}}}`. A resume that then fails both ways clears the binding, emits `_RESUME_FALLBACK_NOTICE` through `agent._emit_diagnostic_status` when present, and falls back to `session/new`.
+
+`_reap_proc` sends a best-effort `session/close` (3s) only for a child that is alive, not starting, not stale, and has an ACP session id, then fails unclaimed permissions, closes the client, and reaps the process group.
+
+`compact_session(agent, *, timeout=None)` uses only a live child; with none it returns `{"compacted": False, "error": "no_live_session"}`. Otherwise it prompts `/compact`, advances `context_compressor.compression_count`, and folds `context_used` / `context_window` into the meter.
 
 `prompt` does not hold the session lock across the model wait. It snapshots the client and drains a per-turn `queue.Queue` fed by the stdout reader (`("permission", req_id, params)`, `("done", result)`, `("eof", exc)`). For each `("permission", req_id, params)` event popped on the turn thread, it spawns a fresh worker wrapped by a fresh `propagate_context_to_thread(...)` call on the turn thread (avoiding concurrent `contextvars.Context.run` re-entry errors while never blocking the stdout reader).
+
+`_drain_turn` owns one `event_projector.AcpTurnProjector(agent)` per turn. It forwards every `("update", params)` to `projector.on_update`, every permission to `projector.on_permission_request` plus `_handle_permission(client, req_id, params, agent=agent)`, and calls `projector.finish(interrupted=(stop_reason == "cancelled"))` on `("done", result)`. The returned dict carries `final_response`, `projected_messages`, `tool_iterations`, `stop_reason`, `usage`, `context_used`, `context_window`, `session_title`, `available_commands`, `interrupted`.
 
 ### Runtime — `runtime.py`
 
@@ -363,31 +376,40 @@ worker = propagate_context_to_thread(_decide_and_reply)
 threading.Thread(target=worker, args=(req_id, params), daemon=True).start()
 ```
 
-Calling `propagate_context_to_thread` fresh on the turn thread for each permission request gives each concurrent worker its own independent `contextvars.copy_context()` snapshot (preventing `RuntimeError: cannot enter context: already entered`) and the per-thread CLI approval callbacks, installing them for the worker's lifetime and clearing them on exit. `check_all_command_guards(..., approval_callback=None)` and `request_tool_approval(..., approval_callback=None)` then reach the CLI panel and the gateway Webapp card for this `HERMES_SESSION_KEY`. A bare `threading.Thread` target is not used.
+Calling `propagate_context_to_thread` fresh on the turn thread for each permission request gives each concurrent worker its own independent `contextvars.copy_context()` snapshot (preventing `RuntimeError: cannot enter context: already entered`) and the per-thread CLI approval callbacks, installing them for the worker's lifetime and clearing them on exit. `decide(..., approval_callback=cb)` forwards `approval_policy.resolve_agent_approval_callback(agent)` — the agent's callable `approval_callback`, or `None` — into both `check_all_command_guards` and `request_tool_approval`, on top of the propagated CLI callback, so the CLI panel and the gateway Webapp card for this `HERMES_SESSION_KEY` still answer. `runtime.py` never imports `threading`; all permission threads live in `session_proc.py`.
+
+`run_turn` first refuses a turn whose `agent.compression_checkpoint_required` is `True`: it raises `RuntimeError("BLOCKED_MISSING_PREREQUISITE: ...")` before `admit` and before any child exists, because `agy` compacts its own thread and Hermes never observed a pre-compaction boundary.
 
 Success return:
 
 ```python
 {
-  "final_response": "<assembled agent_message_chunk text>",
-  "messages": messages_out,   # caller's list, assistant row appended in place
+  "final_response": "<projected final text>",
+  "messages": messages_out,   # caller's list, projected rows appended in place
   "api_calls": 1,
-  "interrupted": result.stop_reason == "cancelled" or interrupt_flag,
+  "interrupted": stop_reason == "cancelled" or user interrupt,
   "completed": not interrupted,
   "partial": interrupted,
   "error": None,
-  "usage": {
-    "input_tokens": ...,
-    "output_tokens": ...,
-    "cached_read_tokens": ...,
-    "cached_write_tokens": ...,
-    "thought_tokens": ...,
-    "total_tokens": ...,
+  # present when reported / applicable:
+  "interrupt_message": ...,
+  "response_transformed": True, "pre_transform_response": ...,
+  "usage": {  # exact v0.1.2 shape, from map_legacy_usage
+    "input_tokens": ..., "output_tokens": ..., "cached_read_tokens": ...,
+    "cached_write_tokens": ..., "thought_tokens": ..., "total_tokens": ...,
   },
+  "prompt_tokens": ..., "completion_tokens": ..., "total_tokens": ...,
+  "last_prompt_tokens": ..., "input_tokens": ..., "output_tokens": ...,
+  "cache_read_tokens": ..., "cache_write_tokens": ..., "reasoning_tokens": ...,
+  "estimated_cost_usd": 0.0, "cost_status": "included", "cost_source": "subscription",
+  "agent_persisted": True,   # when the flush succeeded
+  "session_title": ...,      # when agy reported one
 }
 ```
 
-`error` is `None` on success, cancel, and permission deny. `completed` is true unless the turn was interrupted, and `partial` is the opposite. The assistant row is appended to the caller's list. When the agent has a session database and persistence is enabled, that list is flushed and `agent_persisted` is true. `should_review_memory` and `effective_task_id` are accepted and ignored.
+Order on the success path: `consume_user_interrupt`, `apply_output_hooks`, `redact_projected_messages(extra_secrets=attachment_secrets(proc.attachment))`, splice the projected rows into the caller's list (in place), `_persist_turn`, `persist_binding` only after that flush lands (or when there is no flushable database and persistence is enabled), `record_turn_usage`, `map_legacy_usage`, `run_post_turn_hooks`, `session_title` (also passed to `agent.on_session_title` when callable).
+
+`error` is `None` on success, cancel, and permission deny. `completed` is true unless the turn was interrupted, and `partial` is the opposite. A pending user interrupt is consumed and reported on both paths. A failure of type `AgyExitedError` or `AgyPromptTimeoutError` also calls `clear_binding`. `should_review_memory` and `turn_id` are used; `effective_task_id` is accepted and ignored.
 
 **Error table.** Fallback only when `error` is one of `_RATE_LIMIT_REASONS`: `rate_limit`, `billing`, `upstream_rate_limit`. `overloaded` classifies as a transport reason and does not activate fallback unless the error text itself classifies as one of those three. Do not put `overloaded` in the fallback column.
 
@@ -415,7 +437,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.1.2"
+version: "0.2.0"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -429,7 +451,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.1.2"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.0"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

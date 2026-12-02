@@ -806,3 +806,122 @@ def test_two_session_allowlist_isolation(monkeypatch, tmp_path: Path) -> None:
     assert box["B"]["final_response"] == "B"
     assert box["A"]["error"] is None
     assert box["B"]["error"] is None
+
+
+class _Meter:
+    def __init__(self) -> None:
+        self.compression_count = 0
+        self.context_length = 0
+        self.updates: list[dict] = []
+
+    def update_from_response(self, payload: dict) -> None:
+        self.updates.append(payload)
+
+
+def test_j5_tool_turn_projects_cards_transcript_and_accounting(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    secret = "hunter2-super-secret"
+    world = boot(monkeypatch, tmp_path, session_id="sess-tools")
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(entries=(), fingerprint="", secrets=(secret,)),
+    )
+    cards: list[tuple] = []
+    completions: list[tuple] = []
+    comments: list[dict] = []
+    deltas: list[str] = []
+    meter = _Meter()
+    setattr(world.agent, "tool_progress_callback", lambda *a, **k: cards.append((a, k)))
+    setattr(world.agent, "tool_complete_callback", lambda *a: completions.append(a))
+    setattr(world.agent, "_emit_interim_assistant_message", comments.append)
+    setattr(world.agent, "stream_delta_callback", deltas.append)
+    setattr(world.agent, "context_compressor", meter)
+    world.write({
+        "session_id": "acp-tools",
+        "prompts": [{
+            "updates_before": ["Checking..."],
+            "raw_updates_before": [
+                {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-1",
+                    "status": "in_progress",
+                    "name": "mcp_hermes-tools_todo_list",
+                    "rawInput": {"action": "list", "token": secret},
+                }
+            ],
+            "raw_updates_after": [
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-1",
+                    "status": "completed",
+                    "content": [
+                        {"type": "content", "content": {"type": "text", "text": "done"}}
+                    ],
+                },
+                {"sessionUpdate": "usage_update", "used": 900, "size": 4096},
+                {"sessionUpdate": "session_info_update", "title": "  Tool turn  "},
+                {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact"}],
+                },
+            ],
+            "stopReason": "end_turn",
+            "usage": {
+                "inputTokens": 11,
+                "outputTokens": 3,
+                "cachedReadTokens": 2,
+                "cachedWriteTokens": 1,
+                "thoughtTokens": 0,
+                "totalTokens": 17,
+            },
+        }],
+    })
+    messages = [{"role": "user", "content": "hi"}]
+    result = runtime.run_turn(world.agent, user_message="hi", messages=messages)
+
+    assert result["error"] is None
+    assert result["final_response"] == "Checking..."
+    assert result["messages"] is messages
+    assert [row["role"] for row in messages] == [
+        "user",
+        "assistant",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert messages[1] == {"role": "assistant", "content": "Checking..."}
+    tool_row = messages[2]["tool_calls"][0]
+    assert tool_row["id"] == "call-1"
+    assert tool_row["function"]["name"] == "todo_list"
+    arguments = json.loads(tool_row["function"]["arguments"])
+    assert arguments["action"] == "list"
+    assert arguments["token"] == "<REDACTED>"
+    assert secret not in messages[2]["tool_calls"][0]["function"]["arguments"]
+    assert messages[3] == {"role": "tool", "tool_call_id": "call-1", "content": "done"}
+    assert messages[4] == {"role": "assistant", "content": "Checking..."}
+
+    started = [card[0] for card in cards if card[0][0] == "tool.started"]
+    completed = [card for card in cards if card[0][0] == "tool.completed"]
+    assert len(started) == 1
+    assert started[0][1] == "todo_list"
+    assert len(completed) == 1
+    assert completed[0][1]["is_error"] is False
+    assert completed[0][1]["result"] == "done"
+    assert [tuple(item) for item in completions] == [
+        ("call-1", "todo_list", {"action": "list", "token": secret}, "done")
+    ]
+    assert comments == [{"role": "assistant", "content": "Checking..."}]
+    assert deltas == ["Checking..."]
+
+    assert result["usage"]["total_tokens"] == 17
+    assert result["last_prompt_tokens"] == 900
+    assert meter.context_length == 4096
+    assert result["session_title"] == "Tool turn"
+
+    binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert binding["session_id"] == "acp-tools"
+    assert binding["mcp_fingerprint"] == ""

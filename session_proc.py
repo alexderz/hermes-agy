@@ -38,9 +38,9 @@ except ImportError:
     from acp_client import AcpClient, AcpRpcError
 
 try:
-    from .approval_policy import decide
+    from .approval_policy import decide, resolve_agent_approval_callback
 except ImportError:
-    from approval_policy import decide
+    from approval_policy import decide, resolve_agent_approval_callback
 
 try:
     from .errors import (
@@ -66,9 +66,14 @@ except ImportError:
     )
 
 try:
-    from .mcp_attach import attachment, release_acquired
+    from .event_projector import AcpTurnProjector
 except ImportError:
-    from mcp_attach import attachment, release_acquired
+    from event_projector import AcpTurnProjector
+
+try:
+    from .mcp_attach import attachment, attachment_secrets, release_acquired
+except ImportError:
+    from mcp_attach import attachment, attachment_secrets, release_acquired
 
 try:
     from .model_catalog import child_env
@@ -90,24 +95,48 @@ except ImportError:
         is_within_root,
     )
 
+try:
+    from .session_config import (
+        ForwardedMcpConfig,
+        compose_system_prompt,
+        load_forwarded_mcp_servers,
+        prompt_fingerprint,
+        resolve_acp_mode,
+        resolve_thought_level,
+        split_model_effort,
+    )
+except ImportError:
+    from session_config import (
+        ForwardedMcpConfig,
+        compose_system_prompt,
+        load_forwarded_mcp_servers,
+        prompt_fingerprint,
+        resolve_acp_mode,
+        resolve_thought_level,
+        split_model_effort,
+    )
+
 __all__ = [
     "EnsureResult",
     "Proc",
     "TransportSignal",
     "cancel",
+    "clear_binding",
     "close_all",
     "close_session",
+    "compact_session",
     "ensure",
     "has_live",
+    "persist_binding",
     "prompt",
 ]
 
 logger = logging.getLogger(__name__)
 
 _BINDING_KEY = "hermes_agy_acp"
+_BINDING_IDENTITY_KEYS = ("session_id", "cwd", "dirs_fingerprint", "prompt_fingerprint", "mcp_fingerprint")
 _RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
 _RPC_REJECT = frozenset({-32601, -32602})
-_EFFORTS = ("xhigh", "high", "medium", "low")
 
 INITIALIZE_TIMEOUT = 45.0
 SESSION_NEW_TIMEOUT = 45.0
@@ -117,6 +146,9 @@ SET_MODEL_TIMEOUT = 30.0
 PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
+SESSION_CLOSE_TIMEOUT = 3.0
+_CLIENT_VERSION = "0.2.0"
+_RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
 _PROCS: dict[tuple[str, str], "Proc"] = {}
@@ -159,6 +191,13 @@ class Proc:
     stale: bool = False
     starting: bool = False
     startup_cancelled: bool = False
+    prompt_fingerprint: str = ""
+    mcp_fingerprint: str = ""
+    applied_thought_level: str | None = None
+    applied_mode: str = "default"
+    # Off unless initialize reports it explicitly: forwarding a prompt to an
+    # ``agy`` that ignores the field would silently drop the system prompt.
+    supports_system_prompt_append: bool = False
 
 
 @dataclass
@@ -201,30 +240,64 @@ def _merged_extra_dirs(cwd: str) -> list[str]:
 
 
 def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) -> EnsureResult:
-    """Reuse a matching live child or start one, then bind the ACP session."""
-    cwd = _session_cwd()
+    """Reuse a matching live child or start one, then open the ACP session.
+
+    The identity of a child is ``(cwd, dirs_fingerprint, prompt_fingerprint,
+    mcp_fingerprint)``. Any difference retires it and clears the stored binding,
+    because a binding that no longer matches this turn would resume a session
+    whose prompt or tool inventory is wrong. The binding is written only after
+    the turn is committed, by ``persist_binding``.
+    """
+    cwd = _session_cwd(agent)
     extra_dirs = _merged_extra_dirs(cwd)
-    fingerprint = dirs_fingerprint(extra_dirs)
+    dirs_fp = dirs_fingerprint(extra_dirs)
+    forwarded = _forwarded_mcp()
+    mcp_fp = forwarded.fingerprint
     if model is None:
         model = getattr(agent, "model", None)
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
     key = _map_key(agent)
     with _hold_key(key):
         current = _procs_get(key)
-        if (
-            current is not None
-            and _alive(current)
-            and not current.stale
-            and current.cwd == cwd
-            and current.dirs_fingerprint == fingerprint
-        ):
-            _select_model(current, model_id)
-            _write_binding(agent, current)
-            return EnsureResult(current, False)
         if current is not None:
+            reuse_prompt_fp = _reuse_prompt_fingerprint(agent, current, forwarded)
+            if (
+                _alive(current)
+                and not current.stale
+                and current.cwd == cwd
+                and current.dirs_fingerprint == dirs_fp
+                and current.prompt_fingerprint == reuse_prompt_fp
+                and current.mcp_fingerprint == mcp_fp
+            ):
+                _select_model(agent, current, model_id)
+                _apply_session_mode(agent, current)
+                return EnsureResult(current, False)
             _procs_pop(key)
             _reap_proc(agent, current)
-        return _start(agent, key, cwd, extra_dirs, fingerprint, agy_bin, model_id)
+            clear_binding(agent)
+        return _start(agent, key, cwd, extra_dirs, dirs_fp, forwarded, agy_bin, model_id)
+
+
+def _forwarded_mcp() -> ForwardedMcpConfig:
+    """Forwarded user MCP servers, or none when the config cannot be read."""
+    try:
+        return load_forwarded_mcp_servers()
+    except (Exception, SystemExit):
+        logger.debug("forwarded MCP servers were not readable", exc_info=True)
+        return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
+
+
+def _reuse_prompt_fingerprint(
+    agent: Any, current: Proc, forwarded: ForwardedMcpConfig
+) -> str:
+    """Fingerprint of the prompt this live child would use if reused.
+
+    The live child's own secrets are reused so the digest is computed the same
+    way it was when the child opened; a first-turn child has no attachment yet.
+    """
+    att = getattr(current, "attachment", None)
+    secrets = attachment_secrets(att) if isinstance(att, dict) else forwarded.secrets
+    return prompt_fingerprint(compose_system_prompt(agent, extra_secrets=secrets))
 
 
 def prompt(
@@ -317,6 +390,79 @@ def close_session(agent: Any) -> None:
         _reap_proc(agent, proc)
 
 
+def compact_session(agent: Any, *, timeout: float | None = None) -> dict[str, Any]:
+    """Run ``/compact`` on the live ACP session and fold the meter forward.
+
+    ``agy`` owns compaction, so this is a prompt, not a Hermes-side rewrite of
+    the transcript. A session with no live child reports ``no_live_session``
+    rather than spawning one just to compact.
+    """
+    proc = _lookup(agent)
+    if proc is None or not _alive(proc) or proc.stale or not proc.acp_session_id:
+        return {"compacted": False, "error": "no_live_session"}
+    outcome = prompt(agent, proc, "/compact", timeout=timeout or PROMPT_TIMEOUT)
+    _note_compaction(agent, outcome)
+    return {
+        "compacted": True,
+        "stop_reason": outcome.get("stop_reason", ""),
+        "usage": outcome.get("usage"),
+        "context_used": outcome.get("context_used"),
+        "context_window": outcome.get("context_window"),
+    }
+
+
+def _note_compaction(agent: Any, outcome: dict) -> None:
+    """Advance the compression count and context meter after a ``/compact``."""
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is None:
+        return
+    try:
+        count = getattr(compressor, "compression_count", 0)
+        base = count if isinstance(count, int) and not isinstance(count, bool) else 0
+        setattr(compressor, "compression_count", base + 1)
+    except Exception:
+        logger.debug("compression count update failed", exc_info=True)
+    context_used = _positive_int(outcome.get("context_used"))
+    payload_prompt = context_used or _compact_prompt_tokens(outcome.get("usage"))
+    try:
+        update = getattr(compressor, "update_from_response", None)
+        if callable(update) and payload_prompt is not None:
+            update(
+                {
+                    "prompt_tokens": payload_prompt,
+                    "completion_tokens": 0,
+                    "total_tokens": payload_prompt,
+                }
+            )
+        context_window = _positive_int(outcome.get("context_window"))
+        if context_window is not None:
+            setattr(compressor, "context_length", context_window)
+    except Exception:
+        logger.debug("context meter update after compact failed", exc_info=True)
+
+
+def _compact_prompt_tokens(usage: Any) -> int | None:
+    """Prompt size from a compact turn's usage; ACP ``inputTokens`` is uncached."""
+    if not isinstance(usage, dict):
+        return None
+    total = _positive_int(usage.get("totalTokens", usage.get("total_tokens")))
+    if total is not None:
+        return total
+    parts = (
+        _positive_int(usage.get("inputTokens", usage.get("input_tokens"))),
+        _positive_int(usage.get("cachedReadTokens", usage.get("cached_read_tokens"))),
+        _positive_int(usage.get("cachedWriteTokens", usage.get("cached_write_tokens"))),
+    )
+    known = [part for part in parts if part is not None]
+    return sum(known) if known else None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
+
+
 def close_all() -> None:
     """Reap every mapped child. Safe to call more than once, including at exit."""
     for home, session_id in _procs_keys():
@@ -334,24 +480,28 @@ def _start(
     key: tuple[str, str],
     cwd: str,
     extra_dirs: list[str],
-    fingerprint: str,
+    dirs_fp: str,
+    forwarded: ForwardedMcpConfig,
     agy_bin: str | None,
     model_id: str | None,
 ) -> EnsureResult:
-    att: dict | None = None
+    att: Any = None
     proc: Proc | None = None
     published = False
     try:
-        att = attachment(agent, add_dirs=extra_dirs)
+        att = attachment(agent, add_dirs=extra_dirs, forwarded_mcp=forwarded)
+        system_prompt = compose_system_prompt(agent, extra_secrets=attachment_secrets(att))
+        prompt_fp = prompt_fingerprint(system_prompt)
+        mcp_fp = str(att.get("mcp_fingerprint") or "")
         popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
-        client = AcpClient(popen.stdin, popen.stdout, version="0.1.2")
+        client = AcpClient(popen.stdin, popen.stdout, version=_CLIENT_VERSION)
         warn_queue: queue.Queue = queue.Queue()
         client.register_queue(warn_queue)
         proc = Proc(
             popen=popen,
             client=client,
             cwd=cwd,
-            dirs_fingerprint=fingerprint,
+            dirs_fingerprint=dirs_fp,
             attachment=att,
             child_registered=bool(att.get("listener_acquired")),
             listener_acquired=bool(att.get("listener_acquired")),
@@ -359,16 +509,27 @@ def _start(
             hermes_session_id=key[1],
             agent_ref=agent,
             starting=True,
+            prompt_fingerprint=prompt_fp,
+            mcp_fingerprint=mcp_fp,
         )
         # Visible to cancel() before initialize/resume/load/new/set_model block.
         _procs_put(key, proc)
         published = True
         _start_stderr(proc)
         _initialize(proc)
-        is_new = _open_acp_session(agent, proc, cwd, extra_dirs, fingerprint, att)
-        _select_model(proc, model_id)
-        _raise_if_startup_cancelled(proc)
-        _write_binding(agent, proc)
+        is_new = _open_acp_session(
+            agent,
+            proc,
+            cwd,
+            extra_dirs,
+            dirs_fp,
+            prompt_fp,
+            mcp_fp,
+            system_prompt,
+            att,
+        )
+        _select_model(agent, proc, model_id)
+        _apply_session_mode(agent, proc)
         _raise_if_startup_cancelled(proc)
         proc.starting = False
         return EnsureResult(proc, is_new)
@@ -390,6 +551,21 @@ def _initialize(proc: Proc) -> None:
     if isinstance(info, dict) and info.get("version") not in (None, ""):
         version = str(info.get("version"))
     proc.agy_version = version
+    capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
+    proc.supports_system_prompt_append = _system_prompt_append_supported(capabilities)
+
+
+def _system_prompt_append_supported(capabilities: Any) -> bool:
+    """True only when ``agentCapabilities._meta.antigravity.systemPrompt.append`` is True.
+
+    Anything less explicit stays off: an ``agy`` that does not advertise the
+    field would accept ``_meta`` and quietly ignore the prompt.
+    """
+    meta = capabilities.get("_meta") if isinstance(capabilities, dict) else None
+    antigravity = meta.get("antigravity") if isinstance(meta, dict) else None
+    prompt = antigravity.get("systemPrompt") if isinstance(antigravity, dict) else None
+    flag = prompt.get("append") if isinstance(prompt, dict) else None
+    return flag is True
 
 
 def _open_acp_session(
@@ -397,25 +573,38 @@ def _open_acp_session(
     proc: Proc,
     cwd: str,
     extra_dirs: list[str],
-    fingerprint: str,
+    dirs_fp: str,
+    prompt_fp: str,
+    mcp_fp: str,
+    system_prompt: str,
     att: dict,
 ) -> bool:
-    entry = att.get("entry") if isinstance(att, dict) else None
-    if not isinstance(entry, dict):
-        entry = {}
-    mcp_servers = [entry]
+    mcp_servers = _mcp_servers(att)
     binding = _read_binding(agent)
-    resume_id = _matching_session_id(binding, cwd, fingerprint)
+    resume_id = _matching_session_id(binding, cwd, dirs_fp, prompt_fp, mcp_fp)
     if resume_id:
-        resumed = _try_existing(proc, "session/resume", resume_id, cwd, mcp_servers, RESUME_TIMEOUT)
+        resumed = _try_existing(
+            proc, "session/resume", resume_id, cwd, mcp_servers, RESUME_TIMEOUT, system_prompt
+        )
         if resumed is None:
-            resumed = _try_existing(proc, "session/load", resume_id, cwd, mcp_servers, LOAD_TIMEOUT)
+            resumed = _try_existing(
+                proc, "session/load", resume_id, cwd, mcp_servers, LOAD_TIMEOUT, system_prompt
+            )
         if resumed is not None:
             proc.acp_session_id = _session_id_of(resumed, resume_id)
             return False
+        clear_binding(agent)
+        _emit_resume_fallback(agent)
+    elif isinstance(binding, dict) and str(binding.get("session_id") or ""):
+        # A stored id that no longer matches this turn's identity must not be
+        # resumed, and must not be left behind for the next turn either.
+        clear_binding(agent)
     params: dict[str, Any] = {"cwd": cwd, "mcpServers": mcp_servers}
     if extra_dirs:
         params["additionalDirectories"] = list(extra_dirs)
+    meta = _system_prompt_meta(proc, system_prompt)
+    if meta is not None:
+        params["_meta"] = meta
     created = _request(proc, "session/new", params, SESSION_NEW_TIMEOUT)
     _pull_warnings(proc, proc.warn_queue)
     session_id = created.get("sessionId") if isinstance(created, dict) else None
@@ -425,6 +614,32 @@ def _open_acp_session(
     return True
 
 
+def _mcp_servers(att: dict) -> list:
+    entries = att.get("entries")
+    if isinstance(entries, list) and entries:
+        return [dict(item) for item in entries if isinstance(item, dict)]
+    entry = att.get("entry")
+    return [entry] if isinstance(entry, dict) else []
+
+
+def _system_prompt_meta(proc: Proc, system_prompt: str) -> dict | None:
+    """``_meta`` carrying the system prompt, or ``None`` when it cannot be sent."""
+    if not system_prompt or proc.supports_system_prompt_append is not True:
+        return None
+    return {"antigravity": {"systemPrompt": {"append": system_prompt}}}
+
+
+def _emit_resume_fallback(agent: Any) -> None:
+    """Tell the operator once that the stored session could not be resumed."""
+    emit = getattr(agent, "_emit_diagnostic_status", None)
+    if not callable(emit):
+        return
+    try:
+        emit(_RESUME_FALLBACK_NOTICE)
+    except Exception:
+        logger.debug("resume fallback notice was not delivered", exc_info=True)
+
+
 def _try_existing(
     proc: Proc,
     method: str,
@@ -432,8 +647,12 @@ def _try_existing(
     cwd: str,
     mcp_servers: list,
     timeout: float,
+    system_prompt: str = "",
 ) -> dict | None:
-    params = {"sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers}
+    params: dict[str, Any] = {"sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers}
+    meta = _system_prompt_meta(proc, system_prompt)
+    if meta is not None:
+        params["_meta"] = meta
     try:
         result = _request(proc, method, params, timeout, terminal=False)
     except AcpRpcError:
@@ -448,37 +667,86 @@ def _try_existing(
     return result if isinstance(result, dict) else {}
 
 
-def _select_model(proc: Proc, model_id: str | None) -> None:
-    if not model_id or proc.client is None or not proc.acp_session_id:
+def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
+    """Set the model, then a thought level only when it differs from the suffix."""
+    if proc.client is None or not proc.acp_session_id:
         return
-    params = {"sessionId": proc.acp_session_id, "modelId": model_id}
+    override = resolve_thought_level(agent, model_id)
+    family, model_effort = split_model_effort(model_id)
+    if model_id:
+        params = {"sessionId": proc.acp_session_id, "modelId": model_id}
+        try:
+            _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
+            if (
+                override is not None
+                and override != model_effort
+                and override != proc.applied_thought_level
+            ):
+                _set_config_option(proc, "thought_level", override)
+                proc.applied_thought_level = override
+            return
+        except AcpRpcError as exc:
+            if not _alive(proc):
+                _raise_dead(proc)
+            message = exc.rpc_message or str(exc)
+            if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
+                raise AuthRequiredError() from exc
+        except TimeoutError:
+            if not _alive(proc):
+                _raise_dead(proc)
+            raise
+        _request(
+            proc,
+            "session/set_config_option",
+            {"sessionId": proc.acp_session_id, "configId": "model", "value": family or model_id},
+            SET_MODEL_TIMEOUT,
+        )
+        target_effort = override if override is not None else model_effort
+        if target_effort:
+            _request(
+                proc,
+                "session/set_config_option",
+                {
+                    "sessionId": proc.acp_session_id,
+                    "configId": "thought_level",
+                    "value": target_effort,
+                },
+                SET_MODEL_TIMEOUT,
+            )
+            proc.applied_thought_level = target_effort
+        return
+    if override is not None and override != proc.applied_thought_level:
+        _set_config_option(proc, "thought_level", override)
+        proc.applied_thought_level = override
+
+
+def _apply_session_mode(agent: Any, proc: Proc) -> None:
+    """Send the ACP mode when it changed; ``default`` is the child's own start."""
+    if proc.client is None or not proc.acp_session_id:
+        return
+    mode = resolve_acp_mode(agent)
+    if mode == proc.applied_mode:
+        return
+    _set_config_option(proc, "mode", mode)
+    proc.applied_mode = mode
+
+
+def _set_config_option(proc: Proc, config_id: str, value: str) -> None:
+    """Best-effort ``session/set_config_option``: death and auth still raise."""
+    params = {"sessionId": proc.acp_session_id, "configId": config_id, "value": value}
     try:
-        _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
-        return
+        _request(proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False)
     except AcpRpcError as exc:
         if not _alive(proc):
             _raise_dead(proc)
         message = exc.rpc_message or str(exc)
         if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
             raise AuthRequiredError() from exc
+        logger.debug("set_config_option %s was refused", config_id, exc_info=True)
     except TimeoutError:
         if not _alive(proc):
             _raise_dead(proc)
         raise
-    family, effort = _split_model(model_id)
-    _request(
-        proc,
-        "session/set_config_option",
-        {"sessionId": proc.acp_session_id, "configId": "model", "value": family},
-        SET_MODEL_TIMEOUT,
-    )
-    if effort:
-        _request(
-            proc,
-            "session/set_config_option",
-            {"sessionId": proc.acp_session_id, "configId": "thought_level", "value": effort},
-            SET_MODEL_TIMEOUT,
-        )
 
 
 def _request(
@@ -589,7 +857,7 @@ def _drain_turn(
     started = time.monotonic()
     hard_deadline = started + hard
     idle_deadline = min(started + idle, hard_deadline)
-    parts: list[str] = []
+    projector = AcpTurnProjector(agent)
 
     def _expired() -> None:
         if _alive(proc):
@@ -614,10 +882,12 @@ def _drain_turn(
             idle_deadline = min(time.monotonic() + idle, hard_deadline)
         if kind == "permission":
             _req_id, params = event[1], event[2]
+            projector.on_permission_request(params)
             worker = propagate_context_to_thread(_handle_permission)
             threading.Thread(
                 target=worker,
                 args=(client, _req_id, params),
+                kwargs={"agent": agent},
                 name="agy-acp-permission",
                 daemon=True,
             ).start()
@@ -625,23 +895,24 @@ def _drain_turn(
         if kind == "update":
             params = event[1] if len(event) > 1 else {}
             _note_update(proc, params)
-            delta = _chunk_text(params)
-            if delta:
-                parts.append(delta)
-                _emit_message_delta(agent, delta)
-            thought = _thought_text(params)
-            if thought:
-                _emit_callback(agent, "reasoning_callback", thought)
+            projector.on_update(params)
             continue
         if kind == "done":
             result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
             stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
             if not isinstance(stop_reason, str):
                 stop_reason = str(stop_reason)
+            projected = projector.finish(interrupted=(stop_reason == "cancelled"))
             return {
-                "final_response": "".join(parts),
+                "final_response": projected.final_response,
+                "projected_messages": projected.projected_messages,
+                "tool_iterations": projected.tool_iterations,
                 "stop_reason": stop_reason,
                 "usage": result.get("usage"),
+                "context_used": projected.context_used,
+                "context_window": projected.context_window,
+                "session_title": projected.session_title,
+                "available_commands": projected.available_commands,
                 "interrupted": stop_reason == "cancelled",
             }
         if kind == "error":
@@ -674,7 +945,8 @@ def _abandon_live_prompt(proc: Proc) -> None:
         logger.debug("fail_unclaimed after prompt timeout failed", exc_info=True)
 
 
-def _handle_permission(client: AcpClient, req_id: Any, params: Any) -> None:
+def _handle_permission(client: AcpClient, req_id: Any, params: Any, *, agent: Any = None) -> None:
+    """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
     try:
         tool = params.get("toolCall") if isinstance(params, dict) else None
@@ -682,6 +954,8 @@ def _handle_permission(client: AcpClient, req_id: Any, params: Any) -> None:
             tool = {}
         options = params.get("options") if isinstance(params, dict) else None
         name = tool.get("name") if isinstance(tool.get("name"), str) else ""
+        callback = resolve_agent_approval_callback(agent) if agent is not None else None
+        extra = {} if callback is None else {"approval_callback": callback}
         decision = decide(
             name,
             "",
@@ -689,6 +963,7 @@ def _handle_permission(client: AcpClient, req_id: Any, params: Any) -> None:
             kind=tool.get("kind") if isinstance(tool.get("kind"), str) else None,
             raw_input=tool.get("rawInput"),
             args=tool.get("args"),
+            **extra,
         )
     except Exception:
         logger.debug("permission decision failed", exc_info=True)
@@ -781,64 +1056,6 @@ def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:
             _note_update(proc, event[1] if len(event) > 1 else {})
 
 
-def _emit_message_delta(agent: Any, delta: str) -> None:
-    """Deliver one assistant text token to the live stream callbacks.
-
-    Hermes CLI, gateway, and Webapp read ``stream_delta_callback``. A distinct
-    ``stream_callback`` receives the same token. The same callable is not
-    invoked twice. Each call stays inside ``_emit_callback``'s try/except.
-    """
-    delta_callback = getattr(agent, "stream_delta_callback", None)
-    stream_callback = getattr(agent, "stream_callback", None)
-    if callable(delta_callback):
-        _emit_callback(agent, "stream_delta_callback", delta)
-    if callable(stream_callback) and stream_callback is not delta_callback:
-        _emit_callback(agent, "stream_callback", delta)
-
-
-def _emit_callback(agent: Any, name: str, delta: str) -> None:
-    if not delta:
-        return
-    callback = getattr(agent, name, None)
-    if not callable(callback):
-        return
-    try:
-        callback(delta)
-    except Exception:
-        logger.debug("%s failed", name, exc_info=True)
-
-
-def _update_dict(params: Any) -> dict:
-    update = params.get("update") if isinstance(params, dict) else None
-    if isinstance(update, dict):
-        return update
-    return params if isinstance(params, dict) else {}
-
-
-def _content_text(update: dict) -> str:
-    content = update.get("content")
-    if isinstance(content, dict):
-        text = content.get("text")
-        return text if isinstance(text, str) else ""
-    if isinstance(content, str):
-        return content
-    return ""
-
-
-def _chunk_text(params: Any) -> str:
-    update = _update_dict(params)
-    if update.get("sessionUpdate") != "agent_message_chunk":
-        return ""
-    return _content_text(update)
-
-
-def _thought_text(params: Any) -> str:
-    update = _update_dict(params)
-    if update.get("sessionUpdate") != "agent_thought_chunk":
-        return ""
-    return _content_text(update)
-
-
 def _session_id_of(result: dict, fallback: str) -> str:
     session_id = result.get("sessionId")
     if isinstance(session_id, str) and session_id:
@@ -846,13 +1063,28 @@ def _session_id_of(result: dict, fallback: str) -> str:
     return fallback
 
 
-def _matching_session_id(binding: dict | None, cwd: str, fingerprint: str) -> str | None:
+def _matching_session_id(
+    binding: dict | None,
+    cwd: str,
+    dirs_fp: str,
+    prompt_fp: str,
+    mcp_fp: str,
+) -> str | None:
+    """The stored ACP session id, but only when all four identity keys match.
+
+    A v0.1.2 binding has no fingerprints; those read as ``""`` so an unchanged
+    prompt and an unchanged MCP inventory still resume.
+    """
     if not isinstance(binding, dict):
         return None
     session_id = binding.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return None
-    if binding.get("cwd") != cwd or binding.get("dirs_fingerprint") != fingerprint:
+    stored_prompt = str(binding.get("prompt_fingerprint") or "")
+    stored_mcp = str(binding.get("mcp_fingerprint") or "")
+    if binding.get("cwd") != cwd or binding.get("dirs_fingerprint") != dirs_fp:
+        return None
+    if stored_prompt != prompt_fp or stored_mcp != mcp_fp:
         return None
     return session_id
 
@@ -864,17 +1096,41 @@ def _binding_skipped(agent: Any) -> bool:
     return bool(getattr(agent, "_persist_disabled", False))
 
 
-def _write_binding(agent: Any, proc: Proc) -> None:
-    if _binding_skipped(agent):
-        return
+def persist_binding(agent: Any, proc: Proc) -> bool:
+    """Store the session binding for a committed turn; ``True`` when it landed.
+
+    Called by the runtime only after the transcript is persisted, so a turn that
+    fails to commit never leaves a binding that would resume it.
+    """
+    if proc is None or _binding_skipped(agent):
+        return False
+    session_id = str(getattr(proc, "acp_session_id", "") or "")
+    if not session_id:
+        return False
     binding = {
-        "session_id": proc.acp_session_id,
-        "cwd": proc.cwd,
-        "dirs_fingerprint": proc.dirs_fingerprint,
-        "agy_version": proc.agy_version,
+        "session_id": session_id,
+        "cwd": str(getattr(proc, "cwd", "") or ""),
+        "dirs_fingerprint": str(getattr(proc, "dirs_fingerprint", "") or ""),
+        "prompt_fingerprint": str(getattr(proc, "prompt_fingerprint", "") or ""),
+        "mcp_fingerprint": str(getattr(proc, "mcp_fingerprint", "") or ""),
+        "agy_version": str(getattr(proc, "agy_version", "") or ""),
     }
+    return _write_binding_value(agent, binding)
+
+
+def clear_binding(agent: Any) -> bool:
+    """Drop the stored binding; ``True`` when at least one store accepted it."""
+    if _binding_skipped(agent):
+        return False
+    return _write_binding_value(agent, None)
+
+
+def _write_binding_value(agent: Any, value: dict | None) -> bool:
+    """Patch every writable store, verifying the value it reads back."""
+    if _binding_skipped(agent):
+        return False
     session_id = _hermes_session_id(agent)
-    patch = {_BINDING_KEY: binding}
+    patch = {_BINDING_KEY: value}
     for store in _iter_stores(agent, for_write=True):
         for method in ("patch_model_config", "patch_session_model_config"):
             writer = _store_method(store, method)
@@ -886,9 +1142,10 @@ def _write_binding(agent: Any, proc: Proc) -> None:
                 logger.debug("binding patch was not accepted", exc_info=True)
                 continue
             # GatewaySessionStore's patch is a no-op that does not raise.
-            if _binding_landed(store, session_id, binding):
-                return
+            if _binding_landed(store, session_id, value):
+                return True
     logger.debug("hermes-agy binding was not persisted")
+    return False
 
 
 def _read_binding(agent: Any) -> dict | None:
@@ -902,11 +1159,13 @@ def _read_binding(agent: Any) -> dict | None:
     return None
 
 
-def _binding_landed(store: Any, session_id: str, binding: dict) -> bool:
+def _binding_landed(store: Any, session_id: str, binding: dict | None) -> bool:
     stored = _stored_binding(store, session_id)
+    if binding is None:
+        return stored is None
     if stored is None:
         return False
-    return all(stored.get(key) == binding.get(key) for key in ("session_id", "cwd", "dirs_fingerprint"))
+    return all(stored.get(key) == binding.get(key) for key in _BINDING_IDENTITY_KEYS)
 
 
 def _stored_binding(store: Any, session_id: str) -> dict | None:
@@ -1001,11 +1260,28 @@ def _call_patch(fn: Any, session_id: str, patch: dict) -> None:
         fn(patch)
 
 
+def _close_acp_session(proc: Proc, client: AcpClient) -> None:
+    """Best-effort ``session/close`` before the pipe closes; never blocks reaping.
+
+    Skipped for a child that is starting, already stale, or already gone, so a
+    wedged or half-initialized ``agy`` cannot hold teardown for the full timeout.
+    """
+    if not proc.acp_session_id or proc.stale or proc.starting or not _alive(proc):
+        return
+    try:
+        client.request(
+            "session/close", {"sessionId": proc.acp_session_id}, SESSION_CLOSE_TIMEOUT
+        )
+    except Exception:
+        logger.debug("session/close was not accepted", exc_info=True)
+
+
 def _reap_proc(agent: Any, proc: Proc) -> None:
     target = proc.agent_ref if proc.agent_ref is not None else agent
     proc.agent_ref = None
     client = proc.client
     if client is not None:
+        _close_acp_session(proc, client)
         try:
             client.fail_unclaimed("cancelled")
         except Exception:
@@ -1157,17 +1433,18 @@ def _stderr_text(proc: Proc) -> str:
     return "".join(proc.stderr_parts)[-8192:]
 
 
-def _session_cwd() -> str:
+def _session_cwd(agent: Any = None) -> str:
+    """``agent.session_cwd`` when it names an existing directory, else the cwd rule.
+
+    A caller-supplied cwd is only honoured if it exists, so a stale or relative
+    value cannot point ``agy`` at a directory that was removed.
+    """
+    if agent is not None:
+        raw = getattr(agent, "session_cwd", None)
+        if isinstance(raw, str) and raw.strip() and os.path.isdir(raw.strip()):
+            return os.path.realpath(raw.strip())
     resolved = resolve_agent_cwd()
     return os.path.realpath(os.fspath(resolved))
-
-
-def _split_model(model_id: str) -> tuple[str, str | None]:
-    for effort in _EFFORTS:
-        suffix = f"-{effort}"
-        if model_id.endswith(suffix) and len(model_id) > len(suffix):
-            return model_id[: -len(suffix)], effort
-    return model_id, None
 
 
 def _map_key(agent: Any) -> tuple[str, str]:

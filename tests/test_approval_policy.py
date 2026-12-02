@@ -13,6 +13,7 @@ from approval_policy import (
     decide,
     get_surface_fn,
     is_ephemeral_turn,
+    resolve_agent_approval_callback,
     set_surface_fn,
 )
 from fakes_proc import PERMISSION_OPTIONS, Agent
@@ -298,3 +299,51 @@ def test_deny_does_not_select_allow_once(monkeypatch) -> None:
     assert result["outcome"]["optionId"] == "deny"
     assert result["outcome"]["optionId"] != "allow"
     assert result["outcome"]["optionId"] != "always"
+
+
+def test_resolve_agent_approval_callback_reads_a_public_attribute() -> None:
+    agent = Agent(session_id="callback-agent")
+    assert resolve_agent_approval_callback(agent) is None
+
+    def callback(*_args, **_kwargs):
+        return {"approved": True}
+
+    setattr(agent, "approval_callback", callback)
+    assert resolve_agent_approval_callback(agent) is callback
+
+    setattr(agent, "approval_callback", "not callable")
+    assert resolve_agent_approval_callback(agent) is None
+
+
+def test_decide_forwards_an_explicit_approval_callback(monkeypatch) -> None:
+    guard_seen: list[object] = []
+    tool_seen: list[object] = []
+
+    def guards(command, env_type, approval_callback=None, has_host_access=True):
+        del command, env_type, has_host_access
+        guard_seen.append(approval_callback)
+        return {"approved": True}
+
+    def approval(tool_name, reason, *, rule_key="", approval_callback=None):
+        del tool_name, reason, rule_key
+        tool_seen.append(approval_callback)
+        return {"approved": True}
+
+    def callback(*_args, **_kwargs):
+        return {"approved": True}
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", approval)
+    assert decide(
+        "terminal", "", PERMISSION_OPTIONS, command="echo hi", approval_callback=callback
+    )["outcome"]["optionId"] == "allow"
+    assert decide(
+        "read", "", PERMISSION_OPTIONS, raw_input={"path": "a"}, approval_callback=callback
+    )["outcome"]["optionId"] == "allow"
+    assert decide("read", "", PERMISSION_OPTIONS, raw_input={"path": "a"})["outcome"][
+        "optionId"
+    ] == "allow"
+    assert guard_seen == [callback]
+    assert tool_seen == [callback, None]
+

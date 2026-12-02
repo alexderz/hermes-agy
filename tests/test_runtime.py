@@ -597,3 +597,195 @@ def test_native_image_routing_uses_model_capabilities() -> None:
     finally:
         models_dev._models_dev_cache = saved_cache
         models_dev._models_dev_cache_time = saved_time
+
+
+def test_checkpoint_required_fails_closed_before_spawning(monkeypatch) -> None:
+    def ensure(*_args, **_kwargs):
+        raise AssertionError("ensure ran with a missing checkpoint")
+
+    def admit(*_args, **_kwargs):
+        raise AssertionError("admit ran with a missing checkpoint")
+
+    monkeypatch.setattr(runtime, "ensure", ensure)
+    monkeypatch.setattr(runtime, "admit", admit)
+    agent = Agent(session_id="sess-checkpoint")
+    setattr(agent, "compression_checkpoint_required", True)
+    with pytest.raises(RuntimeError) as caught:
+        runtime.run_turn(agent, user_message="hi")
+    message = str(caught.value)
+    assert message.startswith("BLOCKED_MISSING_PREREQUISITE")
+    assert "agy_acp_delegated owns the authoritative thread" in message
+
+
+def test_user_interrupt_is_consumed_on_success(monkeypatch) -> None:
+    _passthrough(monkeypatch)
+    agent = Agent(session_id="sess-interrupt")
+    setattr(agent, "_interrupt_requested", True)
+    setattr(agent, "_interrupt_message", "please stop")
+    result = runtime.run_turn(agent, user_message="hi", messages=[])
+    assert result["interrupted"] is True
+    assert result["completed"] is False
+    assert result["partial"] is True
+    assert result["interrupt_message"] == "please stop"
+    assert getattr(agent, "_interrupt_requested") is False
+    assert getattr(agent, "_interrupt_message") is None
+
+
+def test_user_interrupt_is_consumed_on_failure(monkeypatch) -> None:
+    def prompt(*_args, **_kwargs):
+        raise AgyExitedError(4)
+
+    _passthrough(monkeypatch, prompt=prompt)
+    monkeypatch.setattr(runtime, "clear_binding", lambda agent: True)
+    agent = Agent(session_id="sess-interrupt-fail")
+    setattr(agent, "_interrupt_requested", True)
+    setattr(agent, "_interrupt_message", "stop now")
+    result = runtime.run_turn(agent, user_message="hi")
+    assert result["error"] == "agy_exited:4"
+    assert result["interrupted"] is True
+    assert result["interrupt_message"] == "stop now"
+    assert getattr(agent, "_interrupt_requested") is False
+
+
+def test_exited_or_timed_out_turns_clear_the_binding(monkeypatch) -> None:
+    cleared: list[object] = []
+
+    def clear(agent):
+        cleared.append(agent)
+        return True
+
+    for exc in (AgyExitedError(3), AgyPromptTimeoutError()):
+        def prompt(*_args, **_kwargs):
+            raise exc
+
+        _passthrough(monkeypatch, prompt=prompt)
+        monkeypatch.setattr(runtime, "clear_binding", clear)
+        agent = Agent(session_id="sess-clear")
+        runtime.run_turn(agent, user_message="hi")
+        assert cleared == [agent]
+        cleared.clear()
+
+    def rejected(*_args, **_kwargs):
+        raise AuthRequiredError()
+
+    _passthrough(monkeypatch, prompt=rejected)
+    monkeypatch.setattr(runtime, "clear_binding", clear)
+    runtime.run_turn(Agent(session_id="sess-clear-2"), user_message="hi")
+    assert cleared == []
+
+
+def test_binding_is_written_only_after_the_transcript_is_flushed(monkeypatch) -> None:
+    order: list[str] = []
+
+    def flush(_messages):
+        order.append("flush")
+        return True
+
+    _passthrough(monkeypatch)
+    monkeypatch.setattr(
+        runtime, "persist_binding", lambda agent, proc: order.append("bind") or True
+    )
+
+    agent = Agent(session_id="sess-flush")
+    agent._session_db = object()
+    agent._flush_messages_to_session_db = flush
+    result = runtime.run_turn(agent, user_message="hi", messages=[])
+    assert result["agent_persisted"] is True
+    assert order == ["flush", "bind"]
+
+    order.clear()
+
+    def boom(_messages):
+        order.append("flush")
+        raise RuntimeError("db down")
+
+    broken = Agent(session_id="sess-flush-broken")
+    broken._session_db = object()
+    broken._flush_messages_to_session_db = boom
+    failed = runtime.run_turn(broken, user_message="hi", messages=[])
+    assert "agent_persisted" not in failed
+    assert order == ["flush"]
+
+    order.clear()
+    plain = Agent(session_id="sess-flush-plain")
+    runtime.run_turn(plain, user_message="hi", messages=[])
+    assert order == ["bind"]
+
+    order.clear()
+    fork = Agent(session_id="sess-flush-fork")
+    fork._persist_disabled = True
+    runtime.run_turn(fork, user_message="hi", messages=[])
+    assert order == []
+
+
+def test_projected_rows_are_spliced_into_the_caller_message_list(monkeypatch) -> None:
+    def prompt(*_args, **_kwargs):
+        return {
+            "final_response": "final",
+            "projected_messages": [
+                {"role": "assistant", "content": "Checking..."},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {"name": "exec_command", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c1", "content": "done"},
+                {"role": "assistant", "content": "final"},
+            ],
+            "tool_iterations": 1,
+            "stop_reason": "end_turn",
+            "interrupted": False,
+        }
+
+    _passthrough(monkeypatch, prompt=prompt)
+    messages = [{"role": "user", "content": "q"}]
+    result = runtime.run_turn(Agent(session_id="sess-rows"), user_message="hi", messages=messages)
+    assert result["messages"] is messages
+    assert [row["role"] for row in messages] == [
+        "user",
+        "assistant",
+        "assistant",
+        "tool",
+        "assistant",
+    ]
+    assert messages[-1] == {"role": "assistant", "content": "final"}
+    assert result["final_response"] == "final"
+
+
+def test_session_title_is_surfaced(monkeypatch) -> None:
+    titles: list[str] = []
+
+    def prompt(*_args, **_kwargs):
+        return {
+            "final_response": "ok",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+            "session_title": "  Fix the build  ",
+        }
+
+    _passthrough(monkeypatch, prompt=prompt)
+    agent = Agent(session_id="sess-title")
+    setattr(agent, "on_session_title", titles.append)
+    result = runtime.run_turn(agent, user_message="hi", messages=[])
+    assert result["session_title"] == "Fix the build"
+    assert titles == ["Fix the build"]
+
+    _passthrough(monkeypatch)
+    assert "session_title" not in runtime.run_turn(Agent(session_id="sess-no-title"))
+
+    def noisy(*_args, **_kwargs):
+        return {
+            "final_response": "ok",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+            "session_title": "  ",
+        }
+
+    _passthrough(monkeypatch, prompt=noisy)
+    assert "session_title" not in runtime.run_turn(Agent(session_id="sess-blank-title"))
