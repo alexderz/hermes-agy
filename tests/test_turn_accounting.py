@@ -7,7 +7,10 @@ sees the same public-surface-only discipline in the tests as in the module.
 
 from __future__ import annotations
 
+import copy
+import json
 from dataclasses import fields
+from typing import cast
 
 import pytest
 
@@ -295,16 +298,25 @@ def test_context_meter_prefers_live_usage_update_over_multihop_sum() -> None:
 
     assert len(compressor.payloads) == 1
     payload = compressor.payloads[0]
-    assert payload["prompt_tokens"] == 10843
-    assert payload["completion_tokens"] == 147
-    assert payload["total_tokens"] == 10843 + 147
-    assert payload["input_tokens"] == 4468
-    assert payload["cache_read_tokens"] == 16938
+    # ACP usage_update.used already includes output: never add completion on top.
+    assert payload == {"prompt_tokens": 10843, "completion_tokens": 0, "total_tokens": 10843}
     assert compressor.context_length == 1048576
     # Session accounting still records the full summed turn total.
     assert summary["prompt_tokens"] == LIVE_PROMPT
     assert summary["last_prompt_tokens"] == 10843
     assert getattr(agent, "session_total_tokens") == 21553
+
+
+def test_live_context_used_is_not_a_bool_and_still_meters() -> None:
+    compressor = Compressor()
+    agent = Agent(context_compressor=compressor)
+
+    record_turn_usage(agent, dict(LIVE_USAGE), context_used=True, context_window=True)
+
+    # Bools are not a live reading and not a window: fall back to the turn totals.
+    assert compressor.payloads[0]["prompt_tokens"] == LIVE_PROMPT
+    assert compressor.payloads[0]["total_tokens"] == 21553
+    assert compressor.context_length == 0
 
 
 def test_context_meter_uses_turn_total_without_live_update() -> None:
@@ -351,6 +363,21 @@ def test_context_compressor_failure_never_raises() -> None:
     agent = Agent(context_compressor=Broken(), persistence=Persistence())
     summary = record_turn_usage(agent, dict(LIVE_USAGE))
     assert summary["prompt_tokens"] == LIVE_PROMPT
+
+
+def test_context_window_survives_a_raising_usage_update() -> None:
+    class Broken:
+        context_length = 0
+
+        def update_from_response(self, payload):
+            raise RuntimeError("boom")
+
+    compressor = Broken()
+    agent = Agent(context_compressor=compressor)
+
+    record_turn_usage(agent, dict(LIVE_USAGE), context_used=900, context_window=8192)
+
+    assert compressor.context_length == 8192
 
 
 def test_non_numeric_api_call_counter_is_reset() -> None:
@@ -539,6 +566,114 @@ def test_redact_projected_messages_passes_phone_policy(monkeypatch) -> None:
 def test_redact_projected_messages_ignores_empty_and_non_mappings() -> None:
     redact_projected_messages([{"role": "assistant", "content": ""}, "junk", {"role": "user"}])
     redact_projected_messages(None)
+
+
+SECRET_SHORT = "zq-handle-4481"
+SECRET_LONG = "zq-handle-4481-extended"
+
+
+def _secret_messages() -> list[dict]:
+    return [
+        {"role": "user", "content": f"keep {SECRET_LONG}"},
+        {
+            "role": "assistant",
+            "content": f"sent {SECRET_LONG} onward",
+            "reasoning": f"thought about {SECRET_SHORT} first",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "fetch", "arguments": f'{{"url": "https://x.test/a", "key": "{SECRET_LONG}"}}'},
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {"name": "raw", "arguments": f"plain text {SECRET_SHORT} tail"},
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": f"body {SECRET_LONG} done"},
+    ]
+
+
+def test_redact_projected_messages_scrubs_extra_secrets_longest_first(monkeypatch) -> None:
+    monkeypatch.setattr(turn_accounting, "load_config_readonly", lambda: {"security": {"redact_phone_numbers": True}})
+    messages = _secret_messages()
+
+    returned = redact_projected_messages(messages, extra_secrets=(SECRET_SHORT, SECRET_LONG, "", SECRET_SHORT))
+
+    assert returned is messages
+    assert messages[0]["content"] == f"keep {SECRET_LONG}"  # non-assistant rows keep their text
+    assert messages[1]["content"] == "sent <REDACTED> onward"
+    assert messages[1]["reasoning"] == "thought about <REDACTED> first"
+    assert messages[2]["content"] == "body <REDACTED> done"
+    scrubbed = str(messages[1]) + str(messages[2])
+    assert SECRET_SHORT not in scrubbed
+    assert SECRET_LONG not in scrubbed
+
+
+def test_redact_projected_messages_scrubs_json_tool_arguments(monkeypatch) -> None:
+    monkeypatch.setattr(turn_accounting, "load_config_readonly", lambda: {"security": {"redact_phone_numbers": True}})
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    # Nested secrets: a list value, a dict value, and inside an embedded JSON string.
+                    "function": {
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {
+                                "headers": [SECRET_SHORT, {"token": SECRET_LONG}],
+                                "payload": json.dumps({"deep": SECRET_SHORT}),
+                                "count": 2,
+                            }
+                        ),
+                    },
+                }
+            ],
+        }
+    ]
+
+    redact_projected_messages(messages, extra_secrets=[SECRET_SHORT, SECRET_LONG])
+
+    arguments = messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert SECRET_SHORT not in arguments
+    assert SECRET_LONG not in arguments
+    parsed = json.loads(arguments)
+    assert parsed["headers"] == ["<REDACTED>", {"token": "<REDACTED>"}]
+    assert parsed["payload"] == json.dumps({"deep": "<REDACTED>"})
+    assert parsed["count"] == 2
+    # Re-dumped canonically so the stored row is stable.
+    assert arguments == json.dumps(parsed, ensure_ascii=False, sort_keys=True)
+
+
+def test_redact_projected_messages_scrubs_non_json_tool_arguments(monkeypatch) -> None:
+    monkeypatch.setattr(turn_accounting, "load_config_readonly", lambda: {"security": {"redact_phone_numbers": True}})
+    messages = _secret_messages()
+
+    redact_projected_messages(messages, extra_secrets=(SECRET_SHORT,))
+
+    raw_arguments = messages[1]["tool_calls"][1]["function"]["arguments"]
+    assert raw_arguments == "plain text <REDACTED> tail"
+
+
+def test_redact_projected_messages_leaves_tool_rows_alone_without_extra_secrets(monkeypatch) -> None:
+    monkeypatch.setattr(turn_accounting, "load_config_readonly", lambda: {"security": {"redact_phone_numbers": True}})
+    messages = _secret_messages()
+    before = copy.deepcopy(messages)
+
+    redact_projected_messages(messages)
+    redact_projected_messages(messages, extra_secrets=())
+    # Non-strings and blanks are filtered, not turned into empty-string replacements.
+    redact_projected_messages(messages, extra_secrets=cast("list[str]", ["", None, 7]))
+
+    assert messages[0] == before[0]
+    assert messages[1]["tool_calls"] == before[1]["tool_calls"]
+    assert messages[2] == before[2]
 
 
 # --------------------------------------------------------------------------- #
@@ -823,6 +958,9 @@ def test_consume_interrupt_survives_clear_failure() -> None:
     setattr(agent, "_interrupt_message", "halt")
 
     assert consume_user_interrupt(agent) == (True, "halt")
+    # A raising clear_interrupt still clears the latch for the next turn.
+    assert getattr(agent, "_interrupt_requested") is False
+    assert getattr(agent, "_interrupt_message") is None
 
 
 def test_normalized_usage_defaults_are_zero() -> None:
