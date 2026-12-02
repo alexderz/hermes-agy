@@ -92,7 +92,7 @@ The plugin never reads, copies, or symlinks Antigravity OAuth tokens or macOS Ke
 
 `agy` 1.5.21 accepts ACP image blocks, embedded text resources, and file links. Hermes image parts and files that already live in the inbound attachment cache are sent that way. Remote URLs stay in the text. Only regular files inside those cache directories are read.
 
-Message chunks from `session/update` go to `stream_callback`. Thought chunks go to `reasoning_callback` and stay out of the final reply.
+Message chunks from `session/update` go to `stream_delta_callback`, and also to `stream_callback` when that is a different callable. Thought chunks go to `reasoning_callback` and stay out of the final reply.
 
 A prompt ends after 300 seconds without an update or a permission request. Each of those events resets the idle timer. The turn also ends at 1800 seconds.
 

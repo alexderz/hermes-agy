@@ -1055,3 +1055,44 @@ def test_stream_callbacks_and_activity_timeout() -> None:
     allowed = session_proc._drain_turn(agent, _turn_proc(), None, permitted, 0.3)
     assert allowed["final_response"] == ""
     assert allowed["stop_reason"] == "end_turn"
+
+
+def test_stream_delta_callback_receives_live_chunks_in_order() -> None:
+    import queue
+
+    streams: list[str] = []
+
+    def _delta(delta: str) -> None:
+        if delta == "boom":
+            raise RuntimeError("callback failed")
+        streams.append(delta)
+
+    agent = type("AgentDelta", (), {})()
+    agent.stream_delta_callback = _delta
+    turn_queue: queue.Queue = queue.Queue()
+    for text in ("one", "two", "boom", "three"):
+        turn_queue.put((
+            "update",
+            {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": text}}},
+        ))
+    turn_queue.put(("done", {"stopReason": "end_turn"}))
+    result = session_proc._drain_turn(agent, _turn_proc(), None, turn_queue, 2)
+    assert getattr(agent, "stream_callback", None) is None
+    assert result["final_response"] == "onetwoboomthree"
+    assert result["stop_reason"] == "end_turn"
+    assert streams == ["one", "two", "three"]
+
+    both: list[str] = []
+    shared = both.append
+    twin = type("AgentTwin", (), {})()
+    twin.stream_delta_callback = shared
+    twin.stream_callback = shared
+    again: queue.Queue = queue.Queue()
+    again.put((
+        "update",
+        {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "Z"}}},
+    ))
+    again.put(("done", {"stopReason": "end_turn"}))
+    once = session_proc._drain_turn(twin, _turn_proc(), None, again, 2)
+    assert once["final_response"] == "Z"
+    assert both == ["Z"]

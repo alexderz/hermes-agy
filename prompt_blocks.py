@@ -148,6 +148,7 @@ def _convert(user_message: Any) -> tuple[str, list[dict[str, Any]]]:
     seen_hashes: set[str] = set()
     seen_paths: set[str] = set()
     extras: list[dict[str, Any]] = []
+    produced_image = False
     for part in raw_parts:
         if isinstance(part, str):
             plain_parts.append(part)
@@ -167,6 +168,7 @@ def _convert(user_message: Any) -> tuple[str, list[dict[str, Any]]]:
             image, note = _image_from_part(part, roots, seen_hashes, seen_paths)
             if image is not None:
                 blocks.append(image)
+                produced_image = True
             if note is not None:
                 extras.append({"type": "text", "text": note})
             continue
@@ -186,6 +188,11 @@ def _convert(user_message: Any) -> tuple[str, list[dict[str, Any]]]:
     joined = "\n".join(plain_parts)
     for text in plain_parts:
         for note in _scan_notes(text):
+            # Transcoded image_url bytes do not match the cached file. Once a
+            # structured image block exists, skip [Image attached at:] so that
+            # file is not attached a second time. Other notes still attach.
+            if produced_image and note.kind == "image":
+                continue
             block = _block_for_note(note, roots, seen_hashes, seen_paths)
             if block is not None:
                 blocks.append(block)
@@ -237,7 +244,8 @@ def _image_from_part(
     if local:
         block = _image_file_block(local, roots, seen_hashes, seen_paths)
         return block, None
-    if url.startswith("http://") or url.startswith("https://"):
+    lowered = url.lower()
+    if lowered.startswith("http://") or lowered.startswith("https://"):
         return None, f"[Image attached: {url}]"
     return None, None
 

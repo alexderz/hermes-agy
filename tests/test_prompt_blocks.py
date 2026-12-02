@@ -184,6 +184,78 @@ def test_remote_image_and_text_file_data_stay_inline(monkeypatch, tmp_path: Path
     assert not any(block["type"] == "image" for block in blocks)
 
 
+def test_file_url_percent_encoded_traversal_is_not_read(monkeypatch, tmp_path: Path) -> None:
+    roots = _home(tmp_path, monkeypatch)
+    secret = tmp_path / "secret.bin"
+    secret.write_bytes(b"SECRET-TRAVERSAL")
+    opened: list[str] = []
+    real_open = os.open
+
+    def _guard(path, flags, *args, **kwargs):
+        opened.append(os.path.abspath(path))
+        if os.path.abspath(path) == str(secret):
+            raise AssertionError("opened a file outside the cache")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", _guard)
+    encoded = "%2e%2e/%2e%2e/%2e%2e/" + secret.name
+    url = roots["images"].as_uri() + "/" + encoded
+    message = [{"type": "image_url", "image_url": {"url": url}}]
+    plain, blocks = build_acp_prompt(message)
+    assert plain == ""
+    assert [block["type"] for block in blocks] == ["text"]
+    assert "SECRET-TRAVERSAL" not in str(blocks)
+    assert str(secret) not in opened
+
+
+def test_uppercase_http_image_url_stays_a_text_note(monkeypatch, tmp_path: Path) -> None:
+    import urllib.request
+
+    _home(tmp_path, monkeypatch)
+
+    def _no_fetch(*_args, **_kwargs):
+        raise AssertionError("remote image was fetched")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _no_fetch)
+    message = [
+        {"type": "text", "text": "caption"},
+        {"type": "image_url", "image_url": {"url": "HTTP://example.com/img.png"}},
+    ]
+    plain, blocks = build_acp_prompt(message)
+    assert plain == "caption"
+    assert not any(block["type"] == "image" for block in blocks)
+    texts = "\n".join(block.get("text", "") for block in blocks if block["type"] == "text")
+    assert "HTTP://example.com/img.png" in texts
+
+
+def test_transcoded_image_url_is_not_duplicated_by_cache_hint(monkeypatch, tmp_path: Path) -> None:
+    roots = _home(tmp_path, monkeypatch)
+    cached = roots["images"] / "shot.heic"
+    cached.write_bytes(b"\x00\x00\x00\x18ftypheic" + b"raw-heic-bytes")
+    png = _png()
+    payload = base64.b64encode(png).decode("ascii")
+    pdf = roots["native"] / "file.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    message = [
+        {
+            "type": "text",
+            "text": (
+                f"[Image attached at: {cached}]\n"
+                "[The user sent a document: 'file.pdf'. It is saved at: "
+                f"{pdf}. Its text is not inlined here (it's a binary format such as PDF or DOCX). "
+                "To read it, extract the document's text yourself.]"
+            ),
+        },
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{payload}"}},
+    ]
+    _plain, blocks = build_acp_prompt(message)
+    images = [block for block in blocks if block["type"] == "image"]
+    assert len(images) == 1
+    assert base64.b64decode(images[0]["data"]) == png
+    links = [block for block in blocks if block["type"] == "resource_link"]
+    assert [block["name"] for block in links] == ["file.pdf"]
+
+
 def test_seed_is_applied_after_note_scan(monkeypatch, tmp_path: Path) -> None:
     roots = _home(tmp_path, monkeypatch)
     png = roots["images"] / "later.png"

@@ -628,7 +628,7 @@ def _drain_turn(
             delta = _chunk_text(params)
             if delta:
                 parts.append(delta)
-                _emit_callback(agent, "stream_callback", delta)
+                _emit_message_delta(agent, delta)
             thought = _thought_text(params)
             if thought:
                 _emit_callback(agent, "reasoning_callback", thought)
@@ -779,6 +779,21 @@ def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:
             return
         if event and event[0] == "update":
             _note_update(proc, event[1] if len(event) > 1 else {})
+
+
+def _emit_message_delta(agent: Any, delta: str) -> None:
+    """Deliver one assistant text token to the live stream callbacks.
+
+    Hermes CLI, gateway, and Webapp read ``stream_delta_callback``. A distinct
+    ``stream_callback`` receives the same token. The same callable is not
+    invoked twice. Each call stays inside ``_emit_callback``'s try/except.
+    """
+    delta_callback = getattr(agent, "stream_delta_callback", None)
+    stream_callback = getattr(agent, "stream_callback", None)
+    if callable(delta_callback):
+        _emit_callback(agent, "stream_delta_callback", delta)
+    if callable(stream_callback) and stream_callback is not delta_callback:
+        _emit_callback(agent, "stream_callback", delta)
 
 
 def _emit_callback(agent: Any, name: str, delta: str) -> None:

@@ -154,7 +154,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/set_model` `{sessionId, modelId}` success is `{}`. On a JSON-RPC error while the process is alive, `session/set_config_option` sets `model` to the family and `thought_level` to `low|medium|high|xhigh` when the catalog id had a suffix.
 
-`session/prompt` accepts a string, wrapped as one text block, or a list of ACP blocks (`text`, `image`, `resource`, `resource_link`). Result `{stopReason, usage}` with `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`. Observed stop reasons: `end_turn`, `cancelled`. Message chunks are forwarded to `stream_callback`. Thought chunks are forwarded to `reasoning_callback` and are left out of `final_response`.
+`session/prompt` accepts a string, wrapped as one text block, or a list of ACP blocks (`text`, `image`, `resource`, `resource_link`). Result `{stopReason, usage}` with `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`. Observed stop reasons: `end_turn`, `cancelled`. Message chunks are forwarded to `stream_delta_callback` and to a distinct `stream_callback`. Thought chunks are forwarded to `reasoning_callback` and are left out of `final_response`.
 
 `session/cancel` is a notification `{sessionId}`. `session/steer` is not sent (`-32601`).
 
