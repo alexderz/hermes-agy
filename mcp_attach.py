@@ -1,8 +1,12 @@
-"""Build the single ``hermes-tools`` MCP server entry for ``session/new``.
+"""Build the ``mcpServers`` list for ``session/new``.
 
-Bridge socket and bootstrap values live only in ``entry["env"]`` when the
-listener was acquired. They are not written to logs. ``attachment_secrets``
-hands those two strings to history seeding so the seed can scrub them.
+Index ``0`` is always the ``hermes-tools`` server: bridge socket and bootstrap
+values live only in its ``env``. User ``mcp_servers`` from ``config.yaml`` follow,
+already interpolated and fingerprinted by ``session_config``. Neither set is
+written to logs.
+
+``attachment_secrets`` returns the bridge secrets first, then the forwarded
+user credentials, so history seeding can scrub every one of them.
 """
 
 from __future__ import annotations
@@ -19,6 +23,11 @@ from agent.transports.delegated_mcp_uds import (
 )
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from hermes_constants import get_hermes_home
+
+try:
+    from .session_config import ForwardedMcpConfig, load_forwarded_mcp_servers
+except ImportError:  # Loaded as a top-level module (tests, flat plugin dir).
+    from session_config import ForwardedMcpConfig, load_forwarded_mcp_servers
 
 __all__ = ["Attachment", "attachment", "attachment_secrets", "release_acquired"]
 
@@ -39,6 +48,9 @@ _DEFAULT_HERMES_ROOT = _discover_root()
 class Attachment(TypedDict):
     degraded: bool
     entry: dict
+    entries: list[dict]
+    mcp_fingerprint: str
+    forwarded_secrets: tuple[str, ...]
     add_dirs_argv: list[str]
     listener_acquired: bool
 
@@ -50,7 +62,7 @@ def attachment(
     hermes_python: str | None = None,
     hermes_root: str | None = None,
 ) -> Attachment:
-    """Return the ``mcpServers[0]`` object, degraded when no listener is held.
+    """Return the ``mcpServers`` list, degraded when no listener is held.
 
     A ``True`` acquire that then fails in ``register_child`` or ``bridge_path``
     releases that acquire before the exception propagates.
@@ -58,13 +70,14 @@ def attachment(
     command = hermes_python or sys.executable
     root = hermes_root if hermes_root is not None else _DEFAULT_HERMES_ROOT
     argv = _add_dirs_argv(add_dirs)
+    forwarded = _forwarded()
     if not acquire_listener():
         entry = _entry(command, _base_env(root))
-        return Attachment(
-            degraded=True,
+        return _attachment(
             entry=entry,
-            add_dirs_argv=argv,
+            argv=argv,
             listener_acquired=False,
+            forwarded=forwarded,
         )
     try:
         secret = register_child(agent)
@@ -74,11 +87,11 @@ def attachment(
             _item(_BOOTSTRAP_ENV, str(secret)),
             *_base_env(root),
         ]
-        return Attachment(
-            degraded=False,
+        return _attachment(
             entry=_entry(command, env),
-            add_dirs_argv=argv,
+            argv=argv,
             listener_acquired=True,
+            forwarded=forwarded,
         )
     except Exception:
         release_listener()
@@ -94,21 +107,50 @@ def release_acquired(att: Attachment) -> None:
 
 
 def attachment_secrets(att: Attachment) -> tuple[str, ...]:
-    """Socket path and bootstrap secret from a full attachment, if present.
+    """Bridge secrets first, then forwarded user credentials, deduplicated.
 
     Callers pass the tuple into history seeding. Do not log the return value.
     """
     env = att.get("entry", {}).get("env") if isinstance(att, dict) else None
-    if not isinstance(env, list):
-        return ()
     values: list[str] = []
-    for item in env:
-        if not isinstance(item, dict) or item.get("name") not in _SECRET_NAMES:
-            continue
-        value = item.get("value")
-        if isinstance(value, str) and value:
+    if isinstance(env, list):
+        for item in env:
+            if not isinstance(item, dict) or item.get("name") not in _SECRET_NAMES:
+                continue
+            value = item.get("value")
+            if isinstance(value, str) and value:
+                values.append(value)
+    forwarded = att.get("forwarded_secrets") if isinstance(att, dict) else None
+    for value in forwarded or ():
+        if isinstance(value, str) and value and value not in values:
             values.append(value)
     return tuple(values)
+
+
+def _forwarded() -> ForwardedMcpConfig:
+    """User MCP servers; an unreadable config is already empty, never fatal."""
+    try:
+        return load_forwarded_mcp_servers()
+    except (Exception, SystemExit):
+        return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
+
+
+def _attachment(
+    *,
+    entry: dict,
+    argv: list[str],
+    listener_acquired: bool,
+    forwarded: ForwardedMcpConfig,
+) -> Attachment:
+    return Attachment(
+        degraded=not listener_acquired,
+        entry=entry,
+        entries=[entry, *[dict(item) for item in forwarded.entries]],
+        mcp_fingerprint=forwarded.fingerprint,
+        forwarded_secrets=forwarded.secrets,
+        add_dirs_argv=argv,
+        listener_acquired=listener_acquired,
+    )
 
 
 def _base_env(root: str) -> list[dict[str, str]]:

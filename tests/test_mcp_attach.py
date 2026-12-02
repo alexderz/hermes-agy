@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import os
 import sys
+import logging
 
 import pytest
 
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from hermes_constants import get_hermes_home
 import mcp_attach
+import session_config
 from mcp_attach import attachment, attachment_secrets, release_acquired
+from session_config import ForwardedMcpConfig, mcp_servers_fingerprint
 
 
 def _install(monkeypatch, *, acquire, register=None, bridge=None, release=None) -> None:
@@ -181,3 +184,151 @@ def test_two_attachments_release_one_to_one(monkeypatch) -> None:
     release_acquired(second)
     assert state["releases"] == 2
     assert state["held"] == 0
+
+
+# --- forwarded user MCP servers -------------------------------------------
+
+
+def _forwarded_config(monkeypatch, entries=(), fingerprint="", secrets=()) -> None:
+    monkeypatch.setattr(
+        mcp_attach,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(
+            entries=tuple(entries), fingerprint=fingerprint, secrets=tuple(secrets)
+        ),
+    )
+
+
+_STDIO_ENTRY = {
+    "name": "docs",
+    "command": "run-docs",
+    "args": ["--stdio"],
+    "env": [{"name": "DOCS_TOKEN", "value": "docs-token-value"}],
+}
+_HTTP_ENTRY = {
+    "type": "http",
+    "name": "remote",
+    "url": "https://mcp.example.com/mcp",
+    "headers": [{"name": "Authorization", "value": "Bearer remote-token-value"}],
+}
+
+
+def test_hermes_tools_is_always_entries_zero(monkeypatch) -> None:
+    _install(monkeypatch, acquire=lambda: False)
+    _forwarded_config(
+        monkeypatch,
+        entries=[_STDIO_ENTRY, _HTTP_ENTRY],
+        fingerprint="fp-123",
+        secrets=("docs-token-value", "Bearer remote-token-value"),
+    )
+    att = attachment(object(), hermes_root="/opt/hermes")
+    assert att["entries"][0] is att["entry"]
+    assert att["entries"][0]["name"] == HERMES_TOOLS_MCP_SERVER_NAME
+    assert att["entries"][1:] == [_STDIO_ENTRY, _HTTP_ENTRY]
+    assert att["entries"][1] is not _STDIO_ENTRY
+    assert att["mcp_fingerprint"] == "fp-123"
+    assert att["forwarded_secrets"] == ("docs-token-value", "Bearer remote-token-value")
+    assert att["degraded"] is True
+
+
+def test_full_attach_carries_forwarded_servers(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=lambda _agent: "boot-secret",
+        bridge=lambda: tmp_path / "bridge.sock",
+        release=lambda: None,
+    )
+    _forwarded_config(monkeypatch, entries=[_STDIO_ENTRY], fingerprint="fp-abc")
+    att = attachment(object(), hermes_root=str(tmp_path / "root"))
+    assert att["degraded"] is False
+    assert [entry["name"] for entry in att["entries"]] == [
+        HERMES_TOOLS_MCP_SERVER_NAME,
+        "docs",
+    ]
+    assert att["mcp_fingerprint"] == "fp-abc"
+
+
+def test_attachment_secrets_bridge_first_then_forwarded(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=lambda _agent: "boot-secret",
+        bridge=lambda: tmp_path / "bridge.sock",
+        release=lambda: None,
+    )
+    _forwarded_config(
+        monkeypatch,
+        entries=[_STDIO_ENTRY],
+        secrets=("docs-token-value", "boot-secret", "", "docs-token-value"),
+    )
+    att = attachment(object(), hermes_root=str(tmp_path / "root"))
+    assert attachment_secrets(att) == (
+        str(tmp_path / "bridge.sock"),
+        "boot-secret",
+        "docs-token-value",
+    )
+
+
+def test_forwarded_lookup_failure_degrades_to_hermes_tools_only(monkeypatch) -> None:
+    _install(monkeypatch, acquire=lambda: False)
+
+    def _boom():
+        raise RuntimeError("config exploded")
+
+    monkeypatch.setattr(mcp_attach, "load_forwarded_mcp_servers", _boom)
+    att = attachment(object(), hermes_root="/opt/hermes")
+    assert att["entries"] == [att["entry"]]
+    assert att["mcp_fingerprint"] == ""
+    assert att["forwarded_secrets"] == ()
+    assert attachment_secrets(att) == ()
+
+
+def test_forwarded_secrets_are_never_logged(monkeypatch, tmp_path, caplog) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=lambda _agent: "boot-secret",
+        bridge=lambda: tmp_path / "bridge.sock",
+        release=lambda: None,
+    )
+    _forwarded_config(
+        monkeypatch,
+        entries=[_HTTP_ENTRY],
+        fingerprint="fp",
+        secrets=("Bearer remote-token-value",),
+    )
+    with caplog.at_level(logging.DEBUG):
+        attachment(object(), hermes_root=str(tmp_path / "root"))
+    assert "remote-token-value" not in caplog.text
+    assert "boot-secret" not in caplog.text
+
+
+def test_default_attachment_forwards_config_servers(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_SAFE_MODE", raising=False)
+    _install(monkeypatch, acquire=lambda: False)
+    monkeypatch.setattr(
+        session_config,
+        "load_config_readonly",
+        lambda: {
+            "mcp_servers": {
+                "docs": {
+                    "command": "run-docs",
+                    "env": {"DOCS_TOKEN": "docs-token-value"},
+                }
+            }
+        },
+    )
+    att = attachment(object(), hermes_root="/opt/hermes")
+    assert [entry["name"] for entry in att["entries"]] == [
+        HERMES_TOOLS_MCP_SERVER_NAME,
+        "docs",
+    ]
+    assert att["mcp_fingerprint"] == mcp_servers_fingerprint(att["entries"][1:])
+    assert att["mcp_fingerprint"] != ""
+    assert att["forwarded_secrets"] == ("docs-token-value",)
+
