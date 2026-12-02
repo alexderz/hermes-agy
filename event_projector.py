@@ -158,9 +158,9 @@ def _redact_value(value: Any, depth: int) -> Any:
     if isinstance(value, str):
         try:
             return redact_sensitive_text(value, force=True)
-        except Exception:  # noqa: BLE001 - display redaction is advisory
-            logger.debug("display redaction failed", exc_info=True)
-            return value
+        except Exception as exc:  # noqa: BLE001 - fail closed: never display an unredacted string
+            logger.debug("display redaction failed: %s", type(exc).__name__)
+            return "***"
     if depth >= _MAX_REDACT_DEPTH:
         return value
     if isinstance(value, dict):
@@ -177,9 +177,9 @@ def tool_preview(name: str, display_args: dict[str, Any], title: str = "") -> st
     if isinstance(title, str) and title.strip():
         try:
             return redact_sensitive_text(title.strip(), force=True)[:_PREVIEW_CHARS]
-        except Exception:  # noqa: BLE001 - display redaction is advisory
-            logger.debug("preview redaction failed", exc_info=True)
-            return title.strip()[:_PREVIEW_CHARS]
+        except Exception as exc:  # noqa: BLE001 - fail closed: never display an unredacted title
+            logger.debug("preview redaction failed: %s", type(exc).__name__)
+            return "***"
     if isinstance(display_args, dict) and display_args:
         try:
             return json.dumps(display_args, ensure_ascii=False, sort_keys=True)[:_PREVIEW_CHARS]
@@ -403,7 +403,11 @@ class AcpTurnProjector:
     def _complete_tool(self, active: _ToolState, update: dict[str, Any]) -> None:
         active.completed_emitted = True
         duration_ms = update.get("durationMs")
-        if isinstance(duration_ms, (int, float)) and duration_ms >= 0:
+        if (
+            isinstance(duration_ms, (int, float))
+            and not isinstance(duration_ms, bool)
+            and duration_ms >= 0
+        ):
             duration = duration_ms / 1000.0
         else:
             duration = max(0.0, time.monotonic() - active.started_monotonic)
@@ -420,6 +424,11 @@ class AcpTurnProjector:
         )
         self._emit("tool_complete_callback", active.call_id, active.name, active.display_args, display_result)
 
+        try:
+            arguments = json.dumps(active.args, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001 - one bad payload must not abort the turn
+            logger.debug("tool arguments serialisation failed", exc_info=True)
+            arguments = "{}"
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
             "content": None,
@@ -429,7 +438,7 @@ class AcpTurnProjector:
                     "type": "function",
                     "function": {
                         "name": active.name,
-                        "arguments": json.dumps(active.args, ensure_ascii=False, sort_keys=True),
+                        "arguments": arguments,
                     },
                 }
             ],
@@ -489,6 +498,9 @@ class AcpTurnProjector:
             final_response = ""
             self._append_assistant("", reasoning)
 
+        # The next turn/item must never dedupe against this answer's delivered text.
+        self._reset_streamed_text()
+
         self._finished = TurnProjection(
             final_response=final_response,
             projected_messages=list(self._projected_messages),
@@ -520,12 +532,22 @@ class AcpTurnProjector:
         if interim.strip() and getattr(self._agent, "show_commentary", True):
             emit_fn = getattr(self._agent, "_emit_interim_assistant_message", None)
             if callable(emit_fn):
-                self._call(emit_fn, {"role": "assistant", "content": interim})
-        if getattr(self._agent, "_current_streamed_assistant_text", _MISSING) is not _MISSING:
-            try:
-                setattr(self._agent, "_current_streamed_assistant_text", "")
-            except Exception:  # noqa: BLE001 - a read-only attribute must not break projection
-                logger.debug("streamed text reset failed", exc_info=True)
+                # Hermes may prepend a paragraph break / scrub the deltas it fired and records the
+                # exact delivered string in ``_current_streamed_assistant_text``. Emitting our raw
+                # join would miss its exact-match dedup and show the commentary twice.
+                streamed = getattr(self._agent, "_current_streamed_assistant_text", "")
+                content = streamed if isinstance(streamed, str) and streamed.strip() else interim
+                self._call(emit_fn, {"role": "assistant", "content": content})
+        self._reset_streamed_text()
+
+    def _reset_streamed_text(self) -> None:
+        """Clear the agent's delivered-text record so nothing compares against it again."""
+        try:
+            if getattr(self._agent, "_current_streamed_assistant_text", _MISSING) is _MISSING:
+                return
+            setattr(self._agent, "_current_streamed_assistant_text", "")
+        except Exception:  # noqa: BLE001 - a read-only attribute must not break projection
+            logger.debug("streamed text reset failed", exc_info=True)
 
     def _take_reasoning(self) -> str:
         if not self._pending_reasoning_parts:
