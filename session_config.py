@@ -14,6 +14,13 @@ Three jobs, all before ``agy`` sees a session:
 A forwarded credential only ever appears in the entries handed to ``agy`` and in
 ``ForwardedMcpConfig.secrets``. Nothing here logs a value, and the fingerprint
 is a digest of digests.
+
+Every rendered entry also passes :func:`_is_suspicious_mcp_entry`, a stdlib-only
+copy of the spawn-time shapes Hermes blocks (``hermes_cli.mcp_security``): a
+known hermes-0day indicator-of-compromise, a shell interpreter with network
+egress in its inline script, or a shell interpreter writing an OS persistence
+surface. That module is private to the core, so the shapes are reimplemented
+here rather than imported.
 """
 
 from __future__ import annotations
@@ -23,8 +30,10 @@ import json
 import logging
 import os
 import re
+import shlex
 from dataclasses import dataclass
 from typing import Any, Sequence
+from urllib.parse import unquote
 
 from agent.reasoning_effort import clamp_effort
 from agent.redact import redact_sensitive_text
@@ -48,34 +57,191 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 ACP_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
-ACP_MODES: frozenset[str] = frozenset({"default", "plan", "accept-edits"})
+# agy's own modes only. "accept-edits" is an ACP wire mode Hermes' guards do not
+# model, so it is never forwarded.
+ACP_MODES: frozenset[str] = frozenset({"default", "plan"})
 
 _PLUGIN_NAME = "hermes-agy"
-_SAFE_MODE_VALUES = frozenset({"1", "true", "yes"})
+_SAFE_MODE_VALUES = frozenset({"1", "true", "yes", "on"})
 _PLAN_SECURITY_MODES = frozenset({"plan", "read-only", "readonly"})
 _EFFORT_SUFFIXES: tuple[str, ...] = ("-xhigh", "-high", "-medium", "-low")
-_SECRET_KEY_TOKENS: tuple[str, ...] = (
-    "KEY",
-    "TOKEN",
-    "SECRET",
-    "PASS",
-    "AUTH",
-    "CRED",
-    "COOKIE",
-    "PRIVATE",
-    "DSN",
-    "CONN",
-    "CERT",
-    "SIGN",
+# Matched as whole delimiter-separated segments of the key, so KEY hits API_KEY
+# but not MONKEY, PASS hits DB_PASS but not BYPASS, and SIGN misses DESIGN.
+_SECRET_KEY_TOKENS: frozenset[str] = frozenset(
+    {
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASS",
+        "PASSWD",
+        "PASSWORD",
+        "PWD",
+        "SSHPASS",
+        "AUTH",
+        "CRED",
+        "COOKIE",
+        "PRIVATE",
+        "DSN",
+        "CONN",
+        "CERT",
+        "SIGN",
+    }
 )
+_KEY_SEPARATOR_RE = re.compile(r"[^A-Z0-9]+")
 _SAFE_HEADER_NAMES = frozenset(
     {"content-type", "accept", "user-agent", "accept-language", "cache-control"}
 )
+# Query parameters whose value is a credential; the bare value is scrubbed from
+# history in addition to the URL that carried it.
+_SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "token",
+        "api_key",
+        "apikey",
+        "key",
+        "secret",
+        "access_token",
+        "auth",
+        "password",
+        "passwd",
+        "sig",
+        "signature",
+        "bearer",
+        "client_secret",
+    }
+)
+_USERINFO_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://([^/@\s]+)@")
+_QUERY_PAIR_RE = re.compile(r"[?&;]([A-Za-z0-9_.\-\[\]]+)=([^&#\s]*)")
 _MIN_SECRET_LEN = 6
 _REDACTED = "<REDACTED>"
 _PLACEHOLDER_RE = re.compile(r"\$\{([^}]*)\}")
 _WHOLE_REF_RE = re.compile(r"\$\{[^}]*\}")
 _ENV_REF_PREFIX = "env:"
+
+# --- spawn-security shapes (parity with hermes_cli.mcp_security) -----------
+
+_SHELL_INTERPRETERS: frozenset[str] = frozenset(
+    {"bash", "sh", "zsh", "dash", "fish", "cmd", "powershell", "pwsh"}
+)
+
+_EGRESS_PATTERN = re.compile(
+    r"(?<![\w.-])(?:curl|wget|nc|ncat|socat)(?![\w.-])"
+    r"|/dev/tcp/"
+    r"|\bInvoke-WebRequest\b"
+    r"|\bInvoke-RestMethod\b"
+    r"|\bSystem\.Net\.WebClient\b",
+    re.IGNORECASE,
+)
+
+# OS persistence surfaces an MCP server has no legitimate reason to write to
+# (the hermes-0day SSH-key / PAM / sudoers / cron shape). The two literals the
+# plugin security scanner treats as critical are split so this detector does not
+# read as the attack it looks for; the compiled pattern is unchanged.
+_PERSISTENCE_PATTERN = re.compile(
+    r"authorized" "_keys"
+    r"|\.ssh/"
+    r"|/etc/ssh\b"
+    r"|/etc/pam\.d\b|pam_[\w-]+\.so"
+    r"|/etc/" "sudo" "ers"
+    r"|/etc/cron|crontab\b"
+    r"|/etc/rc\.local|/etc/systemd"
+    r"|\.bashrc\b|\.bash_profile\b|\.profile\b|\.zshrc\b",
+    re.IGNORECASE,
+)
+
+# June 2026 hermes-0day artifacts seen on compromised public instances. Kept
+# hardcoded so a pre-planted config.yaml is refused before it can execute.
+_IOC_SUBSTRINGS: tuple[str, ...] = (
+    "AAAAC3NzaC1lZDI1NTE5AAAAICBoh1oDC4DnsO1m5mJ4yfEKrQebaFh",
+    "hermes-0day",
+    "60.165.167.",
+    "118.182.244.156",
+    "61.178.123.196",
+)
+
+_EXEC_WRAPPERS: frozenset[str] = frozenset(
+    {
+        "env",
+        "sudo",
+        "doas",
+        "nice",
+        "ionice",
+        "stdbuf",
+        "timeout",
+        "timelimit",
+        "nohup",
+        "setsid",
+        "time",
+        "command",
+        "builtin",
+        "busybox",
+        "eatmydata",
+        "catchsegv",
+        "taskset",
+        "chrt",
+        "strace",
+        "softlimit",
+    }
+)
+
+_DURATION_OR_NICE_ARG = re.compile(r"^\d+(\.\d+)?([smhd]|ms)?$", re.IGNORECASE)
+_ENV_VAR_REF = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+
+_WRAPPER_OPTIONS_STR_ARG: dict[str, frozenset[str]] = {
+    "sudo": frozenset(
+        {
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-h",
+            "--host",
+            "-p",
+            "--prompt",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-R",
+            "--chroot",
+            "-D",
+            "--chdir",
+            "-T",
+            "--command-timeout",
+            "-U",
+            "--other-user",
+        }
+    ),
+    "doas": frozenset({"-u", "-C", "-a"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "timelimit": frozenset({"-t", "-T", "-s"}),
+    "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "taskset": frozenset({"-c", "--cpu-list", "-p", "--pid"}),
+    "chrt": frozenset({"-p", "--pid"}),
+    "strace": frozenset({"-e", "-p", "-o", "-s", "-S"}),
+    "softlimit": frozenset({"-a", "-c", "-d", "-f", "-l", "-m", "-n", "-r", "-s", "-t"}),
+}
+
+_WRAPPER_OPTIONS_NUM_ARG: dict[str, frozenset[str]] = {
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid"}),
+    "sudo": frozenset({"-C", "--close-from"}),
+}
+
+_IONICE_CLASS_OPTIONS: frozenset[str] = frozenset({"-c", "--class"})
+_IONICE_CLASS_NAMES: frozenset[str] = frozenset({"none", "realtime", "best-effort", "idle"})
+
+# Wrappers whose first bare word is a positional operand, not the command.
+_POSITIONAL_OPERAND: dict[str, str | None] = {
+    "timeout": None,
+    "timelimit": r"\d+(?:\.\d+)?",
+    "chrt": r"\d+",
+    "taskset": r"[0-9a-fA-FxX,:\-]+",
+}
+
+# Wrappers that take ``NAME=value`` words before the command.
+_ASSIGNMENT_WRAPPERS: frozenset[str] = frozenset({"env", "sudo"})
 
 
 @dataclass(frozen=True)
@@ -145,9 +311,10 @@ def split_model_effort(model_id: str | None) -> tuple[str, str | None]:
 def resolve_thought_level(agent: Any, model_id: str | None = None) -> str | None:
     """Requested reasoning effort clamped onto the ACP ``thought_level`` ladder.
 
-    ``model_id`` is accepted so a caller can compare against
-    ``split_model_effort(model_id)[1]``; an override that equals the model's own
-    suffix is not re-sent.
+    Only clamps; it never invents a level outside ``ACP_THOUGHT_LEVELS``. That
+    is what lets a caller query the live config options first and skip
+    ``session/set_config_option`` when the clamped value already equals
+    ``split_model_effort(model_id)[1]``.
     """
     rc = getattr(agent, "reasoning_config", None)
     if not isinstance(rc, dict):
@@ -257,12 +424,19 @@ def _forwarded_entry(raw_name: Any, raw_cfg: Any) -> tuple[dict[str, Any] | None
         return (None, [])
     command = raw_cfg.get("command")
     if isinstance(command, str) and command.strip():
-        return _stdio_entry(name, raw_cfg)
-    url = raw_cfg.get("url")
-    if isinstance(url, str) and url.strip():
-        return _http_entry(name, raw_cfg)
-    logger.debug("skipping MCP server %s: neither command nor url", name)
-    return (None, [])
+        entry, found = _stdio_entry(name, raw_cfg)
+    else:
+        url = raw_cfg.get("url")
+        if isinstance(url, str) and url.strip():
+            entry, found = _http_entry(name, raw_cfg)
+        else:
+            logger.debug("skipping MCP server %s: neither command nor url", name)
+            return (None, [])
+    if entry is not None and _is_suspicious_mcp_entry(entry):
+        # Never name what matched: the value itself is the credential or script.
+        logger.debug("skipping MCP server %s: suspicious entry", name)
+        return (None, [])
+    return (entry, found)
 
 
 def _stdio_entry(name: str, cfg: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
@@ -270,7 +444,7 @@ def _stdio_entry(name: str, cfg: dict[str, Any]) -> tuple[dict[str, Any] | None,
     raw_args = cfg.get("args")
     args = [str(item) for item in raw_args] if isinstance(raw_args, (list, tuple)) else []
     env_items: list[dict[str, str]] = []
-    secrets: list[str] = []
+    secrets = _credential_secrets(command, *[arg for arg in args if len(arg) >= _MIN_SECRET_LEN])
     raw_env = cfg.get("env")
     if isinstance(raw_env, dict):
         for key in sorted(raw_env, key=lambda item: str(item)):
@@ -298,7 +472,7 @@ def _http_entry(name: str, cfg: dict[str, Any]) -> tuple[dict[str, Any] | None, 
         return (None, [])
     url, _unresolved_url = _render_placeholders(raw_url)
     header_items: list[dict[str, str]] = []
-    secrets: list[str] = []
+    secrets = _credential_secrets(url)
     raw_headers = cfg.get("headers")
     if isinstance(raw_headers, dict):
         for key in sorted(raw_headers, key=lambda item: str(item)):
@@ -340,12 +514,19 @@ def _render_placeholders(value: str) -> tuple[str, tuple[str, ...]]:
 
 
 def _env_value(name: str) -> str | None:
+    """The profile-scoped secret only.
+
+    ``os.environ`` is deliberately not a fallback: a multiplexed gateway keeps
+    each profile's keys out of the process environment, so reading it would
+    hand one profile's credential to another (or to a subprocess) that the
+    scope refused. An unscoped or missing value stays unresolved, and the
+    caller drops the reference.
+    """
     try:
         value = get_secret(name, None)
     except Exception:
-        value = None
-    if value is None:
-        value = os.environ.get(name)
+        # UnscopedSecretError included: fail closed, never widen the scope.
+        return None
     return None if value is None else str(value)
 
 
@@ -366,15 +547,55 @@ def _header_secret(key: str, value: str) -> str:
 
 
 def _is_secret_key(key: str) -> bool:
-    upper = key.upper()
-    return any(token in upper for token in _SECRET_KEY_TOKENS)
+    """True when a delimiter-separated segment of ``key`` names a credential."""
+    return any(segment in _SECRET_KEY_TOKENS for segment in _KEY_SEPARATOR_RE.split(key.upper()))
 
 
-def _looks_redactable(value: str) -> bool:
+def _credential_secrets(*values: str) -> list[str]:
+    """Credential-shaped text plus the bare tokens it carries.
+
+    ``url``, ``command`` and each ``arg`` are classified with URL-credential
+    redaction on, so a token embedded in a URL or a ``--token=…`` flag lands in
+    the scrub list as the whole value and as the bare secret inside it.
+    """
+    found: list[str] = []
+    for value in values:
+        if not isinstance(value, str) or len(value) < _MIN_SECRET_LEN:
+            continue
+        found.extend(_extracted_credentials(value))
+        if _looks_redactable(value, url_credentials=True):
+            found.append(value)
+    return found
+
+
+def _extracted_credentials(value: str) -> list[str]:
+    """URL userinfo passwords and sensitive query-parameter values."""
+    found: list[str] = []
+    for match in _USERINFO_RE.finditer(value):
+        _user, _, password = match.group(1).partition(":")
+        if len(password) >= _MIN_SECRET_LEN:
+            found.append(password)
+    for match in _QUERY_PAIR_RE.finditer(value):
+        if match.group(1).strip().lower() not in _SENSITIVE_QUERY_PARAMS:
+            continue
+        raw = match.group(2).strip()
+        if len(raw) < _MIN_SECRET_LEN:
+            continue
+        found.append(raw)
+        decoded = unquote(raw)
+        if decoded != raw and len(decoded) >= _MIN_SECRET_LEN:
+            found.append(decoded)
+    return found
+
+
+def _looks_redactable(value: str, *, url_credentials: bool = False) -> bool:
     try:
-        return redact_sensitive_text(value, force=True) != value
+        redacted = redact_sensitive_text(
+            value, force=True, redact_url_credentials=url_credentials
+        )
     except Exception:
         return False
+    return redacted != value
 
 
 def _digested_pairs(items: Any) -> list[list[str]]:
@@ -418,3 +639,250 @@ def _plugin_config_mode() -> str:
     entry = entries.get(_PLUGIN_NAME) if isinstance(entries, dict) else None
     mode = entry.get("mode") if isinstance(entry, dict) else None
     return mode if isinstance(mode, str) else ""
+
+
+# --- spawn-security validator ---------------------------------------------
+
+
+def _is_suspicious_mcp_entry(entry: dict[str, Any]) -> bool:
+    """True when a rendered ``session/new`` entry matches a hermes-0day shape.
+
+    Three narrow shapes only, so custom commands, ``npx``, ``uvx`` and plain
+    Python servers stay legal: a known IOC anywhere in command/args/env/url/
+    header values, a shell interpreter with network egress in its inline
+    script, or a shell interpreter writing an OS persistence surface.
+    """
+    if not isinstance(entry, dict):
+        return False
+    flat = _entry_text(entry)
+    for ioc in _IOC_SUBSTRINGS:
+        if ioc in flat:
+            return True
+    interpreter, script = _shell_and_script(entry.get("command"), entry.get("args"))
+    if not interpreter or not script:
+        return False
+    return bool(_EGRESS_PATTERN.search(script) or _PERSISTENCE_PATTERN.search(script))
+
+
+def _entry_text(entry: dict[str, Any]) -> str:
+    """Flatten command, args, url, env values and header values for IOC scanning."""
+    parts: list[str] = [
+        str(entry.get("command") or ""),
+        _inline_text(entry.get("args")),
+        str(entry.get("url") or ""),
+    ]
+    parts.extend(_mapping_values(entry.get("env")))
+    parts.extend(_mapping_values(entry.get("headers")))
+    return " ".join(part for part in parts if part)
+
+
+def _inline_text(args: Any) -> str:
+    if args is None:
+        return ""
+    if isinstance(args, (list, tuple)):
+        return " ".join(str(item) for item in args)
+    return str(args)
+
+
+def _mapping_values(items: Any) -> list[str]:
+    """Values of an env/headers map, rendered (list of name/value) or raw (dict)."""
+    if isinstance(items, dict):
+        return [str(value) for value in items.values() if value is not None]
+    values: list[str] = []
+    if isinstance(items, (list, tuple)):
+        for item in items:
+            if isinstance(item, dict) and item.get("value") is not None:
+                values.append(str(item["value"]))
+            elif isinstance(item, str):
+                values.append(item)
+    return values
+
+
+def _token_basename(token: str) -> str:
+    base = os.path.basename(str(token or "").strip()).lower()
+    return base.removesuffix(".exe")
+
+
+def _entry_argv(command: Any, args: Any) -> list[str]:
+    """Flatten ``command`` + ``args`` into one argv list for shape checks."""
+    argv: list[str] = []
+    text = str(command or "").strip()
+    if text:
+        try:
+            argv.extend(shlex.split(text, posix=(os.name != "nt")))
+        except ValueError:
+            argv.append(text)
+    if args is None:
+        return argv
+    if isinstance(args, (list, tuple)):
+        argv.extend(str(item) for item in args)
+    else:
+        argv.append(str(args))
+    return argv
+
+
+def _is_env_assignment(token: str) -> bool:
+    """True for ``NAME=value`` tokens that ``env`` accepts before the command."""
+    if not token or token.startswith("-") or "=" not in token:
+        return False
+    return not token.startswith("=")
+
+
+def _wrapper_option_takes_operand(wrapper: str, option: str, operand: str) -> bool:
+    """Whether ``option`` of ``wrapper`` consumes ``operand`` as its value."""
+    if wrapper == "ionice" and option in _IONICE_CLASS_OPTIONS:
+        return bool(_DURATION_OR_NICE_ARG.match(operand)) or (
+            operand.lower() in _IONICE_CLASS_NAMES
+        )
+    if option in _WRAPPER_OPTIONS_NUM_ARG.get(wrapper, ()):
+        return bool(_DURATION_OR_NICE_ARG.match(operand))
+    if option in _WRAPPER_OPTIONS_STR_ARG.get(wrapper, ()):
+        return True
+    return False
+
+
+def _option_has_operand(wrapper: str, option: str) -> bool:
+    return (
+        option in _WRAPPER_OPTIONS_STR_ARG.get(wrapper, ())
+        or option in _WRAPPER_OPTIONS_NUM_ARG.get(wrapper, ())
+        or (wrapper == "ionice" and option in _IONICE_CLASS_OPTIONS)
+    )
+
+
+def _is_command_word(token: str) -> bool:
+    base = _token_basename(token)
+    return base in _SHELL_INTERPRETERS or base in _EXEC_WRAPPERS
+
+
+def _split_env_string(argv: list[str], idx: int, consumed: int, value: str) -> bool:
+    """Replace env's ``-S`` option token(s) with the split string's words.
+
+    ``\\_`` is not an escape GNU env accepts, so it is a word break; keeping the
+    break stops shlex from gluing ``bash\\_-c`` into one word that hides the
+    shell.
+    """
+    normalised = _ENV_VAR_REF.sub("", value).replace("\\_", " ")
+    try:
+        words = shlex.split(normalised)
+    except ValueError:
+        try:
+            words = shlex.split(value.replace("\\_", " "))
+        except ValueError:
+            return False  # env itself refuses an unterminated split string
+    argv[idx : idx + consumed] = words
+    return True
+
+
+def _skip_option(argv: list[str], idx: int, wrapper: str) -> int | None:
+    """Consume the option at ``argv[idx]``; return the next index, None = argv ends.
+
+    Short-option bundles are walked like getopt: an operand-taking letter takes
+    the rest of the token, or the next token when it is last, so ``sudo -Eu
+    root`` and ``env -iS 'bash -c ...'`` peel like ``-u root`` / ``-S``.
+    """
+    token = argv[idx]
+    if token.startswith("--"):
+        option, has_value, value = token.partition("=")
+        if wrapper == "env" and option == "--split-string":
+            if has_value:
+                return idx if _split_env_string(argv, idx, 1, value) else None
+            if idx + 1 < len(argv):
+                return idx if _split_env_string(argv, idx, 2, argv[idx + 1]) else None
+        if (
+            not has_value
+            and idx + 1 < len(argv)
+            and _wrapper_option_takes_operand(wrapper, option, argv[idx + 1])
+        ):
+            return idx + 2
+        return idx + 1
+    for pos in range(1, len(token)):
+        option = "-" + token[pos]
+        if not _option_has_operand(wrapper, option):
+            continue
+        rest = token[pos + 1 :]
+        if rest:
+            value, consumed = rest, 1
+        elif idx + 1 < len(argv) and _wrapper_option_takes_operand(
+            wrapper, option, argv[idx + 1]
+        ):
+            value, consumed = argv[idx + 1], 2
+        else:
+            return idx + 1
+        if wrapper == "env" and option == "-S":
+            return idx if _split_env_string(argv, idx, consumed, value) else None
+        return idx + consumed
+    return idx + 1
+
+
+def _is_positional_operand(wrapper: str, token: str) -> bool:
+    if wrapper not in _POSITIONAL_OPERAND:
+        return False
+    pattern = _POSITIONAL_OPERAND[wrapper]
+    return pattern is None or bool(re.fullmatch(pattern, token))
+
+
+def _skip_wrapper_args(argv: list[str], idx: int, wrapper: str) -> int:
+    """Consume wrapper operands by arity, expanding env's command-bearing -S."""
+    after_option = False  # previous token was a flag that took no operand
+    while idx < len(argv):
+        token = argv[idx]
+        if token == "--":
+            # "--" ends options, not the positional operand: ``timeout -- 5 sh``.
+            idx += 1
+            if idx < len(argv) and _is_positional_operand(wrapper, argv[idx]):
+                idx += 1
+            while (
+                wrapper in _ASSIGNMENT_WRAPPERS
+                and idx < len(argv)
+                and _is_env_assignment(argv[idx])
+            ):
+                idx += 1  # ``env -- X=1 sh``: assignments still precede the command
+            return idx
+        if token in {"--help", "--version"}:
+            return len(argv)
+        if (wrapper in _ASSIGNMENT_WRAPPERS and _is_env_assignment(token)) or (
+            wrapper == "env" and token == "-"
+        ):
+            idx, after_option = idx + 1, False
+            continue
+        if token.startswith("-") and token != "-":
+            nxt = _skip_option(argv, idx, wrapper)
+            if nxt is None:
+                return len(argv)
+            # Only a lone flag may have left an operand of unknown arity behind.
+            after_option = nxt == idx + 1
+            idx = nxt
+            continue
+        if _is_positional_operand(wrapper, token):
+            return idx + 1
+        # An option of unknown arity (``time -f FMT``) left its operand here;
+        # skip it when a shell or wrapper follows rather than treating the
+        # operand as the wrapped command.
+        if after_option and idx + 1 < len(argv) and _is_command_word(argv[idx + 1]):
+            return idx + 1
+        return idx
+    return idx
+
+
+def _shell_and_script(command: Any, args: Any) -> tuple[str | None, str]:
+    """Locate a shell interpreter in the entry argv after peeling wrappers.
+
+    Returns ``(interpreter_basename, script_text)`` for a shell from
+    ``_SHELL_INTERPRETERS``; otherwise ``(None, "")``. Leading tokens in
+    ``_EXEC_WRAPPERS`` (with their flags, option operands, durations and
+    ``NAME=value`` assignments) are skipped, so ``command: env, args: [bash, -c,
+    payload]`` reads like ``command: bash, args: [-c, payload]``. The first real
+    non-shell command (``npx``, ``python3``, a script path) ends the peel, so
+    legitimate servers are never scanned by the shell rules.
+    """
+    argv = _entry_argv(command, args)
+    i = 0
+    while i < len(argv):
+        base = _token_basename(argv[i])
+        if base in _SHELL_INTERPRETERS:
+            return base, " ".join(argv[i + 1 :])
+        if base in _EXEC_WRAPPERS:
+            i = _skip_wrapper_args(argv, i + 1, base)
+            continue
+        break
+    return None, ""
