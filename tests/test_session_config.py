@@ -17,9 +17,12 @@ from session_config import (
     compose_system_prompt,
     load_forwarded_mcp_servers,
     mcp_servers_fingerprint,
+    plugin_config_flag,
     prompt_fingerprint,
     resolve_acp_mode,
     resolve_thought_level,
+    should_forward_mcp_servers,
+    should_include_project_dirs,
     split_model_effort,
 )
 
@@ -1022,6 +1025,49 @@ def test_mcp_servers_fingerprint_is_stable_and_order_sensitive() -> None:
     assert left != mcp_servers_fingerprint([second, first])
 
 
+# --- plugin_config_flag / opt-in switches ----------------------------------
+
+
+def test_plugin_config_flags_default_false_and_parse_booleans(monkeypatch) -> None:
+    monkeypatch.setattr(session_config, "load_config_readonly", lambda: {})
+    assert should_forward_mcp_servers() is False
+    assert should_include_project_dirs() is False
+    assert plugin_config_flag("missing", default=True) is True
+
+    def _boom():
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(session_config, "load_config_readonly", _boom)
+    assert should_forward_mcp_servers() is False
+    assert should_include_project_dirs() is False
+
+    for truthy in (True, 1, "1", "true", "TRUE", "yes", "on", " on "):
+        cfg = {"plugins": {"entries": {"hermes-agy": {"forward_mcp_servers": truthy}}}}
+        assert should_forward_mcp_servers(cfg) is True
+    for falsy in (False, 0, "0", "false", "FALSE", "no", "off", "", "   "):
+        cfg = {"plugins": {"entries": {"hermes-agy": {"include_project_dirs": falsy}}}}
+        assert should_include_project_dirs(cfg) is False
+    cfg_invalid = {"plugins": {"entries": {"hermes-agy": {"forward_mcp_servers": "maybe"}}}}
+    assert should_forward_mcp_servers(cfg_invalid) is False
+    assert plugin_config_flag("forward_mcp_servers", default=True, config=cfg_invalid) is True
+
+
+def test_compose_leaves_project_context_untouched_without_provenance_spans() -> None:
+    project = (
+        "# Project Context\n\n"
+        "The following project context files have been loaded and should be followed:\n\n"
+        "## AGENTS.md\n\n"
+        "# Repo\n\n"
+        "## CLAUDE.md\n\n"
+        "Quoted heading inside AGENTS.\n\n"
+        "## SOUL.md\n\n"
+        "Soul note."
+    )
+    full = f"{project}\n\nWorkspace (snapshot at session start):\n- Root: /work/app"
+    out = compose_system_prompt(SimpleNamespace(_cached_system_prompt=full))
+    assert out == full
+
+
 def test_session_config_exports_its_contract() -> None:
     assert set(session_config.__all__) == {
         "ACP_THOUGHT_LEVELS",
@@ -1032,6 +1078,9 @@ def test_session_config_exports_its_contract() -> None:
         "split_model_effort",
         "resolve_thought_level",
         "resolve_acp_mode",
+        "plugin_config_flag",
+        "should_forward_mcp_servers",
+        "should_include_project_dirs",
         "load_forwarded_mcp_servers",
         "mcp_servers_fingerprint",
     }

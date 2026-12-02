@@ -147,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.1"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.2"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -225,7 +225,7 @@ WHERE COALESCE(p.archived, 0) = 0
 8. Cap at 128, keeping the first 128 that remain.
 9. `finally`: delete the temp directory.
 
-Non-empty lists go out as repeated `--add-dir` and as `session/new` `additionalDirectories`. The fingerprint is a hash of the ordered realpaths. It is not a secret.
+`session_proc._merged_extra_dirs` always includes existing inbound attachment cache directories (`attachment_cache_directories()`), and includes `additional_directories(cwd)` only when `plugins.entries.hermes-agy.include_project_dirs` is explicitly truthy (default `false`), avoiding unrelated sibling repos' `AGENTS.md` files being pulled into `<user_rules>`. Non-empty lists go out as repeated `--add-dir` and as `session/new` `additionalDirectories`. The fingerprint is a hash of the ordered realpaths. It is not a secret.
 
 ### History seed — `history_seed.py`
 
@@ -241,8 +241,9 @@ Called only on turn 1 of a new ACP session. Not called after a successful resume
 
 - Does not mutate `messages` or `user_message`. Does not write `state.db`.
 - Drops a trailing copy of the current `user_message`. Returns `""` when nothing remains.
-- Otherwise builds the newest tail up to 32,000 characters.
-- Runs `agent.redact.redact_sensitive_text` on that text. That function is a pure regex and token redactor. It does not open credential files.
+- When the leading prior message is a compaction summary (`[CONTEXT COMPACTION` or `Conversation Summary` in its opening lines, or `_compressed_summary` metadata), replaces any trailing `Archived tool output (exact originals; ...)` bullet list with `[Archived tool output file list omitted]` and preserves the summary from its head (reserving up to half of `SEED_CHAR_BUDGET` plus any unused recent-turn budget; tail-truncating on a clean line boundary with `\n[... summary truncated ...]` if still over budget).
+- For non-summary turns, builds the newest tail up to the remaining budget; when trimming an older message from the top, cuts on a clean line boundary (or whitespace boundary if a single line exceeds room) prefixed with `[... earlier text omitted ...]\n` rather than slicing mid-word.
+- Runs `agent.redact.redact_sensitive_text` (`force=True`) on that text. That function is a pure regex and token redactor. It does not open credential files.
 - Also replaces any caller-supplied live bootstrap secret and socket path substrings with `<REDACTED>`.
 - Wraps the body:
 
@@ -343,7 +344,7 @@ def _child_env() -> dict:
 
 `Proc.listener_acquired` copies `attachment["listener_acquired"]`. Close and reap call `release_acquired` once for that flag, then `unregister_child` when a child was registered. `SIGTERM`, wait 3s, `SIGKILL` the process group. The binding stays. The map entry goes.
 
-`ensure` order: resolve `cwd` (`agent.session_cwd` when it names an existing directory, else the cwd rule), merged dirs, forwarded MCP servers (loaded once), reuse when alive and `(cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint)` all match, else retire and clear the binding, then `initialize`, resume, else load, else new (turn-1 seed flag), `set_model`, `set_config_option` for a `thought_level` override that differs from the model suffix, `mode`. No binding write.
+`ensure` order: resolve `cwd` (`agent.session_cwd` when it names an existing directory, else the cwd rule), merged dirs (always inbound cache dirs; `projects.db` sibling dirs only when `plugins.entries.hermes-agy.include_project_dirs` is truthy, default `false`), forwarded MCP servers (only when `plugins.entries.hermes-agy.forward_mcp_servers` is truthy, default `false`; empty otherwise because `hermes-tools` already bridges user MCP servers), reuse when alive and `(cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint)` all match, else retire and clear the binding, then `initialize`, resume, else load, else new (turn-1 seed flag), `set_model`, `set_config_option` for a `thought_level` override that differs from the model suffix, `mode`. No binding write.
 
 `initialize` reads `agentCapabilities._meta.antigravity.systemPrompt.append`; only an explicit `true` sets `Proc.supports_system_prompt_append`. `compose_system_prompt` uses one unified splitter for fresh and resumed sessions to extract a partial prompt — user `SOUL.md` (dropping any copied Hermes default-identity line), pinned auto-load skills, caller `system_message`, project context, workspace snapshot, skills catalog, memory, user profile, plugin sections, session metadata, and `ephemeral_system_prompt` — omitting Hermes' own agent-identity, help/loop/steering/enforcement/coding-harness boilerplate, and trailing runtime-environment wrapper suffix so Antigravity keeps its native harness prompt and `prompt_fingerprint` stays identical across fresh and resumed turns. When the capability is set and the composed prompt is non-empty, `session/new`, `session/resume`, and `session/load` carry `_meta = {"antigravity": {"systemPrompt": {"append": prompt}}}`. A resume that then fails both ways clears the binding, emits `_RESUME_FALLBACK_NOTICE` through `agent._emit_diagnostic_status` when present, and falls back to `session/new`.
 
@@ -437,7 +438,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.1"
+version: "0.2.2"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -451,7 +452,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.1"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.2"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

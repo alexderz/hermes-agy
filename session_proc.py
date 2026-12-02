@@ -103,6 +103,8 @@ try:
         prompt_fingerprint,
         resolve_acp_mode,
         resolve_thought_level,
+        should_forward_mcp_servers,
+        should_include_project_dirs,
         split_model_effort,
     )
 except ImportError:
@@ -113,6 +115,8 @@ except ImportError:
         prompt_fingerprint,
         resolve_acp_mode,
         resolve_thought_level,
+        should_forward_mcp_servers,
+        should_include_project_dirs,
         split_model_effort,
     )
 
@@ -147,7 +151,7 @@ PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.1"
+_CLIENT_VERSION = "0.2.2"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
@@ -219,7 +223,7 @@ def _realpath(path: str) -> str:
 
 
 def _merged_extra_dirs(cwd: str) -> list[str]:
-    """Project siblings plus inbound cache dirs, without cwd or its ancestors."""
+    """Inbound cache dirs plus opt-in project siblings, without cwd or its ancestors."""
     cwd_forms: list[str] = []
     if isinstance(cwd, str) and cwd:
         cwd_forms.append(os.path.normpath(cwd))
@@ -228,7 +232,16 @@ def _merged_extra_dirs(cwd: str) -> list[str]:
             cwd_forms.append(resolved_cwd)
     merged: list[str] = []
     seen: set[str] = set()
-    for bucket in (additional_directories(cwd), attachment_cache_directories()):
+    buckets: list[list[str]] = []
+    include_projects = False
+    try:
+        include_projects = should_include_project_dirs()
+    except (Exception, SystemExit):
+        logger.debug("project dirs flag was not readable", exc_info=True)
+    if include_projects:
+        buckets.append(additional_directories(cwd))
+    buckets.append(attachment_cache_directories())
+    for bucket in buckets:
         for item in bucket:
             if not isinstance(item, str) or not item:
                 continue
@@ -282,8 +295,10 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
 
 
 def _forwarded_mcp() -> ForwardedMcpConfig:
-    """Forwarded user MCP servers, or none when the config cannot be read."""
+    """Forwarded user MCP servers when explicitly opted in, else none."""
     try:
+        if not should_forward_mcp_servers():
+            return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
         return load_forwarded_mcp_servers()
     except (Exception, SystemExit):
         logger.debug("forwarded MCP servers were not readable", exc_info=True)

@@ -50,6 +50,9 @@ __all__ = [
     "split_model_effort",
     "resolve_thought_level",
     "resolve_acp_mode",
+    "plugin_config_flag",
+    "should_forward_mcp_servers",
+    "should_include_project_dirs",
     "load_forwarded_mcp_servers",
     "mcp_servers_fingerprint",
 ]
@@ -63,6 +66,7 @@ ACP_MODES: frozenset[str] = frozenset({"default", "plan"})
 
 _PLUGIN_NAME = "hermes-agy"
 _SAFE_MODE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_FLAGS = frozenset({"0", "false", "no", "off", ""})
 _PLAN_SECURITY_MODES = frozenset({"plan", "read-only", "readonly"})
 _EFFORT_SUFFIXES: tuple[str, ...] = ("-xhigh", "-high", "-medium", "-low")
 # Matched as whole delimiter-separated segments of the key, so KEY hits API_KEY
@@ -847,17 +851,56 @@ def _safe_mode() -> bool:
     return os.environ.get("HERMES_SAFE_MODE", "").strip().lower() in _SAFE_MODE_VALUES
 
 
-def _plugin_config_mode() -> str:
-    try:
-        cfg = load_config_readonly()
-    except (Exception, SystemExit):
-        return ""
-    if not isinstance(cfg, dict):
-        return ""
-    plugins = cfg.get("plugins")
+def _plugin_config_entry(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    if config is None:
+        try:
+            config = load_config_readonly()
+        except (Exception, SystemExit):
+            return {}
+    if not isinstance(config, dict):
+        return {}
+    plugins = config.get("plugins")
     entries = plugins.get("entries") if isinstance(plugins, dict) else None
     entry = entries.get(_PLUGIN_NAME) if isinstance(entries, dict) else None
-    mode = entry.get("mode") if isinstance(entry, dict) else None
+    return entry if isinstance(entry, dict) else {}
+
+
+def plugin_config_flag(
+    key: str, *, default: bool = False, config: dict[str, Any] | None = None
+) -> bool:
+    """Read a boolean-ish flag under ``plugins.entries.hermes-agy.<key>``."""
+    entry = _plugin_config_entry(config)
+    if key not in entry:
+        return default
+    value = entry.get(key)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _SAFE_MODE_VALUES:
+            return True
+        if lowered in _FALSY_FLAGS:
+            return False
+    return default
+
+
+def should_forward_mcp_servers(config: dict[str, Any] | None = None) -> bool:
+    """True when raw user ``mcp_servers`` forwarding is explicitly opted in."""
+    return plugin_config_flag("forward_mcp_servers", default=False, config=config)
+
+
+def should_include_project_dirs(config: dict[str, Any] | None = None) -> bool:
+    """True when ``projects.db`` sibling folders are explicitly opted in."""
+    return plugin_config_flag("include_project_dirs", default=False, config=config)
+
+
+def _plugin_config_mode() -> str:
+    entry = _plugin_config_entry()
+    mode = entry.get("mode")
     return mode if isinstance(mode, str) else ""
 
 

@@ -170,6 +170,7 @@ def test_reuse_until_cwd_fingerprint_or_death(monkeypatch, tmp_path: Path) -> No
 
     sibling = tmp_path / "sibling"
     sibling.mkdir()
+    monkeypatch.setattr(session_proc, "should_include_project_dirs", lambda: True)
     monkeypatch.setattr(session_proc, "additional_directories", lambda cwd: [str(sibling)])
     drifted = ensure(world.agent)
     assert drifted.proc is not first.proc
@@ -254,6 +255,7 @@ def test_additional_directories_are_argv_and_new_params(monkeypatch, tmp_path: P
     world = boot(monkeypatch, tmp_path)
     sibling = tmp_path / "sibling"
     sibling.mkdir()
+    monkeypatch.setattr(session_proc, "should_include_project_dirs", lambda: True)
     monkeypatch.setattr(session_proc, "additional_directories", lambda cwd: [str(sibling)])
     world.write({"session_id": "acp-dirs"})
     ensure(world.agent)
@@ -261,6 +263,30 @@ def test_additional_directories_are_argv_and_new_params(monkeypatch, tmp_path: P
     assert argv[argv.index("--add-dir") + 1] == str(sibling)
     created = [item for item in world.report()["methods"] if item["method"] == "session/new"][0]
     assert created["params"]["additionalDirectories"] == [str(sibling)]
+
+
+def test_project_dirs_default_off_keeps_attachment_cache_only(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path)
+    sibling = tmp_path / "sibling"
+    cache = tmp_path / "images"
+    sibling.mkdir()
+    cache.mkdir()
+
+    def _forbidden(_cwd: str) -> list[str]:
+        raise AssertionError("additional_directories should not run when include_project_dirs is off")
+
+    monkeypatch.setattr(session_proc, "additional_directories", _forbidden)
+    monkeypatch.setattr(session_proc, "attachment_cache_directories", lambda: [str(cache)])
+    world.write({"session_id": "acp-cache-only"})
+    ensure(world.agent)
+    report = world.report()
+    argv = report["argv"]
+    flagged = [argv[index + 1] for index, part in enumerate(argv) if part == "--add-dir"]
+    assert flagged == [str(cache)]
+    created = [item for item in report["methods"] if item["method"] == "session/new"][0]
+    assert created["params"]["additionalDirectories"] == [str(cache)]
 
 
 def test_set_model_falls_back_to_config_options(monkeypatch, tmp_path: Path) -> None:
@@ -1001,6 +1027,7 @@ def test_cache_directories_join_project_dirs(monkeypatch, tmp_path: Path) -> Non
     def _projects(_cwd: str) -> list[str]:
         return [parent, cwd, str(sibling), str(cache)]
 
+    monkeypatch.setattr(session_proc, "should_include_project_dirs", lambda: True)
     monkeypatch.setattr(session_proc, "additional_directories", _projects)
     monkeypatch.setattr(session_proc, "attachment_cache_directories", lambda: [str(cache), str(sibling)])
     world.write({"session_id": "acp-cache-dirs"})
@@ -1288,6 +1315,7 @@ def test_mcp_inventory_change_retires_the_child(monkeypatch, tmp_path: Path) -> 
         return ForwardedMcpConfig(entries=(), fingerprint=state["fingerprint"], secrets=())
 
     world = boot(monkeypatch, tmp_path, session_id="sess-mcp-change")
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
     monkeypatch.setattr(session_proc, "load_forwarded_mcp_servers", forwarded)
     world.write({"session_id": "acp-mcp-one"})
     first = ensure(world.agent)
@@ -1496,6 +1524,36 @@ def test_compact_session_prompts_and_updates_the_meter(monkeypatch, tmp_path: Pa
     assert meter.compression_count == 1
     assert meter.context_length == 8192
     assert meter.updates == [{"prompt_tokens": 640, "completion_tokens": 0, "total_tokens": 640}]
+
+
+def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path) -> None:
+    from session_config import ForwardedMcpConfig
+
+    def _forbidden():
+        raise AssertionError("load_forwarded_mcp_servers should not run when forward_mcp_servers is off")
+
+    world = boot(monkeypatch, tmp_path, session_id="sess-mcp-off")
+    monkeypatch.setattr(session_proc, "load_forwarded_mcp_servers", _forbidden)
+    world.write({"session_id": "acp-mcp-off"})
+    first = ensure(world.agent)
+    assert first.proc.mcp_fingerprint == ""
+    created = _params(world.report(), "session/new")
+    assert len(created["mcpServers"]) == 1
+    close_session(world.agent)
+
+    forwarded = ForwardedMcpConfig(
+        entries=({"name": "docs", "command": "run", "args": [], "env": []},),
+        fingerprint="fp-docs",
+        secrets=(),
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(session_proc, "load_forwarded_mcp_servers", lambda: forwarded)
+    world.write({"session_id": "acp-mcp-on"})
+    second = ensure(world.agent)
+    assert second.proc.mcp_fingerprint == "fp-docs"
+    created_on = _params(world.report(), "session/new")
+    assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
+    assert session_proc._CLIENT_VERSION == "0.2.2"
 
 
 def test_binding_helpers_need_a_persisted_session() -> None:

@@ -518,6 +518,7 @@ def test_j3_cron_followup_reuses_then_reaps(monkeypatch, tmp_path: Path) -> None
 
 def test_j4_add_dir_keeps_only_the_sibling(monkeypatch, tmp_path: Path) -> None:
     world = boot(monkeypatch, tmp_path, session_id="sess-dirs")
+    monkeypatch.setattr(session_proc, "should_include_project_dirs", lambda: True)
     sibling = world.root / "sibling"
     other = world.root / "other"
     ancestor = world.work.parent
@@ -547,6 +548,40 @@ def test_j4_add_dir_keeps_only_the_sibling(monkeypatch, tmp_path: Path) -> None:
     assert argv == [argv[0], "acp", "--add-dir", sib]
     created = next(item["params"] for item in world.report()["methods"] if item["method"] == "session/new")
     assert created["additionalDirectories"] == [sib]
+
+
+def test_j4_default_off_omits_project_siblings_and_raw_mcp(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-defaults")
+    sibling = world.root / "sibling"
+    sibling.mkdir()
+    cache_images = world.profile_dir / "cache" / "images"
+    cache_images.mkdir(parents=True)
+    write_projects_db(world.profile_dir, [
+        {
+            "id": "owner",
+            "slug": "app",
+            "folders": [
+                {"path": str(world.work), "is_primary": True},
+                {"path": str(sibling)},
+            ],
+        },
+    ])
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: (_ for _ in ()).throw(AssertionError("raw MCP forwarding should stay off by default")),
+    )
+    world.write({"prompts": [{"updates_before": ["ok"], "stopReason": "end_turn"}]})
+    result = runtime.run_turn(world.agent, user_message="hi", messages=[])
+    assert result["error"] is None
+    img = os.path.realpath(cache_images)
+    argv = world.report()["argv"]
+    assert argv == [argv[0], "acp", "--add-dir", img]
+    created = next(item["params"] for item in world.report()["methods"] if item["method"] == "session/new")
+    assert created["additionalDirectories"] == [img]
+    assert [entry["name"] for entry in created["mcpServers"]] == [HERMES_TOOLS_MCP_SERVER_NAME]
 
 
 def test_j4_missing_db_and_degraded_mcp(monkeypatch, tmp_path: Path) -> None:
@@ -842,6 +877,7 @@ def test_j5_tool_turn_projects_cards_transcript_and_accounting(
 
     secret = "hunter2-super-secret"
     world = boot(monkeypatch, tmp_path, session_id="sess-tools")
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
     monkeypatch.setattr(
         session_proc,
         "load_forwarded_mcp_servers",
