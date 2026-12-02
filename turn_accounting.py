@@ -44,6 +44,7 @@ __all__ = [
     "queue_turn_usage",
     "chat_keeps_phone_numbers",
     "redact_projected_messages",
+    "scrub_exact_text",
     "apply_output_hooks",
     "run_post_turn_hooks",
     "consume_user_interrupt",
@@ -343,6 +344,18 @@ def redact_projected_messages(
             if isinstance(content, str) and content:
                 message["content"] = _scrub_exact(content, secrets)
     return messages
+
+
+def scrub_exact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | str = ()) -> str:
+    """Replace every exact ``extra_secrets`` occurrence in ``text``, longest first.
+
+    Used at the delivery boundary (the final answer and its pre-transform text)
+    and for live tool cards, so an echoed forwarded MCP credential never reaches
+    external memory sync, the caller's result dict, or the UI.
+    """
+    if not isinstance(text, str) or not text:
+        return text
+    return _scrub_exact(text, _exact_secrets(extra_secrets))
 
 
 def apply_output_hooks(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import sys
 import threading
@@ -393,6 +394,45 @@ def test_seed_joins_only_for_a_new_session(monkeypatch) -> None:
     runtime.run_turn(Agent(), user_message="hello", messages=resumed_messages)
     assert seen["resumed"] == [{"type": "text", "text": "hello"}]
     assert resumed_messages[-1] == {"role": "assistant", "content": "answer"}
+
+
+def test_echoed_forwarded_secret_is_scrubbed_before_hooks_and_result(monkeypatch) -> None:
+    secret = "opaque-forwarded-credential-7b21"
+    seen: dict = {}
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def do_prompt(*_args, **_kwargs):
+        return {
+            "final_response": f"the answer echoes {secret}",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+        }
+
+    def transform(text, *, turn_id=None):
+        del turn_id
+        return (f"clean {text}", True, f"pre {secret} {text}")
+
+    def record_hooks(_agent=None, **kwargs):
+        seen["hook_final_response"] = kwargs.get("final_response")
+        seen["hook_messages"] = kwargs.get("messages")
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=do_prompt)
+    monkeypatch.setattr(runtime, "run_post_turn_hooks", record_hooks)
+    agent = Agent()
+    setattr(agent, "_apply_llm_output_transform", transform)
+    messages = [{"role": "user", "content": "hi"}]
+
+    result = runtime.run_turn(agent, user_message="hi", messages=messages)
+
+    assert result["error"] is None
+    assert secret not in seen["hook_final_response"]
+    assert seen["hook_final_response"] == "clean the answer echoes <REDACTED>"
+    assert secret not in result["final_response"]
+    assert secret not in result["pre_transform_response"]
+    assert result["pre_transform_response"].startswith("pre <REDACTED>")
+    assert secret not in json.dumps(messages)
 
 
 def test_close_session_delegates(monkeypatch) -> None:

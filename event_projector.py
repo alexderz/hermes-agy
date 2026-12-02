@@ -19,10 +19,15 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from agent.redact import redact_sensitive_text
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
+
+try:
+    from .turn_accounting import scrub_exact_text
+except ImportError:
+    from turn_accounting import scrub_exact_text
 
 __all__ = [
     "TERMINAL_TOOL_STATUSES",
@@ -282,8 +287,13 @@ def _chunk_text(content: Any) -> str:
 class AcpTurnProjector:
     """Turn-scoped consumer of ACP ``session/update`` notifications."""
 
-    def __init__(self, agent: Any) -> None:
+    def __init__(self, agent: Any, *, extra_secrets: Sequence[str] = ()) -> None:
         self._agent = agent
+        if isinstance(extra_secrets, str):
+            extra_secrets = (extra_secrets,)
+        self._extra_secrets: tuple[str, ...] = tuple(
+            secret for secret in extra_secrets if isinstance(secret, str) and secret
+        )
         self._current_text_parts: list[str] = []
         self._pending_reasoning_parts: list[str] = []
         self._projected_messages: list[dict[str, Any]] = []
@@ -386,14 +396,14 @@ class AcpTurnProjector:
             )
             self._tools[call_id] = active
             self._saw_tool_call = True
-            active.display_args = redact_display_args(name, args)
-            preview = tool_preview(name, active.display_args, title)
+            active.display_args = self._display_args(name, args)
+            preview = self._scrub_display(tool_preview(name, active.display_args, title))
             self._emit("tool_progress_callback", "tool.started", name, preview, active.display_args)
             self._emit("tool_start_callback", call_id, name, active.display_args)
         else:
             if not active.args and args:
                 active.args = args
-                active.display_args = redact_display_args(active.name, args)
+                active.display_args = self._display_args(active.name, args)
         if not active.title and title:
             active.title = title
 
@@ -412,6 +422,7 @@ class AcpTurnProjector:
         else:
             duration = max(0.0, time.monotonic() - active.started_monotonic)
         display_result, transcript_content, is_error = extract_tool_output(update, active.name)
+        display_result = self._scrub_display(display_result)
         self._emit(
             "tool_progress_callback",
             "tool.completed",
@@ -513,6 +524,24 @@ class AcpTurnProjector:
         return self._finished
 
     # -- internals -----------------------------------------------------
+
+    def _display_args(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Display-safe args: pattern redaction, then exact forwarded secrets."""
+        return self._scrub_display(redact_display_args(name, args))
+
+    def _scrub_display(self, value: Any, depth: int = 0) -> Any:
+        """Exact-scrub forwarded secrets from a display-only value (copy, never in place)."""
+        if not self._extra_secrets:
+            return value
+        if isinstance(value, str):
+            return scrub_exact_text(value, self._extra_secrets)
+        if depth >= _MAX_REDACT_DEPTH:
+            return value
+        if isinstance(value, dict):
+            return {key: self._scrub_display(item, depth + 1) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self._scrub_display(item, depth + 1) for item in value]
+        return value
 
     def _append_assistant(self, content: str, reasoning: str) -> None:
         row: dict[str, Any] = {"role": "assistant", "content": content}

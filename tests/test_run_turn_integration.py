@@ -264,7 +264,12 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
     assert text.startswith(_FENCE_BEGIN + "\n")
     assert "earlier turn" in text
     assert text.endswith(_FENCE_END + "\n\nhello-now")
-    assert _methods(world.report()) == ["initialize", "session/new", "session/prompt"]
+    assert _methods(world.report()) == [
+        "initialize",
+        "session/new",
+        "session/set_config_option",
+        "session/prompt",
+    ]
     new_params = next(item["params"] for item in world.report()["methods"] if item["method"] == "session/new")
     assert "additionalDirectories" not in new_params
     assert prior == [
@@ -286,7 +291,12 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
     assert resumed["error"] is None
     assert resumed["final_response"] == "ok"
     report = world.report()
-    assert _methods(report) == ["initialize", "session/resume", "session/prompt"]
+    assert _methods(report) == [
+        "initialize",
+        "session/resume",
+        "session/set_config_option",
+        "session/prompt",
+    ]
     resume = next(item for item in report["methods"] if item["method"] == "session/resume")
     assert resume["params"]["sessionId"] == "acp-resume-1"
     assert "additionalDirectories" not in resume["params"]
@@ -314,6 +324,7 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
         "session/resume",
         "session/load",
         "session/new",
+        "session/set_config_option",
         "session/prompt",
     ]
     created = next(item["params"] for item in report["methods"] if item["method"] == "session/new")
@@ -348,7 +359,13 @@ def test_j2_seed_resume_load_and_reuse(monkeypatch, tmp_path: Path) -> None:
     )
     assert world.spawns() == 4
     report = world.report()
-    assert _methods(report) == ["initialize", "session/new", "session/prompt", "session/prompt"]
+    assert _methods(report) == [
+        "initialize",
+        "session/new",
+        "session/set_config_option",
+        "session/prompt",
+        "session/prompt",
+    ]
     prompts = [item for item in report["methods"] if item["method"] == "session/prompt"]
     assert _FENCE_BEGIN in prompts[0]["params"]["prompt"][0]["text"]
     assert prompts[1]["params"]["prompt"][0]["text"] == "again"
@@ -912,7 +929,7 @@ def test_j5_tool_turn_projects_cards_transcript_and_accounting(
     assert completed[0][1]["is_error"] is False
     assert completed[0][1]["result"] == "done"
     assert [tuple(item) for item in completions] == [
-        ("call-1", "todo_list", {"action": "list", "token": secret}, "done")
+        ("call-1", "todo_list", {"action": "list", "token": "<REDACTED>"}, "done")
     ]
     assert comments == [{"role": "assistant", "content": "Checking..."}]
     assert deltas == ["Checking..."]

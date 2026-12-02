@@ -96,6 +96,7 @@ try:
         record_turn_usage,
         redact_projected_messages,
         run_post_turn_hooks,
+        scrub_exact_text,
     )
 except ImportError:
     from turn_accounting import (
@@ -105,6 +106,7 @@ except ImportError:
         record_turn_usage,
         redact_projected_messages,
         run_post_turn_hooks,
+        scrub_exact_text,
     )
 
 __all__ = ["close_session", "compact_session", "requeued_steers", "run_turn"]
@@ -225,8 +227,17 @@ def _success(
     hook_out = apply_output_hooks(
         agent, projected, raw_text, interrupted=interrupted, turn_id=turn_id
     )
-    final_text = hook_out.final_response
-    redact_projected_messages(projected, extra_secrets=_attachment_secrets(proc))
+    # An echoed forwarded MCP credential must not reach post-turn hooks
+    # (external memory sync) or the caller's result, and the in-place
+    # transcript scrub does not touch the returned strings.
+    secrets = _attachment_secrets(proc)
+    final_text = scrub_exact_text(hook_out.final_response, secrets)
+    pre_transform_response = (
+        scrub_exact_text(hook_out.pre_transform_response, secrets)
+        if isinstance(hook_out.pre_transform_response, str)
+        else hook_out.pre_transform_response
+    )
+    redact_projected_messages(projected, extra_secrets=secrets)
     messages_out = messages if isinstance(messages, list) else _copy_messages(messages)
     messages_out.extend(projected)
     persisted = _persist_turn(agent, messages_out)
@@ -262,7 +273,7 @@ def _success(
         result["interrupt_message"] = interrupt_message
     if hook_out.response_transformed:
         result["response_transformed"] = True
-        result["pre_transform_response"] = hook_out.pre_transform_response
+        result["pre_transform_response"] = pre_transform_response
     if legacy_usage is not None:
         result["usage"] = legacy_usage
     if isinstance(usage_summary, dict):

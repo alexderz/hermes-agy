@@ -194,7 +194,10 @@ class Proc:
     prompt_fingerprint: str = ""
     mcp_fingerprint: str = ""
     applied_thought_level: str | None = None
-    applied_mode: str = "default"
+    # ``None`` until this live child has been told a mode: after session/new,
+    # session/resume, or session/load the resolved mode (even ``default``) is
+    # sent once, then repeated only when it changes.
+    applied_mode: str | None = None
     # Off unless initialize reports it explicitly: forwarding a prompt to an
     # ``agy`` that ignores the field would silently drop the system prompt.
     supports_system_prompt_append: bool = False
@@ -681,8 +684,8 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 override is not None
                 and override != model_effort
                 and override != proc.applied_thought_level
+                and _set_config_option(proc, "thought_level", override)
             ):
-                _set_config_option(proc, "thought_level", override)
                 proc.applied_thought_level = override
             return
         except AcpRpcError as exc:
@@ -715,27 +718,35 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
             )
             proc.applied_thought_level = target_effort
         return
-    if override is not None and override != proc.applied_thought_level:
-        _set_config_option(proc, "thought_level", override)
+    if (
+        override is not None
+        and override != proc.applied_thought_level
+        and _set_config_option(proc, "thought_level", override)
+    ):
         proc.applied_thought_level = override
 
 
 def _apply_session_mode(agent: Any, proc: Proc) -> None:
-    """Send the ACP mode when it changed; ``default`` is the child's own start."""
+    """Send the ACP mode when it changed; a fresh child has applied nothing yet."""
     if proc.client is None or not proc.acp_session_id:
         return
     mode = resolve_acp_mode(agent)
     if mode == proc.applied_mode:
         return
-    _set_config_option(proc, "mode", mode)
-    proc.applied_mode = mode
+    if _set_config_option(proc, "mode", mode):
+        proc.applied_mode = mode
 
 
-def _set_config_option(proc: Proc, config_id: str, value: str) -> None:
-    """Best-effort ``session/set_config_option``: death and auth still raise."""
+def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
+    """Best-effort ``session/set_config_option``: death and auth still raise.
+
+    Returns ``True`` only when the RPC succeeded, so callers record an applied
+    value only when ``agy`` accepted it and retry a refused one next turn.
+    """
     params = {"sessionId": proc.acp_session_id, "configId": config_id, "value": value}
     try:
         _request(proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False)
+        return True
     except AcpRpcError as exc:
         if not _alive(proc):
             _raise_dead(proc)
@@ -743,6 +754,7 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> None:
         if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
             raise AuthRequiredError() from exc
         logger.debug("set_config_option %s was refused", config_id, exc_info=True)
+        return False
     except TimeoutError:
         if not _alive(proc):
             _raise_dead(proc)
@@ -857,7 +869,11 @@ def _drain_turn(
     started = time.monotonic()
     hard_deadline = started + hard
     idle_deadline = min(started + idle, hard_deadline)
-    projector = AcpTurnProjector(agent)
+    attachment = proc.attachment if isinstance(proc.attachment, dict) else None
+    projector = AcpTurnProjector(
+        agent,
+        extra_secrets=attachment_secrets(attachment) if attachment is not None else (),  # pyright: ignore[reportArgumentType] - TypedDict is a dict
+    )
 
     def _expired() -> None:
         if _alive(proc):

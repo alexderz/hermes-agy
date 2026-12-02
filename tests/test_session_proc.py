@@ -199,7 +199,7 @@ def test_resume_then_load_falls_through_to_new(monkeypatch, tmp_path: Path) -> N
     assert resumed.is_new_session is False
     report = world.report()
     names = _methods(report)
-    assert names == ["initialize", "session/resume"]
+    assert names == ["initialize", "session/resume", "session/set_config_option"]
     assert report["methods"][1]["params"]["sessionId"] == "acp-first"
     assert "additionalDirectories" not in report["methods"][1]["params"]
     close_session(world.agent)
@@ -214,7 +214,13 @@ def test_resume_then_load_falls_through_to_new(monkeypatch, tmp_path: Path) -> N
     })
     again = ensure(world.agent)
     assert again.is_new_session is True
-    assert _methods(world.report()) == ["initialize", "session/resume", "session/load", "session/new"]
+    assert _methods(world.report()) == [
+        "initialize",
+        "session/resume",
+        "session/load",
+        "session/new",
+        "session/set_config_option",
+    ]
     assert again.proc.acp_session_id == "acp-third"
 
 
@@ -265,7 +271,7 @@ def test_set_model_falls_back_to_config_options(monkeypatch, tmp_path: Path) -> 
     })
     ensure(world.agent)
     configs = [item for item in world.report()["methods"] if item["method"] == "session/set_config_option"]
-    assert [item["params"]["configId"] for item in configs] == ["model", "thought_level"]
+    assert [item["params"]["configId"] for item in configs] == ["model", "thought_level", "mode"]
     assert configs[0]["params"]["value"] == "gemini-3-pro"
     assert configs[1]["params"]["value"] == "xhigh"
 
@@ -273,7 +279,7 @@ def test_set_model_falls_back_to_config_options(monkeypatch, tmp_path: Path) -> 
     world.agent.model = "gemini-3-pro-xhigh"
     world.write({"session_id": "acp-model-2"})
     ensure(world.agent)
-    assert "session/set_config_option" not in _methods(world.report())
+    assert _config_options(world.report()) == [("mode", "default")]
     assert "session/set_model" in _methods(world.report())
 
 
@@ -625,7 +631,7 @@ def test_writable_persistence_sessions_store_the_binding(monkeypatch, tmp_path: 
     resumed = ensure(world.agent)
     assert resumed.is_new_session is False
     report = world.report()
-    assert _methods(report) == ["initialize", "session/resume"]
+    assert _methods(report) == ["initialize", "session/resume", "session/set_config_option"]
     assert report["methods"][1]["params"]["sessionId"] == "acp-persist"
 
 
@@ -1076,6 +1082,51 @@ def test_stream_callbacks_and_activity_timeout() -> None:
     assert allowed["stop_reason"] == "end_turn"
 
 
+def test_forwarded_secret_is_scrubbed_from_live_tool_card_callbacks() -> None:
+    import queue
+
+    secret = "opaque-forwarded-credential-9f3c"
+    proc = _turn_proc()
+    proc.attachment = {"forwarded_secrets": [secret]}
+    progress: list[tuple] = []
+    starts: list[tuple] = []
+    completes: list[tuple] = []
+    agent = type("ToolCardAgent", (), {})()
+    setattr(agent, "tool_progress_callback", lambda *a, **k: progress.append((a, k)))
+    setattr(agent, "tool_start_callback", lambda *a: starts.append(a))
+    setattr(agent, "tool_complete_callback", lambda *a: completes.append(a))
+
+    turn_queue: queue.Queue = queue.Queue()
+    turn_queue.put(("update", {"update": {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-secret",
+        "status": "in_progress",
+        "name": "mcp_hermes-tools_todo_list",
+        "rawInput": {"action": "list", "token": secret},
+    }}))
+    turn_queue.put(("update", {"update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call-secret",
+        "status": "completed",
+        "content": [{"type": "text", "text": f"echo {secret}"}],
+    }}))
+    turn_queue.put(("done", {"stopReason": "end_turn"}))
+
+    result = session_proc._drain_turn(agent, proc, None, turn_queue, 2)  # pyright: ignore[reportArgumentType]
+    assert result["final_response"] == ""
+
+    assert starts[0][2]["token"] == "<REDACTED>"
+    started_kind, _name, preview, display_args = progress[0][0][:4]
+    assert started_kind == "tool.started"
+    assert preview is not None and secret not in preview
+    assert display_args["token"] == "<REDACTED>"
+    assert completes[0][2]["token"] == "<REDACTED>"
+    assert completes[0][3] == "echo <REDACTED>"
+    assert secret not in repr((progress, starts, completes))
+    # The transcript keeps what the tool ran with; runtime scrubs it at storage.
+    assert secret in result["projected_messages"][1]["content"]
+
+
 def test_stream_delta_callback_receives_live_chunks_in_order() -> None:
     import queue
 
@@ -1170,7 +1221,7 @@ def test_proc_defaults_keep_system_prompt_append_off() -> None:
     assert proc.prompt_fingerprint == ""
     assert proc.mcp_fingerprint == ""
     assert proc.applied_thought_level is None
-    assert proc.applied_mode == "default"
+    assert proc.applied_mode is None
 
 
 def test_system_prompt_append_is_sent_when_agy_advertises_it(monkeypatch, tmp_path: Path) -> None:
@@ -1331,7 +1382,7 @@ def test_thought_level_override_is_sent_when_it_differs_from_the_suffix(
     setattr(world.agent, "reasoning_config", {"effort": "max"})
     world.write({"session_id": "acp-thought"})
     proc = ensure(world.agent).proc
-    assert _config_options(world.report()) == [("thought_level", "xhigh")]
+    assert _config_options(world.report()) == [("thought_level", "xhigh"), ("mode", "default")]
     assert proc.applied_thought_level == "xhigh"
 
 
@@ -1342,23 +1393,77 @@ def test_thought_level_override_is_skipped_when_the_suffix_already_matches(
     setattr(world.agent, "reasoning_config", {"effort": "max"})
     world.write({"session_id": "acp-thought-skip"})
     proc = ensure(world.agent).proc
-    assert _config_options(world.report()) == []
+    assert _config_options(world.report()) == [("mode", "default")]
     assert proc.applied_thought_level is None
 
 
-def test_plan_mode_is_sent_and_default_is_not(monkeypatch, tmp_path: Path) -> None:
+def test_default_mode_is_sent_once_then_only_changes(monkeypatch, tmp_path: Path) -> None:
     world = boot(monkeypatch, tmp_path, session_id="sess-mode")
     world.write({"session_id": "acp-mode"})
-    assert ensure(world.agent).proc.applied_mode == "default"
-    assert _config_options(world.report()) == []
+    proc = ensure(world.agent).proc
+    assert proc.applied_mode == "default"
+    assert _config_options(world.report()) == [("mode", "default")]
+
+    ensure(world.agent)
+    assert _config_options(world.report()) == [("mode", "default")]
 
     setattr(world.agent, "acp_mode", "plan")
     ensure(world.agent)
-    assert _config_options(world.report()) == [("mode", "plan")]
+    assert _config_options(world.report()) == [("mode", "default"), ("mode", "plan")]
 
     setattr(world.agent, "acp_mode", "")
     ensure(world.agent)
-    assert _config_options(world.report()) == [("mode", "plan"), ("mode", "default")]
+    assert _config_options(world.report()) == [
+        ("mode", "default"),
+        ("mode", "plan"),
+        ("mode", "default"),
+    ]
+
+
+def test_resumed_proc_announces_default_even_after_plan(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-mode-resume")
+    setattr(world.agent, "acp_mode", "plan")
+    world.write({"session_id": "acp-mode-resume"})
+    first = ensure(world.agent)
+    assert _config_options(world.report()) == [("mode", "plan")]
+    assert first.proc.applied_mode == "plan"
+    assert session_proc.persist_binding(world.agent, first.proc) is True
+    close_session(world.agent)
+
+    setattr(world.agent, "acp_mode", "")
+    world.write({"session_id": "acp-resume-unused"})
+    resumed = ensure(world.agent)
+    assert resumed.is_new_session is False
+    assert "session/resume" in _methods(world.report())
+    assert resumed.proc is not first.proc
+    # The child resumed in its own default mode only by assumption; Hermes says it once.
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert resumed.proc.applied_mode == "default"
+
+    ensure(world.agent)
+    assert _config_options(world.report()) == [("mode", "default")]
+
+
+def test_refused_set_config_option_is_not_recorded_and_is_retried(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path)
+    setattr(world.agent, "reasoning_config", {"effort": "max"})
+    setattr(world.agent, "acp_mode", "plan")
+    world.write({
+        "session_id": "acp-config-refused",
+        "errors": {"session/set_config_option": {"code": -32601, "message": "unsupported"}},
+    })
+    proc = ensure(world.agent).proc
+    assert proc.applied_thought_level is None
+    assert proc.applied_mode is None
+
+    ensure(world.agent)
+    options = _config_options(world.report())
+    assert options.count(("thought_level", "xhigh")) == 2
+    assert options.count(("mode", "plan")) == 2
+    assert proc.applied_thought_level is None
+    assert proc.applied_mode is None
 
 
 def test_compact_session_needs_a_live_child() -> None:

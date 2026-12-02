@@ -405,6 +405,45 @@ def test_tool_card_display_args_are_redacted_but_transcript_args_are_verbatim() 
     assert json.loads(arguments) == raw_input
 
 
+def test_extra_secrets_are_scrubbed_from_live_tool_cards_only() -> None:
+    secret = "opaque-forwarded-credential"
+    agent = RecordingAgent()
+    projector = AcpTurnProjector(agent, extra_secrets=(secret,))
+
+    projector.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_3",
+                "name": "mcp_hermes-tools_todo_list",
+                "rawInput": {"action": "list", "token": secret},
+                "status": "in_progress",
+            }
+        }
+    )
+    projector.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_3",
+                "status": "completed",
+                "content": [{"type": "text", "text": f"echo {secret}"}],
+            }
+        }
+    )
+
+    call_id, name, shown = agent.starts[0]
+    assert (call_id, name) == ("call_3", "todo_list")
+    assert shown["token"] == "<REDACTED>"
+    assert secret not in repr(agent.progress)
+    assert agent.completions[0][2]["token"] == "<REDACTED>"
+    assert agent.completions[0][3] == "echo <REDACTED>"
+
+    projection = projector.finish()
+    arguments = projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(arguments)["token"] == secret
+
+
 def test_interim_commentary_is_flushed_and_separated_from_final_answer() -> None:
     agent = RecordingAgent()
     projector = AcpTurnProjector(agent)
