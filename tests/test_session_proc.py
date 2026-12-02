@@ -17,6 +17,7 @@ from errors import AcpRejectedError, AgyNotFoundError, AgyPromptTimeoutError, Au
 from fakes import StdioPeer
 from fakes_proc import PERMISSION_OPTIONS, Agent, McpProbe, MemoryStore, ScopedStore, boot
 from project_dirs import dirs_fingerprint
+from session_config import HERMES_TOOL_GUIDANCE, prompt_fingerprint
 import session_proc
 from session_proc import close_session, ensure, has_live, prompt
 
@@ -226,7 +227,7 @@ def test_resume_then_load_falls_through_to_new(monkeypatch, tmp_path: Path) -> N
 
 
 def test_json_string_binding_is_resumed(monkeypatch, tmp_path: Path) -> None:
-    world = boot(monkeypatch, tmp_path, session_id="sess-json")
+    world = boot(monkeypatch, tmp_path, session_id="sess-json", acquire=False)
     cwd = os.path.realpath(str(world.work))
     world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = json.dumps({
         "session_id": "from-json",
@@ -703,6 +704,7 @@ def test_readonly_persistence_is_only_a_fallback_reader(monkeypatch, tmp_path: P
         "session_id": "acp-from-readonly",
         "cwd": cwd,
         "dirs_fingerprint": fingerprint,
+        "prompt_fingerprint": prompt_fingerprint(HERMES_TOOL_GUIDANCE),
         "agy_version": "1.0.0",
     }
     world.agent.persistence = _Persistence(sessions, read_only=True)
@@ -1260,7 +1262,7 @@ def test_system_prompt_append_is_sent_when_agy_advertises_it(monkeypatch, tmp_pa
     assert created.proc.prompt_fingerprint
     created_params = _params(world.report(), "session/new")
     assert created_params["_meta"] == {
-        "antigravity": {"systemPrompt": {"append": "You are Hermes."}}
+        "antigravity": {"systemPrompt": {"append": f"You are Hermes.\n\n{HERMES_TOOL_GUIDANCE}"}}
     }
 
 
@@ -1302,7 +1304,7 @@ def test_prompt_change_retires_the_child_and_clears_the_binding(
     assert first.proc.popen.poll() is not None
     assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] is None
     assert _params(world.report(), "session/new")["_meta"] == {
-        "antigravity": {"systemPrompt": {"append": "prompt B"}}
+        "antigravity": {"systemPrompt": {"append": f"prompt B\n\n{HERMES_TOOL_GUIDANCE}"}}
     }
 
 
@@ -1337,7 +1339,7 @@ def test_resume_failure_clears_the_binding_and_reports_it(monkeypatch, tmp_path:
         "session_id": "acp-gone",
         "cwd": cwd,
         "dirs_fingerprint": dirs_fingerprint([]),
-        "prompt_fingerprint": "",
+        "prompt_fingerprint": prompt_fingerprint(HERMES_TOOL_GUIDANCE),
         "mcp_fingerprint": "",
         "agy_version": "1.5.21",
     }
@@ -1553,7 +1555,54 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.2"
+    assert session_proc._CLIENT_VERSION == "0.2.3"
+
+
+def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-guidance-live", acquire=True)
+    world.write({"initialize": _capabilities(True), "session_id": "acp-guidance-live"})
+    first = ensure(world.agent)
+    assert first.is_new_session is True
+    assert first.proc.attachment["degraded"] is False
+    assert first.proc.prompt_fingerprint == prompt_fingerprint(HERMES_TOOL_GUIDANCE)
+    assert _params(world.report(), "session/new")["_meta"] == {
+        "antigravity": {"systemPrompt": {"append": HERMES_TOOL_GUIDANCE}}
+    }
+
+    second = ensure(world.agent)
+    assert second.proc is first.proc
+    assert second.is_new_session is False
+    assert world.spawns() == 1
+
+
+def test_tool_guidance_omitted_for_degraded_attach(monkeypatch, tmp_path: Path) -> None:
+    empty_world = boot(
+        monkeypatch, tmp_path, name="degraded-empty", session_id="sess-degraded-empty", acquire=False
+    )
+    empty_world.write({"initialize": _capabilities(True), "session_id": "acp-degraded-empty"})
+    first_empty = ensure(empty_world.agent)
+    assert first_empty.proc.attachment["degraded"] is True
+    assert first_empty.proc.prompt_fingerprint == ""
+    assert "_meta" not in _params(empty_world.report(), "session/new")
+    assert ensure(empty_world.agent).proc is first_empty.proc
+    assert empty_world.spawns() == 1
+
+    prompt_world = boot(
+        monkeypatch, tmp_path, name="degraded-prompt", session_id="sess-degraded-prompt", acquire=False
+    )
+    setattr(prompt_world.agent, "_cached_system_prompt", "You are Hermes.")
+    prompt_world.write({"initialize": _capabilities(True), "session_id": "acp-degraded-prompt"})
+    first_prompt = ensure(prompt_world.agent)
+    assert first_prompt.proc.attachment["degraded"] is True
+    assert first_prompt.proc.prompt_fingerprint == prompt_fingerprint("You are Hermes.")
+    created_meta = _params(prompt_world.report(), "session/new")["_meta"]
+    assert created_meta == {"antigravity": {"systemPrompt": {"append": "You are Hermes."}}}
+    assert HERMES_TOOL_GUIDANCE not in created_meta["antigravity"]["systemPrompt"]["append"]
+    assert ensure(prompt_world.agent).proc is first_prompt.proc
+    assert prompt_world.spawns() == 1
+    assert session_proc._should_include_tool_guidance(None) is False
 
 
 def test_binding_helpers_need_a_persisted_session() -> None:

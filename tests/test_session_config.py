@@ -13,6 +13,7 @@ from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAM
 from session_config import (
     ACP_MODES,
     ACP_THOUGHT_LEVELS,
+    HERMES_TOOL_GUIDANCE,
     ForwardedMcpConfig,
     compose_system_prompt,
     load_forwarded_mcp_servers,
@@ -282,6 +283,66 @@ def test_compose_ignores_timezone_line_inside_stable_guidance() -> None:
     out = compose_system_prompt(SimpleNamespace(_cached_system_prompt=full))
     assert "## Mid-turn user steering" not in out
     assert "Real project rules." in out
+
+
+def test_compose_tool_guidance_flag_appends_or_omits() -> None:
+    both = SimpleNamespace(
+        _cached_system_prompt="  Base prompt.  ",
+        ephemeral_system_prompt="Ephemeral addendum.",
+    )
+    assert compose_system_prompt(both) == "Base prompt.\n\nEphemeral addendum."
+    assert (
+        compose_system_prompt(both, include_tool_guidance=False)
+        == "Base prompt.\n\nEphemeral addendum."
+    )
+    assert (
+        compose_system_prompt(both, include_tool_guidance=True)
+        == f"Base prompt.\n\nEphemeral addendum.\n\n{HERMES_TOOL_GUIDANCE}"
+    )
+
+    base_only = SimpleNamespace(_cached_system_prompt="Only base.")
+    assert (
+        compose_system_prompt(base_only, include_tool_guidance=True)
+        == f"Only base.\n\n{HERMES_TOOL_GUIDANCE}"
+    )
+
+    assert compose_system_prompt(SimpleNamespace(), include_tool_guidance=False) == ""
+    assert (
+        compose_system_prompt(SimpleNamespace(), include_tool_guidance=True)
+        == HERMES_TOOL_GUIDANCE
+    )
+    assert compose_system_prompt(None, include_tool_guidance=True) == HERMES_TOOL_GUIDANCE
+
+    secret_agent = SimpleNamespace(_cached_system_prompt="token secret-value-99")
+    scrubbed = compose_system_prompt(
+        secret_agent,
+        extra_secrets=["secret-value-99"],
+        include_tool_guidance=True,
+    )
+    assert scrubbed == f"token <REDACTED>\n\n{HERMES_TOOL_GUIDANCE}"
+
+
+def test_compose_fresh_and_resumed_with_tool_guidance_share_fingerprint() -> None:
+    full, stable = _sample_hermes_prompt("# Who you are\nCustom persona.")
+    fresh = compose_system_prompt(
+        SimpleNamespace(
+            _cached_system_prompt=full,
+            _cached_system_prompt_static=stable,
+            ephemeral_system_prompt="Be concise.",
+        ),
+        include_tool_guidance=True,
+    )
+    resumed = compose_system_prompt(
+        SimpleNamespace(
+            _cached_system_prompt=full,
+            _cached_system_prompt_static=None,
+            ephemeral_system_prompt="Be concise.",
+        ),
+        include_tool_guidance=True,
+    )
+    assert fresh == resumed
+    assert prompt_fingerprint(fresh) == prompt_fingerprint(resumed)
+    assert fresh.endswith(f"Be concise.\n\n{HERMES_TOOL_GUIDANCE}")
 
 
 # --- prompt_fingerprint ----------------------------------------------------
@@ -1072,6 +1133,7 @@ def test_session_config_exports_its_contract() -> None:
     assert set(session_config.__all__) == {
         "ACP_THOUGHT_LEVELS",
         "ACP_MODES",
+        "HERMES_TOOL_GUIDANCE",
         "ForwardedMcpConfig",
         "compose_system_prompt",
         "prompt_fingerprint",

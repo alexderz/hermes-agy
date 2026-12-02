@@ -44,6 +44,7 @@ from hermes_cli.config import load_config_readonly
 __all__ = [
     "ACP_THOUGHT_LEVELS",
     "ACP_MODES",
+    "HERMES_TOOL_GUIDANCE",
     "ForwardedMcpConfig",
     "compose_system_prompt",
     "prompt_fingerprint",
@@ -63,6 +64,17 @@ ACP_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 # agy's own modes only. "accept-edits" is an ACP wire mode Hermes' guards do not
 # model, so it is never forwarded.
 ACP_MODES: frozenset[str] = frozenset({"default", "plan"})
+
+HERMES_TOOL_GUIDANCE: str = (
+    "# Hermes tools\n"
+    "Ephemeral agy subprocess inside Hermes; use hermes-tools MCP for host state:\n"
+    "- Crons/reminders: cronjob_manage (never schedule).\n"
+    "- User questions: session_question_register/resolve/withdraw (never ask_question).\n"
+    "- Multi-session: intercom, session_role, kanban_* (never swarm/conversations).\n"
+    "- Skills & external MCP/connectors: skills_list/skill_view; tool_search/tool_describe/tool_call.\n"
+    "- Subagents: delegate_task for Hermes-tracked work; native invoke_subagent OK for quick in-turn read-only research.\n"
+    "- Files, shell, search_web: native tools."
+)
 
 _PLUGIN_NAME = "hermes-agy"
 _SAFE_MODE_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -479,24 +491,32 @@ def _extract_partial_base(agent: Any, base_text: str) -> str:
     return "\n\n".join(parts)
 
 
-def compose_system_prompt(agent: Any, *, extra_secrets: Sequence[str] = ()) -> str:
-    """Partial Hermes session context plus the ephemeral prompt, scrubbed.
+def compose_system_prompt(
+    agent: Any,
+    *,
+    extra_secrets: Sequence[str] = (),
+    include_tool_guidance: bool = False,
+) -> str:
+    """Partial Hermes session context plus ephemeral prompt and optional tool guidance.
 
     Omits Hermes' own agent-identity and loop boilerplate so Antigravity keeps
     its native harness prompt while receiving user persona, project context,
     skills, memory, plugin sections, and ``/personality``-style ephemeral text.
-    Every exact secret string is replaced with ``<REDACTED>``, longest first so
-    a secret containing another secret cannot leave a fragment behind.
+    When ``include_tool_guidance`` is true (a non-degraded ``hermes-tools`` UDS
+    bridge is attached), appends :data:`HERMES_TOOL_GUIDANCE` after the base
+    and ephemeral text even when both are empty so the model prefers Hermes'
+    host-state MCP tools over overlapping native ones. Every exact secret
+    string is replaced with ``<REDACTED>``, longest first so a secret
+    containing another secret cannot leave a fragment behind.
     """
     base = getattr(agent, "_cached_system_prompt", None)
     base_text = _extract_partial_base(agent, base.strip() if isinstance(base, str) else "")
     ephemeral = getattr(agent, "ephemeral_system_prompt", None)
     ephemeral_text = ephemeral.strip() if isinstance(ephemeral, str) else ""
-    if ephemeral_text:
-        prompt = f"{base_text}\n\n{ephemeral_text}" if base_text else ephemeral_text
-    else:
-        prompt = base_text
-    prompt = prompt.strip()
+    parts = [part for part in (base_text, ephemeral_text) if part]
+    if include_tool_guidance:
+        parts.append(HERMES_TOOL_GUIDANCE)
+    prompt = "\n\n".join(parts).strip()
     if not prompt:
         return ""
     for secret in _ordered_secrets(extra_secrets):

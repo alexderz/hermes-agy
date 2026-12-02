@@ -151,7 +151,7 @@ PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.2"
+_CLIENT_VERSION = "0.2.3"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
@@ -305,17 +305,29 @@ def _forwarded_mcp() -> ForwardedMcpConfig:
         return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
 
 
+def _should_include_tool_guidance(att: Any) -> bool:
+    """True when the non-degraded ``hermes-tools`` UDS session bridge is attached."""
+    return isinstance(att, dict) and not bool(att.get("degraded"))
+
+
 def _reuse_prompt_fingerprint(
     agent: Any, current: Proc, forwarded: ForwardedMcpConfig
 ) -> str:
     """Fingerprint of the prompt this live child would use if reused.
 
-    The live child's own secrets are reused so the digest is computed the same
-    way it was when the child opened; a first-turn child has no attachment yet.
+    The live child's own secrets and tool-guidance attachment state are reused
+    so the digest is computed the same way it was when the child opened; a
+    first-turn child has no attachment yet.
     """
     att = getattr(current, "attachment", None)
     secrets = attachment_secrets(att) if isinstance(att, dict) else forwarded.secrets
-    return prompt_fingerprint(compose_system_prompt(agent, extra_secrets=secrets))
+    return prompt_fingerprint(
+        compose_system_prompt(
+            agent,
+            extra_secrets=secrets,
+            include_tool_guidance=_should_include_tool_guidance(att),
+        )
+    )
 
 
 def prompt(
@@ -508,7 +520,11 @@ def _start(
     published = False
     try:
         att = attachment(agent, add_dirs=extra_dirs, forwarded_mcp=forwarded)
-        system_prompt = compose_system_prompt(agent, extra_secrets=attachment_secrets(att))
+        system_prompt = compose_system_prompt(
+            agent,
+            extra_secrets=attachment_secrets(att),
+            include_tool_guidance=_should_include_tool_guidance(att),
+        )
         prompt_fp = prompt_fingerprint(system_prompt)
         mcp_fp = str(att.get("mcp_fingerprint") or "")
         popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
