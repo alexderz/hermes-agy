@@ -169,9 +169,16 @@ def test_compose_resumed_session_without_static_prefix_still_strips_boilerplate(
     assert "<!-- End Hermes runtime environment -->" not in out
 
 
-def test_compose_preserves_quoted_runtime_heading_in_user_prose() -> None:
+def test_compose_preserves_quoted_and_unclosed_runtime_heading_in_tail() -> None:
     full, stable = _sample_hermes_prompt(
-        "# Who you are\nExample: > # Hermes runtime environment"
+        "# Who you are\nCustom persona.",
+        include_runtime_env=False,
+    )
+    # Quoted heading in context/memory prose and a bare heading with no end
+    # comment must not truncate following sections.
+    full = full.replace(
+        "Note A",
+        "Note A\n\n> # Hermes runtime environment\n\n# Hermes runtime environment\nExample without end marker",
     )
     agent = SimpleNamespace(
         _cached_system_prompt=full,
@@ -179,14 +186,19 @@ def test_compose_preserves_quoted_runtime_heading_in_user_prose() -> None:
     )
     out = compose_system_prompt(agent)
     assert "> # Hermes runtime environment" in out
-    assert "<!-- End Hermes runtime environment -->" not in out
+    assert "Example without end marker" in out
+    assert "Active Hermes profile: default." in out
+    assert "Conversation started:" in out
 
 
-def test_compose_preserves_caller_system_message_in_context_tier() -> None:
+def test_compose_preserves_caller_system_message_and_fingerprint_on_resume() -> None:
     stable = "\n\n".join(
         [
             "You are Hermes Agent, built by Nous Research. Be direct.",
             "For help with Hermes Agent itself — see the docs.",
+            "# Finishing the job\nKeep working until done.",
+            "You are a coding agent pairing with the user inside their codebase.\n\nGather context first:\n- Read files.",
+            "## Pinned Skill: alpha\nAlways check alpha first.",
         ]
     )
     full = "\n\n".join(
@@ -197,12 +209,76 @@ def test_compose_preserves_caller_system_message_in_context_tier() -> None:
             "# Hermes runtime environment\n\nHost: Linux\n\n<!-- End Hermes runtime environment -->",
         ]
     )
-    agent = SimpleNamespace(_cached_system_prompt=full, _cached_system_prompt_static=stable)
-    out = compose_system_prompt(agent)
-    assert out.startswith("Caller task instructions: focus on tests.")
+    fresh = compose_system_prompt(
+        SimpleNamespace(_cached_system_prompt=full, _cached_system_prompt_static=stable)
+    )
+    resumed = compose_system_prompt(
+        SimpleNamespace(_cached_system_prompt=full, _cached_system_prompt_static=None)
+    )
+    assert fresh == resumed
+    assert prompt_fingerprint(fresh) == prompt_fingerprint(resumed)
+    assert "## Pinned Skill: alpha" in fresh
+    assert "Caller task instructions: focus on tests." in fresh
+    assert "You are Hermes Agent" not in fresh
+    assert "For help with Hermes Agent itself" not in fresh
+    assert "# Finishing the job" not in fresh
+    assert "You are a coding agent" not in fresh
+    assert "Gather context first:" not in fresh
+    assert "<!-- End Hermes runtime environment -->" not in fresh
+
+
+def test_compose_handles_no_skills_help_variant_and_missing_help_marker() -> None:
+    no_skills = "\n\n".join(
+        [
+            "You are Hermes Agent, built by Nous Research. Be direct.",
+            "For help with Hermes Agent itself — the documentation at https://hermes-agent.nousresearch.com/docs is the authoritative reference.",
+            "# Finishing the job\nKeep working until done.",
+            "══════════════════════════════════════════════\nMEMORY\nFact 1",
+        ]
+    )
+    out = compose_system_prompt(SimpleNamespace(_cached_system_prompt=no_skills))
     assert "You are Hermes Agent" not in out
-    assert "For help with Hermes Agent itself" not in out
-    assert "<!-- End Hermes runtime environment -->" not in out
+    assert "# Finishing the job" not in out
+    assert "Fact 1" in out
+
+    missing_help = "\n\n".join(
+        [
+            "You are Hermes Agent, built by Nous Research. Be direct.",
+            "Second stock identity paragraph with no SOUL.md.",
+            "# Finishing the job\nKeep working until done.",
+            "══════════════════════════════════════════════\nMEMORY\nFact 2",
+        ]
+    )
+    out_missing_fresh = compose_system_prompt(
+        SimpleNamespace(
+            _cached_system_prompt=missing_help,
+            _cached_system_prompt_static=missing_help.split("\n\n═", 1)[0],
+        )
+    )
+    out_missing_resumed = compose_system_prompt(
+        SimpleNamespace(_cached_system_prompt=missing_help, _cached_system_prompt_static=None)
+    )
+    assert out_missing_fresh == out_missing_resumed
+    assert "You are Hermes Agent" not in out_missing_resumed
+    assert "Second stock identity paragraph" not in out_missing_resumed
+    assert "# Finishing the job" not in out_missing_resumed
+    assert "Fact 2" in out_missing_resumed
+
+
+def test_compose_ignores_timezone_line_inside_stable_guidance() -> None:
+    full = "\n\n".join(
+        [
+            "You are Hermes Agent, built by Nous Research. Be direct.",
+            "For help with Hermes Agent itself — see the docs.",
+            "# Finishing the job\nKeep working.",
+            "Timezone: UTC example inside guidance",
+            "## Mid-turn user steering\n[OUT-OF-BAND USER MESSAGE]",
+            "# Project Context\n\n## AGENTS.md\nReal project rules.",
+        ]
+    )
+    out = compose_system_prompt(SimpleNamespace(_cached_system_prompt=full))
+    assert "## Mid-turn user steering" not in out
+    assert "Real project rules." in out
 
 
 # --- prompt_fingerprint ----------------------------------------------------

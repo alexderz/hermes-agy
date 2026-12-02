@@ -270,7 +270,45 @@ _CONTEXT_VOLATILE_ANCHORS: tuple[str, ...] = (
     "<!-- hermes-plugin-sections:start -->",
     "Active Hermes profile:",
     "Conversation started:",
-    "Timezone:",
+)
+# Stable-tier Hermes harness boilerplate blocks that belong to Hermes' own
+# agent loop and compete with Antigravity's native system prompt.
+_HARNESS_BLOCK_PREFIXES: tuple[str, ...] = (
+    _HERMES_DEFAULT_IDENTITY_PREFIX,
+    _HERMES_HELP_MARKER,
+    "# Finishing the job\n",
+    "# Parallel tool calls\n",
+    "You have persistent memory, carried across sessions",
+    "You have a persistent user profile, carried across sessions",
+    "When the user references something from a past conversation",
+    "When you work out a non-trivial workflow, record it with skill_manage",
+    "## Mid-turn user steering\n",
+    "# Tool-use enforcement\n",
+    "# Google model operational directives\n",
+    "# Execution discipline\n",
+    "<mandatory_tool_use>\n",
+    "<act_dont_ask>\n",
+    "<prerequisite_checks>\n",
+    "<verification>\n",
+    "<external_state_verification>\n",
+    "<literal_preservation>\n",
+    "<missing_context>\n",
+    "You are powered by the model named ",
+    "You are a coding agent pairing with the user inside their codebase.",
+    "Gather context first:\n",
+    "Make changes through the tools, not the chat:\n",
+    "Verify, and know when to stop:\n",
+    "Respect the user's repo:",
+)
+_HARNESS_EXACT_HEADINGS: frozenset[str] = frozenset(
+    {
+        "# Finishing the job",
+        "# Parallel tool calls",
+        "## Mid-turn user steering",
+        "# Tool-use enforcement",
+        "# Google model operational directives",
+        "# Execution discipline",
+    }
 )
 
 
@@ -280,25 +318,42 @@ def _find_help_marker(text: str) -> int:
     return text.find(f"\n\n{_HERMES_HELP_MARKER}")
 
 
-def _extract_user_soul(block: str, help_idx: int) -> str:
-    """Return user-authored SOUL.md text ahead of Hermes core help guidance.
+def _is_harness_paragraph(paragraph: str) -> bool:
+    text = paragraph.strip()
+    if not text:
+        return True
+    if text in _HARNESS_EXACT_HEADINGS:
+        return True
+    return any(text.startswith(prefix) for prefix in _HARNESS_BLOCK_PREFIXES)
 
-    Hermes' built-in default identity paragraph belongs to Hermes' own agent
-    loop and conflicts with Antigravity's native agent identity, so it is
-    omitted whether it stands alone or was copied onto line 1 of SOUL.md.
+
+def _extract_user_soul(head: str) -> str:
+    """Return user-authored SOUL.md text from the identity slot.
+
+    Hermes' built-in default identity belongs to Hermes' own agent loop and
+    conflicts with Antigravity's native agent identity. When the slot starts
+    with that default line, keep trailing text only if it begins a user
+    markdown section (a legacy SOUL.md that copied line 1); a stock
+    single- or multi-paragraph default identity returns ``""``.
     """
-    if help_idx <= 0:
+    cleaned = head.strip()
+    if not cleaned:
         return ""
-    head = block[:help_idx].strip()
-    if not head:
-        return ""
-    if head.startswith(_HERMES_DEFAULT_IDENTITY_PREFIX):
-        return head.split("\n", 1)[1].strip() if "\n" in head else ""
-    return head
+    if cleaned.startswith(_HERMES_DEFAULT_IDENTITY_PREFIX):
+        if "\n" not in cleaned:
+            return ""
+        rest = cleaned.split("\n", 1)[1].strip()
+        return rest if rest.startswith("#") else ""
+    return cleaned
 
 
 def _strip_runtime_env_block(text: str) -> str:
-    """Drop Hermes' trailing runtime-environment wrapper block."""
+    """Drop Hermes' trailing runtime-environment wrapper suffix only.
+
+    Leaves text untouched when the closing marker is absent or followed by
+    other content, so quoted or pasted headings in user/project prose never
+    truncate trailing sections.
+    """
     if not text:
         return ""
     heading_sep = f"\n\n{_RUNTIME_ENV_HEADING}\n"
@@ -312,50 +367,112 @@ def _strip_runtime_env_block(text: str) -> str:
     else:
         return text
     end_idx = text.find(_RUNTIME_ENV_END, body_start)
-    before = text[:cut].strip()
-    if end_idx >= 0:
-        after = text[end_idx + len(_RUNTIME_ENV_END) :].strip()
-        return "\n\n".join(part for part in (before, after) if part)
-    return before
+    if end_idx < 0:
+        return text
+    if text[end_idx + len(_RUNTIME_ENV_END) :].strip():
+        return text
+    return text[:cut].strip()
+
+
+def _find_context_tail(text: str, search_from: int = 0) -> int | None:
+    earliest: int | None = None
+    for anchor in _CONTEXT_VOLATILE_ANCHORS:
+        if search_from == 0 and text.startswith(anchor):
+            return 0
+        pos = text.find(f"\n\n{anchor}", search_from)
+        if pos >= 0:
+            candidate = pos + 2
+            if earliest is None or candidate < earliest:
+                earliest = candidate
+    return earliest
+
+
+def _filter_gap_paragraphs(gap: str) -> list[str]:
+    if not gap:
+        return []
+    kept: list[str] = []
+    for para in gap.split("\n\n"):
+        stripped = para.strip()
+        if not stripped or _is_harness_paragraph(stripped):
+            continue
+        kept.append(stripped)
+    return kept
+
+
+def _has_hermes_scaffold(text: str) -> bool:
+    if _find_help_marker(text) >= 0 or text.startswith(_HERMES_DEFAULT_IDENTITY_PREFIX):
+        return True
+    return any(_is_harness_paragraph(part) for part in text.split("\n\n"))
 
 
 def _extract_partial_base(agent: Any, base_text: str) -> str:
     """Keep user/session context and omit Hermes' own agent-loop boilerplate.
 
-    Antigravity owns the agent identity and loop, so Hermes' ``stable`` tier
-    (default identity, help guidance, finishing/steering/tool-enforcement
-    boilerplate) and trailing runtime-environment wrapper are omitted while
-    preserving user ``SOUL.md`` (without any copied default Hermes identity
-    line), project context, workspace snapshot, skills catalog, memory, user
-    profile, plugin sections, and session metadata.
+    Uses one unified splitter for both fresh sessions (``_cached_system_prompt_static``
+    present) and resumed sessions (``_cached_system_prompt_static`` absent) so
+    ``prompt_fingerprint`` stays identical across fresh and resumed turns.
     """
     if not base_text:
         return ""
+    stripped = _strip_runtime_env_block(base_text)
+    if not stripped:
+        return ""
+
     static = getattr(agent, "_cached_system_prompt_static", None)
     static_text = static.strip() if isinstance(static, str) else ""
-    if (
+    static_matches = bool(
         static_text
-        and base_text.startswith(static_text)
-        and (len(base_text) == len(static_text) or base_text[len(static_text) :].startswith("\n"))
-    ):
-        help_idx = _find_help_marker(static_text)
-        soul = _extract_user_soul(static_text, help_idx) if help_idx >= 0 else ""
-        tail = _strip_runtime_env_block(base_text[len(static_text) :].strip())
-        return "\n\n".join(part for part in (soul, tail) if part)
+        and stripped.startswith(static_text)
+        and (len(stripped) == len(static_text) or stripped[len(static_text) :].startswith("\n"))
+    )
+    hermes_scaffold = _has_hermes_scaffold(stripped)
+    if not hermes_scaffold:
+        if static_matches:
+            return stripped[len(static_text) :].strip()
+        return stripped
 
-    help_idx = _find_help_marker(base_text)
+    help_idx = _find_help_marker(stripped)
     if help_idx >= 0:
-        soul = _extract_user_soul(base_text, help_idx)
-        search_from = help_idx + len(_HERMES_HELP_MARKER)
-        earliest: int | None = None
-        for anchor in _CONTEXT_VOLATILE_ANCHORS:
-            pos = base_text.find(f"\n\n{anchor}", search_from)
-            if pos >= 0 and (earliest is None or pos < earliest):
-                earliest = pos
-        tail = _strip_runtime_env_block(base_text[earliest + 2 :].strip()) if earliest is not None else ""
-        return "\n\n".join(part for part in (soul, tail) if part)
+        soul = _extract_user_soul(stripped[:help_idx]) if help_idx > 0 else ""
+        body_start = help_idx + (2 if help_idx > 0 else 0)
+    else:
+        soul = ""
+        body_start = 0
 
-    return _strip_runtime_env_block(base_text)
+    tail_idx = _find_context_tail(stripped, search_from=body_start)
+    if tail_idx is not None:
+        gap = stripped[body_start:tail_idx].strip()
+        tail = stripped[tail_idx:].strip()
+    else:
+        gap = stripped[body_start:].strip()
+        tail = ""
+
+    parts: list[str] = []
+    if soul:
+        parts.append(soul)
+    if help_idx < 0 and gap:
+        # Without the help marker, strip a leading stock-identity block (including
+        # a multi-paragraph stock identity before the first harness heading or
+        # context anchor) while preserving user SOUL.md or non-harness blocks.
+        gap_paras = [p.strip() for p in gap.split("\n\n") if p.strip()]
+        if gap_paras and gap_paras[0].startswith(_HERMES_DEFAULT_IDENTITY_PREFIX):
+            first_user = _extract_user_soul(gap_paras[0])
+            rest_paras = gap_paras[1:]
+            if not first_user:
+                # Drop any trailing plain-prose continuation paragraphs of a
+                # multi-paragraph stock identity ahead of the first harness block.
+                while rest_paras and not _is_harness_paragraph(rest_paras[0]) and not rest_paras[0].startswith("#"):
+                    rest_paras.pop(0)
+            else:
+                parts.append(first_user)
+            parts.extend(_filter_gap_paragraphs("\n\n".join(rest_paras)))
+        else:
+            parts.extend(_filter_gap_paragraphs(gap))
+    else:
+        parts.extend(_filter_gap_paragraphs(gap))
+    if tail:
+        parts.append(tail)
+    return "\n\n".join(parts)
 
 
 def compose_system_prompt(agent: Any, *, extra_secrets: Sequence[str] = ()) -> str:
