@@ -94,9 +94,9 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
             unreg_calls.append((name, expected))
             return real_unreg(name, expected=expected)
 
-        def spy_close():
-            close_calls.append("close")
-            return real_close()
+        def spy_close(*, defer_active: bool = False):
+            close_calls.append(defer_active)
+            return real_close(defer_active=defer_active)
 
         module.register_provider = spy_register
         module.unregister_provider = spy_unreg
@@ -213,7 +213,7 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
 
         assert granted.unloads
         granted.unloads[0]()
-        assert close_calls == ["close"]
+        assert close_calls == [True]
         assert approval.get_surface_fn() is None
         assert module._PROFILE is None
         assert unreg_calls == [("hermes-agy", profile)]

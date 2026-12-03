@@ -122,7 +122,7 @@ def register(ctx) -> None:
 
 def _unload() -> None:
     global _SURFACE_FN
-    session_proc.close_all()          # each acquired listener released inside close
+    session_proc.close_all(defer_active=True)  # detach idle for async reap; retire active on turn exit
     _SURFACE_FN = None
     unregister_provider("hermes-agy", expected=profile)
 ```
@@ -147,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.4"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.5"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -342,15 +342,17 @@ def _child_env() -> dict:
 
 `Popen(..., env=_child_env(), start_new_session=True, bufsize=0)`. `agy models` uses the same helper.
 
-`Proc.listener_acquired` copies `attachment["listener_acquired"]`. Close and reap call `release_acquired` once for that flag, then `unregister_child` when a child was registered. `SIGTERM`, wait 3s, `SIGKILL` the process group. The binding stays. The map entry goes.
+`Proc.listener_acquired` copies `attachment["listener_acquired"]`. Close and reap call `release_acquired` once for that flag, then `release_child_registration` when a child was registered. Child registrations are reference-counted per `agent` identity under a process-shared coordinator module (`_hermes_agy_child_registrations` in `sys.modules`) whose lock serializes `register_child` and `unregister_child` across overlapping replacements and `PluginManager` package reloads, so reaping an older child never revokes a newer replacement's MCP bootstrap before the last child for that agent is reaped. `SIGTERM`, wait 3s, `SIGKILL` the process group. The binding stays. The map entry goes.
 
 `ensure` order: resolve `cwd` (`agent.session_cwd` when it names an existing directory, else the cwd rule), merged dirs (always inbound cache dirs; `projects.db` sibling dirs only when `plugins.entries.hermes-agy.include_project_dirs` is truthy, default `false`), forwarded MCP servers (only when `plugins.entries.hermes-agy.forward_mcp_servers` is truthy, default `false`; empty otherwise because `hermes-tools` already bridges user MCP servers), reuse when alive and `(cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint)` all match, else retire and clear the binding, then `initialize`, resume, else load, else new (turn-1 seed flag), `set_model`, `set_config_option` for a `thought_level` override that differs from the model suffix, `mode`. No binding write.
 
 `initialize` reads `agentCapabilities._meta.antigravity.systemPrompt.append`; only an explicit `true` sets `Proc.supports_system_prompt_append`. `compose_system_prompt` uses one unified splitter for fresh and resumed sessions to extract a partial prompt — user `SOUL.md` (dropping any copied Hermes default-identity line), pinned auto-load skills, caller `system_message`, project context, workspace snapshot, skills catalog, memory, user profile, plugin sections, session metadata, and `ephemeral_system_prompt` — omitting Hermes' own agent-identity, help/loop/steering/enforcement/coding-harness boilerplate, and trailing runtime-environment wrapper suffix so Antigravity keeps its native harness prompt and `prompt_fingerprint` stays identical across fresh and resumed turns. When the non-degraded `hermes-tools` UDS session bridge is attached (`not att.get("degraded")`), `session_proc` passes `include_tool_guidance=True` in both `_start` and `_reuse_prompt_fingerprint` so `HERMES_TOOL_GUIDANCE` (`# Hermes tools`) is appended (and matched on live reuse) to steer host-state operations to `hermes-tools` MCP tools; in degraded stateless-only mode the guidance block is omitted so the model is never told to call unavailable session tools. When the capability is set and the composed prompt is non-empty, `session/new`, `session/resume`, and `session/load` carry `_meta = {"antigravity": {"systemPrompt": {"append": prompt}}}`. A resume that then fails both ways clears the binding, emits `_RESUME_FALLBACK_NOTICE` through `agent._emit_diagnostic_status` when present, and falls back to `session/new`.
 
-`_reap_proc` sends a best-effort `session/close` (3s) only for a child that is alive, not starting, not stale, and has an ACP session id, then fails unclaimed permissions, closes the client, and reaps the process group.
+`_reap_proc` sends a best-effort `session/close` (3s) only for a child that is alive, not starting, not stale, and has an ACP session id, then fails unclaimed permissions, closes the client, reaps the process group, clears detached tracking, and signals `Proc.reap_done`. Reaping is idempotent under `_GUARD` via `Proc.reaped` so concurrent closer and turn-exit paths never double-reap a child or double-release a listener. `Proc.stale` is reserved exclusively for wedged or timed-out children (which skip `session/close` and skip binding persistence), whereas `Proc.retire_on_idle` marks healthy children slated for retirement so drained turns still persist their binding and send a clean `session/close` on exit.
 
-`compact_session(agent, *, timeout=None)` uses only a live child; with none it returns `{"compacted": False, "error": "no_live_session"}`. Otherwise it prompts `/compact`, advances `context_compressor.compression_count`, and folds `context_used` / `context_window` into the meter.
+**Reload-safe unload.** `active_turn(agent, proc=None)` pushes a per-thread `_TurnFrame(key, enter_epoch, pinned_procs)` and increments `_ACTIVE_KEYS[key]` (and `proc.active_turns` when given) under `_GUARD` (always ordered after `_hold_key(key)`). Inside an enclosing `active_turn(agent)` scope (`runtime.run_turn`), `ensure()` atomically pins reused or newly started children by exact `Proc` identity onto the frame before returning, holding ownership across the `ensure`-to-`prompt` handoff and transcript/binding persistence. Standalone `ensure()` without an enclosing `active_turn` leaves the child unpinned for a subsequent `prompt()` or explicit close. If an overlapping `ensure()` on the same key must replace a child whose `active_turns > 0` or `starting` is true, it detaches that child into `_DETACHED_PROCS` and `_DETACHED_BY_KEY[key]` with `retire_on_idle=True` instead of killing it, preserving `cancel(agent)` and force `close_all()` reachability while the owning turn finishes and reaps it on exit. On plugin unload (e.g. `hermes plugins update`), `_unload()` calls `close_all(defer_active=True)`: under `_GUARD` only (never acquiring `_hold_key` or waiting on RPCs/subprocesses), it advances `_UNLOAD_EPOCH`, marks active, starting, and detached children with `retire_on_idle=True` (never `stale=True`), pops idle children from `_PROCS` into `_DETACHED_PROCS` with `reaped=False` (queued, not yet claimed), and spawns one daemon thread (`hermes-agy-unload-reap`) that claims each queued child one at a time under `_GUARD` before reaping it asynchronously so unload returns immediately even if an idle child hangs on `session/close`. Any child spawned across an epoch boundary in `_start` is marked `retire_on_idle=True` on publish and pinned atomically when `starting` clears. Exiting a turn frame reaps only its own pinned retiring procs (checked by exact identity so a delayed exit can never reap a fresh replacement) plus any remaining idle retiring child on that key when `_ACTIVE_KEYS` hits zero. Default `close_all(defer_active=False)` (registered with `atexit`) pops all `_PROCS` and snapshots `_DETACHED_PROCS`, immediately claims and synchronously reaps every unclaimed child (including queued-but-unstarted background idle reaps), awaits `Proc.reap_done` for any child actively mid-reap, and falls back directly to `_terminate_group` if an in-progress reap ever times out while its process group is still alive.
+
+`compact_session(agent, *, timeout=None)` atomically validates and pins the live mapped child under `_GUARD` (checking not stale, not retiring, not reaped, not starting, and non-empty ACP session id) before verifying liveness so a concurrent deferred unload cannot reject an already-entered `/compact` as `no_live_session`; with no live child it returns `{"compacted": False, "error": "no_live_session"}`. Otherwise it prompts `/compact`, advances `context_compressor.compression_count`, and folds `context_used` / `context_window` into the meter.
 
 `prompt` does not hold the session lock across the model wait. It snapshots the client and drains a per-turn `queue.Queue` fed by the stdout reader (`("permission", req_id, params)`, `("done", result)`, `("eof", exc)`). For each `("permission", req_id, params)` event popped on the turn thread, it spawns a fresh worker wrapped by a fresh `propagate_context_to_thread(...)` call on the turn thread (avoiding concurrent `contextvars.Context.run` re-entry errors while never blocking the stdout reader).
 
@@ -368,7 +370,7 @@ dispose = register_delegated_interrupt_hooks(
 
 `request_steer` does not send `session/steer`. It records text for Hermes requeue.
 
-`run_turn` calls `is_ephemeral_turn(agent)` before `admit(agent, on_refuse_close=close_proc)`. The `finally` block always calls `dispose()`. When the turn was ephemeral it also calls `close_proc(agent)` and suppresses teardown errors so a reap failure cannot replace the turn's result. Persistent interactive turns leave the live `agy acp` process mapped for the next turn.
+`run_turn` calls `is_ephemeral_turn(agent)` before `admit(agent, on_refuse_close=close_proc)`. The `finally` block always calls `dispose()`. When the turn was ephemeral it also calls `close_proc(agent, proc=turn_proc)` for the exact `Proc` owned by that turn (never killing an overlapping replacement published under the same key) and suppresses teardown errors so a reap failure cannot replace the turn's result. Persistent interactive turns leave the live `agy acp` process mapped for the next turn.
 
 On the turn thread, for each `("permission", req_id, params)` event popped from the per-turn queue:
 
@@ -438,7 +440,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.4"
+version: "0.2.5"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -452,7 +454,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.4"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.5"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

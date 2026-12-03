@@ -71,9 +71,19 @@ except ImportError:
     from event_projector import AcpTurnProjector
 
 try:
-    from .mcp_attach import attachment, attachment_secrets, release_acquired
+    from .mcp_attach import (
+        attachment,
+        attachment_secrets,
+        release_acquired,
+        release_child_registration,
+    )
 except ImportError:
-    from mcp_attach import attachment, attachment_secrets, release_acquired
+    from mcp_attach import (
+        attachment,
+        attachment_secrets,
+        release_acquired,
+        release_child_registration,
+    )
 
 try:
     from .model_catalog import child_env, supported_reasoning_efforts
@@ -128,6 +138,7 @@ __all__ = [
     "EnsureResult",
     "Proc",
     "TransportSignal",
+    "active_turn",
     "cancel",
     "clear_binding",
     "close_all",
@@ -155,13 +166,18 @@ PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.4"
+_CLIENT_VERSION = "0.2.5"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
 _PROCS: dict[tuple[str, str], "Proc"] = {}
+_DETACHED_PROCS: set["Proc"] = set()
+_DETACHED_BY_KEY: dict[tuple[str, str], set["Proc"]] = {}
 _LOCKS: dict[tuple[str, str], threading.RLock] = {}
 _LOCK_REFS: dict[tuple[str, str], int] = {}
+_ACTIVE_KEYS: dict[tuple[str, str], int] = {}
+_UNLOAD_EPOCH: int = 0
+_TURN_LOCAL = threading.local()
 
 
 class TransportSignal(Exception):
@@ -176,7 +192,7 @@ class _StartupCancelled(Exception):
     """``cancel`` won during initialize, resume, load, new, or set_model."""
 
 
-@dataclass
+@dataclass(eq=False)
 class Proc:
     """One live ``agy acp`` child and the MCP attach that belongs to it."""
 
@@ -215,6 +231,20 @@ class Proc:
     available_model_ids: dict[str, str] = field(default_factory=dict)
     family_efforts: dict[str, tuple[str, ...]] = field(default_factory=dict)
     current_family: str = ""
+    active_turns: int = 0
+    retire_on_idle: bool = False
+    reaped: bool = False
+    reap_done: threading.Event = field(default_factory=threading.Event)
+
+
+@dataclass
+class _TurnFrame:
+    """One thread-local ``active_turn`` activation and the exact procs it pinned."""
+
+    key: tuple[str, str]
+    enter_epoch: int
+    pinned_procs: list[Proc] = field(default_factory=list)
+    close_on_exit: bool = False
 
 
 @dataclass
@@ -265,6 +295,194 @@ def _merged_extra_dirs(cwd: str) -> list[str]:
     return merged
 
 
+def _turn_frames() -> list[_TurnFrame]:
+    frames = getattr(_TURN_LOCAL, "frames", None)
+    if frames is None:
+        frames = []
+        _TURN_LOCAL.frames = frames
+    return frames
+
+
+def _enclosing_frame(key: tuple[str, str]) -> _TurnFrame | None:
+    frames = getattr(_TURN_LOCAL, "frames", None)
+    if not frames:
+        return None
+    for frame in reversed(frames):
+        if frame.key == key:
+            return frame
+    return None
+
+
+def _pin_proc_to_active_turn_locked(key: tuple[str, str], proc: Proc) -> bool:
+    """Pin ``proc`` onto the current thread's innermost turn frame for ``key``.
+
+    Must be called with ``_GUARD`` held. Returns ``True`` when a new pin was
+    recorded.
+    """
+    frame = _enclosing_frame(key)
+    if frame is None:
+        return False
+    if any(existing is proc for existing in frame.pinned_procs):
+        return False
+    frame.pinned_procs.append(proc)
+    proc.active_turns += 1
+    return True
+
+
+def _unpin_proc_from_frame_locked(frame: _TurnFrame, proc: Proc) -> None:
+    """Undo a pin added to ``frame`` when ``ensure()`` rejects reuse.
+
+    Must be called with ``_GUARD`` held.
+    """
+    for idx in range(len(frame.pinned_procs) - 1, -1, -1):
+        if frame.pinned_procs[idx] is proc:
+            frame.pinned_procs.pop(idx)
+            proc.active_turns = max(proc.active_turns - 1, 0)
+            return
+
+
+def _discard_detached_by_key_locked(key: tuple[str, str], proc: Proc) -> None:
+    bucket = _DETACHED_BY_KEY.get(key)
+    if bucket is None:
+        return
+    bucket.discard(proc)
+    if not bucket:
+        _DETACHED_BY_KEY.pop(key, None)
+
+
+def _discard_proc_from_all_detached_keys_locked(proc: Proc) -> None:
+    empty_keys: list[tuple[str, str]] = []
+    for key, bucket in _DETACHED_BY_KEY.items():
+        bucket.discard(proc)
+        if not bucket:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _DETACHED_BY_KEY.pop(key, None)
+
+
+def _exit_turn_frame(agent: Any, frames: list[_TurnFrame], frame: _TurnFrame) -> None:
+    if frames and frames[-1] is frame:
+        frames.pop()
+    else:
+        for idx in range(len(frames) - 1, -1, -1):
+            if frames[idx] is frame:
+                frames.pop(idx)
+                break
+    key = frame.key
+    procs_to_reap: list[Proc] = []
+    with _GUARD:
+        remaining = _ACTIVE_KEYS.get(key, 0) - 1
+        if remaining > 0:
+            _ACTIVE_KEYS[key] = remaining
+        else:
+            _ACTIVE_KEYS.pop(key, None)
+        for p in frame.pinned_procs:
+            p.active_turns = max(p.active_turns - 1, 0)
+            if frame.close_on_exit or frame.enter_epoch != _UNLOAD_EPOCH:
+                p.retire_on_idle = True
+            if (
+                p.retire_on_idle
+                and p.active_turns == 0
+                and not p.starting
+                and not p.reaped
+            ):
+                if _PROCS.get(key) is p:
+                    _PROCS.pop(key, None)
+                _discard_detached_by_key_locked(key, p)
+                _DETACHED_PROCS.add(p)
+                p.reaped = True
+                procs_to_reap.append(p)
+        if _ACTIVE_KEYS.get(key, 0) == 0:
+            cur = _PROCS.get(key)
+            if (
+                cur is not None
+                and cur.retire_on_idle
+                and cur.active_turns == 0
+                and not cur.starting
+                and not cur.reaped
+            ):
+                _PROCS.pop(key, None)
+                _discard_detached_by_key_locked(key, cur)
+                _DETACHED_PROCS.add(cur)
+                cur.reaped = True
+                procs_to_reap.append(cur)
+        if _is_ephemeral_key(key) and key not in _PROCS and _LOCK_REFS.get(key, 0) == 0:
+            _LOCKS.pop(key, None)
+    for p in procs_to_reap:
+        try:
+            _reap_proc(agent, p, claimed=True)
+        except Exception:
+            logger.debug("reaping retired session on turn exit failed", exc_info=True)
+
+
+@contextmanager
+def active_turn(agent: Any, proc: Proc | None = None, *, close_on_exit: bool = False):
+    """Pin ``agent`` (and optionally ``proc``) against deferred plugin unload.
+
+    While at least one ``active_turn`` context is open for ``agent``'s key,
+    ``close_all(defer_active=True)`` marks the child to retire on idle rather
+    than killing it mid-turn. Any ``Proc`` returned by ``ensure()``, pinned
+    during ``ensure()`` reuse, or passed explicitly is pinned by identity onto
+    the thread's active turn frame; exiting the frame reaps pinned retiring
+    children (and all pinned children when ``close_on_exit`` is true) once
+    their active pin count reaches zero.
+    """
+    key = _map_key(agent)
+    pinned: list[Proc] = []
+    with _GUARD:
+        _ACTIVE_KEYS[key] = _ACTIVE_KEYS.get(key, 0) + 1
+        enter_epoch = _UNLOAD_EPOCH
+        if proc is not None:
+            proc.active_turns += 1
+            pinned.append(proc)
+    frame = _TurnFrame(
+        key=key,
+        enter_epoch=enter_epoch,
+        pinned_procs=pinned,
+        close_on_exit=bool(close_on_exit),
+    )
+    frames = _turn_frames()
+    frames.append(frame)
+    try:
+        yield
+    finally:
+        _exit_turn_frame(agent, frames, frame)
+
+
+@contextmanager
+def _compact_turn(agent: Any):
+    """Atomically validate and pin a live child for ``/compact``, or yield ``None``."""
+    key = _map_key(agent)
+    frame: _TurnFrame | None = None
+    proc: Proc | None = None
+    with _GUARD:
+        cand = _PROCS.get(key)
+        if (
+            cand is not None
+            and not cand.stale
+            and not cand.retire_on_idle
+            and not cand.reaped
+            and not cand.starting
+            and bool(cand.acp_session_id)
+        ):
+            _ACTIVE_KEYS[key] = _ACTIVE_KEYS.get(key, 0) + 1
+            cand.active_turns += 1
+            frame = _TurnFrame(key=key, enter_epoch=_UNLOAD_EPOCH, pinned_procs=[cand])
+            proc = cand
+    if proc is None or frame is None:
+        yield None
+        return
+    frames = _turn_frames()
+    frames.append(frame)
+    try:
+        if not _alive(proc):
+            yield None
+        else:
+            yield proc
+    finally:
+        _exit_turn_frame(agent, frames, frame)
+
+
 def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) -> EnsureResult:
     """Reuse a matching live child or start one, then open the ACP session.
 
@@ -273,6 +491,11 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     because a binding that no longer matches this turn would resume a session
     whose prompt or tool inventory is wrong. The binding is written only after
     the turn is committed, by ``persist_binding``.
+
+    Callers that want reload-safe ownership across ``ensure`` and ``prompt``
+    should wrap the turn in ``active_turn(agent)`` (as ``runtime.run_turn``
+    does). Standalone ``ensure()`` returns the child unpinned so a subsequent
+    ``prompt()`` or explicit close owns its teardown.
     """
     cwd = _session_cwd(agent)
     extra_dirs = _merged_extra_dirs(cwd)
@@ -284,22 +507,107 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
     key = _map_key(agent)
     with _hold_key(key):
-        current = _procs_get(key)
-        if current is not None:
-            reuse_prompt_fp = _reuse_prompt_fingerprint(agent, current, forwarded)
+        current: Proc | None = None
+        pinned_for_reuse = False
+        pinned_frame: _TurnFrame | None = None
+        with _GUARD:
+            cand = _PROCS.get(key)
             if (
-                _alive(current)
-                and not current.stale
-                and current.cwd == cwd
-                and current.dirs_fingerprint == dirs_fp
-                and current.prompt_fingerprint == reuse_prompt_fp
-                and current.mcp_fingerprint == mcp_fp
+                cand is not None
+                and not cand.stale
+                and not cand.retire_on_idle
+                and not cand.reaped
+                and not cand.starting
+                and cand.cwd == cwd
+                and cand.dirs_fingerprint == dirs_fp
+                and cand.mcp_fingerprint == mcp_fp
             ):
-                _select_model(agent, current, model_id)
-                _apply_session_mode(agent, current)
-                return EnsureResult(current, False)
-            _procs_pop(key)
-            _reap_proc(agent, current)
+                current = cand
+                frame = _enclosing_frame(key)
+                if frame is not None:
+                    if _pin_proc_to_active_turn_locked(key, current):
+                        pinned_frame = frame
+                else:
+                    cand.active_turns += 1
+                    pinned_for_reuse = True
+        reuse_rejected = False
+        if current is not None:
+            try:
+                reuse_prompt_fp = _reuse_prompt_fingerprint(agent, current, forwarded)
+                if _alive(current) and current.prompt_fingerprint == reuse_prompt_fp:
+                    _select_model(agent, current, model_id)
+                    _apply_session_mode(agent, current)
+                    if pinned_for_reuse:
+                        with _GUARD:
+                            current.active_turns = max(current.active_turns - 1, 0)
+                            pinned_for_reuse = False
+                    return EnsureResult(current, False)
+                reuse_rejected = True
+            except Exception:
+                if pinned_for_reuse:
+                    reap_on_error: Proc | None = None
+                    with _GUARD:
+                        current.active_turns = max(current.active_turns - 1, 0)
+                        pinned_for_reuse = False
+                        if (
+                            current.retire_on_idle
+                            and current.active_turns == 0
+                            and not current.starting
+                            and not current.reaped
+                        ):
+                            if _PROCS.get(key) is current:
+                                _PROCS.pop(key, None)
+                            _discard_detached_by_key_locked(key, current)
+                            _DETACHED_PROCS.add(current)
+                            current.reaped = True
+                            reap_on_error = current
+                    if reap_on_error is not None:
+                        try:
+                            _reap_proc(agent, reap_on_error, claimed=True)
+                        except Exception:
+                            logger.debug(
+                                "reaping retiring child after reuse error failed",
+                                exc_info=True,
+                            )
+                raise
+
+        popped: Proc | None = None
+        reap_popped = False
+        with _GUARD:
+            if current is not None:
+                if pinned_for_reuse:
+                    current.active_turns = max(current.active_turns - 1, 0)
+                    pinned_for_reuse = False
+                elif pinned_frame is not None:
+                    _unpin_proc_from_frame_locked(pinned_frame, current)
+                    pinned_frame = None
+            existing = _PROCS.get(key)
+            if existing is not None:
+                _PROCS.pop(key, None)
+                popped = existing
+                if popped.active_turns > 0 or popped.starting:
+                    popped.retire_on_idle = True
+                    _DETACHED_PROCS.add(popped)
+                    _DETACHED_BY_KEY.setdefault(key, set()).add(popped)
+                elif not popped.reaped:
+                    popped.reaped = True
+                    _DETACHED_PROCS.add(popped)
+                    reap_popped = True
+        should_clear_binding = reuse_rejected
+        if popped is not None and not should_clear_binding:
+            only_retiring = (
+                popped.retire_on_idle
+                and not popped.stale
+                and _alive(popped)
+                and popped.cwd == cwd
+                and popped.dirs_fingerprint == dirs_fp
+                and popped.mcp_fingerprint == mcp_fp
+                and popped.prompt_fingerprint == _reuse_prompt_fingerprint(agent, popped, forwarded)
+            )
+            should_clear_binding = not only_retiring
+        if reap_popped and popped is not None:
+            _reap_proc(agent, popped, claimed=True)
+        if should_clear_binding:
             clear_binding(agent)
         return _start(agent, key, cwd, extra_dirs, dirs_fp, forwarded, agy_bin, model_id)
 
@@ -355,39 +663,40 @@ def prompt(
     """
     if timeout is None:
         timeout = PROMPT_TIMEOUT
-    client = proc.client
-    acp_session_id = proc.acp_session_id
-    if client is None or not acp_session_id:
-        raise AgyExitedError(_exit_code(proc))
-    if proc.warn_queue is not None:
-        _pull_warnings(proc, proc.warn_queue)
-    turn_queue: queue.Queue = queue.Queue()
-    client.register_queue(turn_queue)
-    try:
-        client.send_request(
-            "session/prompt",
-            {
-                "sessionId": acp_session_id,
-                "prompt": _prompt_blocks(prompt_text),
-            },
-        )
-        return _drain_turn(agent, proc, client, turn_queue, float(timeout))
-    except Exception:
-        if not _alive(proc):
-            try:
-                client.fail_unclaimed("cancelled")
-            except Exception:
-                logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
-            try:
-                close_session(agent)
-            except Exception:
-                logger.debug("reap after prompt exit failed", exc_info=True)
-        raise
-    finally:
+    with active_turn(agent, proc=proc):
+        client = proc.client
+        acp_session_id = proc.acp_session_id
+        if client is None or not acp_session_id:
+            raise AgyExitedError(_exit_code(proc))
+        if proc.warn_queue is not None:
+            _pull_warnings(proc, proc.warn_queue)
+        turn_queue: queue.Queue = queue.Queue()
+        client.register_queue(turn_queue)
         try:
-            client.register_queue(proc.warn_queue)
+            client.send_request(
+                "session/prompt",
+                {
+                    "sessionId": acp_session_id,
+                    "prompt": _prompt_blocks(prompt_text),
+                },
+            )
+            return _drain_turn(agent, proc, client, turn_queue, float(timeout))
         except Exception:
-            logger.debug("restoring the warning queue failed", exc_info=True)
+            if not _alive(proc):
+                try:
+                    client.fail_unclaimed("cancelled")
+                except Exception:
+                    logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
+                try:
+                    _reap_if_same(agent, proc)
+                except Exception:
+                    logger.debug("reap after prompt exit failed", exc_info=True)
+            raise
+        finally:
+            try:
+                client.register_queue(proc.warn_queue)
+            except Exception:
+                logger.debug("restoring the warning queue failed", exc_info=True)
 
 
 def cancel(agent: Any) -> None:
@@ -396,38 +705,60 @@ def cancel(agent: Any) -> None:
     A child published for startup is marked cancelled so the in-flight
     initialize, resume, load, new, or set_model call does not continue into
     ``session/prompt``. ``session/cancel`` is sent only once an ACP session id
-    exists.
+    exists. Detached draining children for the same session key are also
+    cancelled so overlapping replacement cannot hide an in-flight turn from
+    interrupts.
     """
-    proc = _lookup(agent)
-    if proc is None or proc.client is None:
-        return
-    if proc.starting:
-        proc.startup_cancelled = True
-    client = proc.client
-    acp_session_id = proc.acp_session_id
-    if acp_session_id:
+    key = _map_key(agent)
+    targets: list[Proc] = []
+    seen: set[int] = set()
+    with _GUARD:
+        mapped = _PROCS.get(key)
+        if mapped is not None:
+            seen.add(id(mapped))
+            targets.append(mapped)
+        for detached in _DETACHED_BY_KEY.get(key, ()):
+            if id(detached) not in seen:
+                seen.add(id(detached))
+                targets.append(detached)
+    for proc in targets:
+        if proc.starting:
+            proc.startup_cancelled = True
+        client = proc.client
+        if client is None:
+            continue
+        acp_session_id = proc.acp_session_id
+        if acp_session_id:
+            try:
+                client.notify("session/cancel", {"sessionId": acp_session_id})
+            except Exception:
+                logger.debug("session cancel notification failed", exc_info=True)
         try:
-            client.notify("session/cancel", {"sessionId": acp_session_id})
+            client.fail_unclaimed("cancelled")
         except Exception:
-            logger.debug("session cancel notification failed", exc_info=True)
-    try:
-        client.fail_unclaimed("cancelled")
-    except Exception:
-        logger.debug("fail_unclaimed during cancel failed", exc_info=True)
+            logger.debug("fail_unclaimed during cancel failed", exc_info=True)
 
 
-def close_session(agent: Any) -> None:
+def close_session(agent: Any, *, proc: Proc | None = None) -> None:
     """Reap this session's child once. The persisted binding stays.
+
+    When ``proc`` is provided, only that exact ``Proc`` identity is reaped so
+    an ephemeral turn's finalizer never kills a replacement published under the
+    same session key. When ``proc`` is ``None``, the currently mapped child for
+    ``agent``'s key is force-reaped as before.
 
     An ephemeral key is dropped from ``_LOCKS`` when this closer is the last
     holder and the process map no longer has that key.
     """
+    if proc is not None:
+        _reap_if_same(agent, proc)
+        return
     key = _map_key(agent)
     with _hold_key(key):
-        proc = _procs_pop(key)
-        if proc is None:
+        mapped = _pop_for_reap(key)
+        if mapped is None:
             return
-        _reap_proc(agent, proc)
+        _reap_proc(agent, mapped, claimed=True)
 
 
 def compact_session(agent: Any, *, timeout: float | None = None) -> dict[str, Any]:
@@ -437,18 +768,18 @@ def compact_session(agent: Any, *, timeout: float | None = None) -> dict[str, An
     the transcript. A session with no live child reports ``no_live_session``
     rather than spawning one just to compact.
     """
-    proc = _lookup(agent)
-    if proc is None or not _alive(proc) or proc.stale or not proc.acp_session_id:
-        return {"compacted": False, "error": "no_live_session"}
-    outcome = prompt(agent, proc, "/compact", timeout=timeout or PROMPT_TIMEOUT)
-    _note_compaction(agent, outcome)
-    return {
-        "compacted": True,
-        "stop_reason": outcome.get("stop_reason", ""),
-        "usage": outcome.get("usage"),
-        "context_used": outcome.get("context_used"),
-        "context_window": outcome.get("context_window"),
-    }
+    with _compact_turn(agent) as proc:
+        if proc is None:
+            return {"compacted": False, "error": "no_live_session"}
+        outcome = prompt(agent, proc, "/compact", timeout=timeout or PROMPT_TIMEOUT)
+        _note_compaction(agent, outcome)
+        return {
+            "compacted": True,
+            "stop_reason": outcome.get("stop_reason", ""),
+            "usage": outcome.get("usage"),
+            "context_used": outcome.get("context_used"),
+            "context_window": outcome.get("context_window"),
+        }
 
 
 def _note_compaction(agent: Any, outcome: dict) -> None:
@@ -503,10 +834,117 @@ def _positive_int(value: Any) -> int | None:
     return value if value > 0 else None
 
 
-def close_all() -> None:
-    """Reap every mapped child. Safe to call more than once, including at exit."""
-    for home, session_id in _procs_keys():
-        _close_key(home, session_id)
+def close_all(*, defer_active: bool = False) -> None:
+    """Reap mapped children. Safe to call more than once, including at exit.
+
+    When ``defer_active`` is true (plugin unload during hot-reload), idle
+    children are popped from the registry immediately and handed to a single
+    background daemon reaper so the caller never blocks on session locks, ACP
+    close RPCs, or process waits; children with an active turn or startup in
+    progress are marked to retire on idle and stay reachable for cancellation.
+    When false (default, used at process exit), every mapped and detached child
+    is force-reaped synchronously and any already-running reaps are awaited.
+    """
+    global _UNLOAD_EPOCH
+    if defer_active:
+        idle_to_reap: list[tuple[tuple[str, str], Proc]] = []
+        with _GUARD:
+            _UNLOAD_EPOCH += 1
+            for key, proc in list(_PROCS.items()):
+                if _ACTIVE_KEYS.get(key, 0) > 0 or proc.active_turns > 0 or proc.starting:
+                    proc.retire_on_idle = True
+                else:
+                    _PROCS.pop(key, None)
+                    _discard_detached_by_key_locked(key, proc)
+                    proc.retire_on_idle = True
+                    if not proc.reaped:
+                        _DETACHED_PROCS.add(proc)
+                        idle_to_reap.append((key, proc))
+                    if _is_ephemeral_key(key) and _LOCK_REFS.get(key, 0) == 0:
+                        _LOCKS.pop(key, None)
+            for detached in _DETACHED_PROCS:
+                detached.retire_on_idle = True
+        if idle_to_reap:
+            threading.Thread(
+                target=_reap_idle_batch,
+                args=(idle_to_reap,),
+                name="hermes-agy-unload-reap",
+                daemon=True,
+            ).start()
+        return
+
+    to_reap: list[tuple[tuple[str, str] | None, Proc]] = []
+    in_progress: list[Proc] = []
+    seen_reap: set[int] = set()
+    with _GUARD:
+        for key, proc in list(_PROCS.items()):
+            _PROCS.pop(key, None)
+            _discard_detached_by_key_locked(key, proc)
+            if proc.reaped:
+                if not proc.reap_done.is_set() and all(
+                    existing is not proc for existing in in_progress
+                ):
+                    in_progress.append(proc)
+            else:
+                proc.reaped = True
+                _DETACHED_PROCS.add(proc)
+                to_reap.append((key, proc))
+                seen_reap.add(id(proc))
+            if _is_ephemeral_key(key) and _LOCK_REFS.get(key, 0) == 0:
+                _LOCKS.pop(key, None)
+        for proc in list(_DETACHED_PROCS):
+            if id(proc) in seen_reap:
+                continue
+            if proc.reaped:
+                if not proc.reap_done.is_set() and all(
+                    existing is not proc for existing in in_progress
+                ):
+                    in_progress.append(proc)
+            else:
+                proc.reaped = True
+                to_reap.append((None, proc))
+                seen_reap.add(id(proc))
+        _DETACHED_BY_KEY.clear()
+
+    for key, proc in to_reap:
+        session_id = key[1] if key is not None else proc.hermes_session_id
+        try:
+            _reap_proc(_AgentKey(session_id), proc, claimed=True)
+        except Exception:
+            logger.debug("reaping child during close_all failed", exc_info=True)
+        if key is not None:
+            _release_idle_ephemeral_lock(key)
+
+    wait_timeout = SESSION_CLOSE_TIMEOUT + REAP_WAIT_SECONDS + 4.0
+    for proc in in_progress:
+        finished = proc.reap_done.wait(timeout=wait_timeout)
+        if not finished and _alive(proc):
+            try:
+                _terminate_group(proc.popen)
+            except Exception:
+                logger.debug("fallback process-group termination failed", exc_info=True)
+
+
+def _reap_idle_batch(items: list[tuple[tuple[str, str], Proc]]) -> None:
+    for key, proc in items:
+        with _GUARD:
+            if proc.reaped:
+                continue
+            proc.reaped = True
+        try:
+            _reap_proc(_AgentKey(key[1]), proc, claimed=True)
+        except Exception:
+            logger.debug("background reap of idle child failed", exc_info=True)
+        finally:
+            _release_idle_ephemeral_lock(key)
+
+
+def _release_idle_ephemeral_lock(key: tuple[str, str]) -> None:
+    if not _is_ephemeral_key(key):
+        return
+    with _GUARD:
+        if key not in _PROCS and _LOCK_REFS.get(key, 0) == 0:
+            _LOCKS.pop(key, None)
 
 
 def has_live(agent: Any) -> bool:
@@ -529,6 +967,8 @@ def _start(
     proc: Proc | None = None
     published = False
     try:
+        with _GUARD:
+            start_epoch = _UNLOAD_EPOCH
         att = attachment(agent, add_dirs=extra_dirs, forwarded_mcp=forwarded)
         system_prompt = compose_system_prompt(
             agent,
@@ -557,7 +997,7 @@ def _start(
             mcp_fingerprint=mcp_fp,
         )
         # Visible to cancel() before initialize/resume/load/new/set_model block.
-        _procs_put(key, proc)
+        _procs_put(key, proc, start_epoch=start_epoch)
         published = True
         _start_stderr(proc)
         _initialize(proc)
@@ -575,14 +1015,30 @@ def _start(
         _select_model(agent, proc, model_id)
         _apply_session_mode(agent, proc)
         _raise_if_startup_cancelled(proc)
-        proc.starting = False
+        was_reaped = False
+        with _GUARD:
+            if proc.reaped:
+                was_reaped = True
+            else:
+                proc.starting = False
+                _pin_proc_to_active_turn_locked(key, proc)
+        if was_reaped:
+            raise AgyExitedError(_exit_code(proc))
         return EnsureResult(proc, is_new)
     except Exception:
-        if published and proc is not None:
-            _procs_discard(key, proc)
+        should_reap = False
         if proc is not None:
-            _reap_proc(agent, proc)
-        elif att is not None:
+            with _GUARD:
+                if published and _PROCS.get(key) is proc:
+                    _PROCS.pop(key, None)
+                _discard_detached_by_key_locked(key, proc)
+                if not proc.reaped:
+                    proc.reaped = True
+                    _DETACHED_PROCS.add(proc)
+                    should_reap = True
+        if should_reap and proc is not None:
+            _reap_proc(agent, proc, claimed=True)
+        elif proc is None and att is not None:
             _release_attach(agent, att)
         raise
 
@@ -1417,35 +1873,47 @@ def _close_acp_session(proc: Proc, client: AcpClient) -> None:
         logger.debug("session/close was not accepted", exc_info=True)
 
 
-def _reap_proc(agent: Any, proc: Proc) -> None:
-    target = proc.agent_ref if proc.agent_ref is not None else agent
-    proc.agent_ref = None
-    client = proc.client
-    if client is not None:
-        _close_acp_session(proc, client)
-        try:
-            client.fail_unclaimed("cancelled")
-        except Exception:
-            logger.debug("fail_unclaimed during reap failed", exc_info=True)
-        try:
-            client.close()
-        except Exception:
-            logger.debug("closing the ACP client failed", exc_info=True)
-        proc.client = None
-    _terminate_group(proc.popen)
-    att = proc.attachment
-    if isinstance(att, dict):
-        try:
-            release_acquired(att)
-        except Exception:
-            logger.debug("releasing the MCP listener failed", exc_info=True)
-        proc.listener_acquired = False
-    if proc.child_registered:
-        proc.child_registered = False
-        try:
-            unregister_child(target)
-        except Exception:
-            logger.debug("unregister_child failed", exc_info=True)
+def _reap_proc(agent: Any, proc: Proc, *, claimed: bool = False) -> None:
+    if not claimed:
+        with _GUARD:
+            if proc.reaped:
+                return
+            proc.reaped = True
+            _DETACHED_PROCS.add(proc)
+    try:
+        target = proc.agent_ref if proc.agent_ref is not None else agent
+        proc.agent_ref = None
+        client = proc.client
+        if client is not None:
+            _close_acp_session(proc, client)
+            try:
+                client.fail_unclaimed("cancelled")
+            except Exception:
+                logger.debug("fail_unclaimed during reap failed", exc_info=True)
+            try:
+                client.close()
+            except Exception:
+                logger.debug("closing the ACP client failed", exc_info=True)
+            proc.client = None
+        _terminate_group(proc.popen)
+        att = proc.attachment
+        if isinstance(att, dict):
+            try:
+                release_acquired(att)
+            except Exception:
+                logger.debug("releasing the MCP listener failed", exc_info=True)
+            proc.listener_acquired = False
+        if proc.child_registered:
+            proc.child_registered = False
+            try:
+                release_child_registration(target, unregister_fn=unregister_child)
+            except Exception:
+                logger.debug("unregister_child failed", exc_info=True)
+    finally:
+        with _GUARD:
+            _DETACHED_PROCS.discard(proc)
+            _discard_proc_from_all_detached_keys_locked(proc)
+        proc.reap_done.set()
 
 
 def _release_attach(agent: Any, att: dict) -> None:
@@ -1456,7 +1924,7 @@ def _release_attach(agent: Any, att: dict) -> None:
         logger.debug("releasing the MCP listener failed", exc_info=True)
     if registered:
         try:
-            unregister_child(agent)
+            release_child_registration(agent, unregister_fn=unregister_child)
         except Exception:
             logger.debug("unregister_child failed", exc_info=True)
 
@@ -1518,13 +1986,33 @@ def _signal_group(proc: Any, pgid: int, sig: signal.Signals) -> None:
         logger.debug("process signal fallback failed", exc_info=True)
 
 
-def _close_key(home: str, session_id: str) -> None:
-    key = (home, session_id)
-    with _hold_key(key):
-        proc = _procs_pop(key)
-        if proc is None:
-            return
-        _reap_proc(_AgentKey(session_id), proc)
+def _reap_if_same(agent: Any, proc: Proc) -> None:
+    """Reap ``proc`` once after exit, popping ``_PROCS[key]`` only on identity match."""
+    key = _map_key(agent)
+    claimed_here = False
+    with _GUARD:
+        if _PROCS.get(key) is proc:
+            _PROCS.pop(key, None)
+        _discard_detached_by_key_locked(key, proc)
+        if not proc.reaped:
+            proc.reaped = True
+            _DETACHED_PROCS.add(proc)
+            claimed_here = True
+        if _is_ephemeral_key(key) and key not in _PROCS and _LOCK_REFS.get(key, 0) == 0:
+            _LOCKS.pop(key, None)
+    if claimed_here:
+        _reap_proc(agent, proc, claimed=True)
+
+
+def _pop_for_reap(key: tuple[str, str]) -> Proc | None:
+    with _GUARD:
+        proc = _PROCS.pop(key, None)
+        if proc is None or proc.reaped:
+            return None
+        _discard_detached_by_key_locked(key, proc)
+        _DETACHED_PROCS.add(proc)
+        proc.reaped = True
+        return proc
 
 
 class _AgentKey:
@@ -1659,9 +2147,11 @@ def _procs_pop(key: tuple[str, str]) -> Proc | None:
         return _PROCS.pop(key, None)
 
 
-def _procs_put(key: tuple[str, str], proc: Proc) -> None:
+def _procs_put(key: tuple[str, str], proc: Proc, *, start_epoch: int | None = None) -> None:
     with _GUARD:
         _PROCS[key] = proc
+        if start_epoch is not None and _UNLOAD_EPOCH != start_epoch:
+            proc.retire_on_idle = True
 
 
 def _procs_discard(key: tuple[str, str], proc: Proc) -> None:

@@ -596,11 +596,45 @@ class _GatewayStandIn:
         raise AttributeError(name)
 
 
+class _GuardTracker:
+    """Wrap ``session_proc._GUARD`` to track which thread owns the lock."""
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self._lock = lock
+        self.owner: int | None = None
+
+    def acquire(self, *args, **kwargs):
+        ok = self._lock.acquire(*args, **kwargs)
+        if ok:
+            self.owner = threading.get_ident()
+        return ok
+
+    def release(self) -> None:
+        self.owner = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
 class _GuardedProcs(dict):
-    """Fail unless the process-map lock is held for each mutation and read."""
+    """Fail unless the calling thread holds ``session_proc._GUARD`` on every access."""
+
+    def __init__(self, tracker: _GuardTracker | None = None) -> None:
+        super().__init__()
+        self._tracker = tracker
 
     def _check(self) -> None:
         assert session_proc._GUARD.locked()
+        if self._tracker is not None:
+            assert self._tracker.owner == threading.get_ident()
 
     def get(self, *args, **kwargs):
         self._check()
@@ -610,13 +644,41 @@ class _GuardedProcs(dict):
         self._check()
         return super().pop(*args, **kwargs)
 
+    def __getitem__(self, key):
+        self._check()
+        return super().__getitem__(key)
+
     def __setitem__(self, key, value) -> None:
         self._check()
         super().__setitem__(key, value)
 
+    def __delitem__(self, key) -> None:
+        self._check()
+        super().__delitem__(key)
+
+    def __contains__(self, key) -> bool:
+        self._check()
+        return super().__contains__(key)
+
     def __iter__(self):
         self._check()
         return super().__iter__()
+
+    def __len__(self) -> int:
+        self._check()
+        return super().__len__()
+
+    def items(self):
+        self._check()
+        return super().items()
+
+    def keys(self):
+        self._check()
+        return super().keys()
+
+    def values(self):
+        self._check()
+        return super().values()
 
 
 def _spy_fail(monkeypatch) -> list[str]:
@@ -853,15 +915,19 @@ def test_prompt_timeout_cancels_and_next_ensure_replaces(monkeypatch, tmp_path: 
 
 
 def test_proc_map_mutations_hold_the_guard(monkeypatch, tmp_path: Path) -> None:
-    guarded = _GuardedProcs()
+    tracker = _GuardTracker(session_proc._GUARD)
+    guarded = _GuardedProcs(tracker)
+    monkeypatch.setattr(session_proc, "_GUARD", tracker)
     monkeypatch.setattr(session_proc, "_PROCS", guarded)
     world = boot(monkeypatch, tmp_path, session_id="sess-guard")
     world.write({"session_id": "acp-guard"})
     try:
         ensure(world.agent)
-        assert guarded
+        with session_proc._GUARD:
+            assert guarded
         close_session(world.agent)
-        assert guarded == {}
+        with session_proc._GUARD:
+            assert guarded == {}
     finally:
         session_proc.close_all()
 
@@ -1555,7 +1621,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.4"
+    assert session_proc._CLIENT_VERSION == "0.2.5"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -1817,3 +1883,812 @@ def test_live_session_models_match_mixed_case_family_queries(
     assert _set_model_ids(world.report())[-1] == "Orch-Alpha"
     assert _config_options(world.report()) == [("mode", "default")]
     assert proc.applied_thought_level is None
+
+
+def test_close_all_default_force_reaps_active_turn_immediately(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-force-reap")
+    world.write({"session_id": "acp-force-reap", "hang_on": ["session/prompt"]})
+    proc = ensure(world.agent).proc
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            prompt(world.agent, proc, "hi", timeout=5)
+        except Exception as exc:
+            holder["err"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    world.wait(lambda report: "session/prompt" in _methods(report))
+
+    session_proc.close_all()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert holder.get("err") is not None
+    assert has_live(world.agent) is False
+    assert proc.popen.poll() is not None
+    assert proc.reaped is True
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_direct_prompt_and_compact_session_protected_from_deferred_unload(
+    monkeypatch, tmp_path: Path
+) -> None:
+    # 1. Direct prompt() call
+    world = boot(monkeypatch, tmp_path, name="direct-prompt", session_id="sess-direct-prompt")
+    world.write({
+        "session_id": "acp-direct-prompt",
+        "prompts": [{
+            "updates_before": ["Hello "],
+            "updates_after": ["direct"],
+            "permission": {
+                "id": 9201,
+                "toolCall": {"name": "read_file", "kind": "read", "rawInput": {"path": "a.txt"}},
+                "options": PERMISSION_OPTIONS,
+            },
+            "stopReason": "end_turn",
+        }],
+    })
+    proc = ensure(world.agent).proc
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_decide(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_prompt() -> None:
+        try:
+            box["result"] = prompt(world.agent, proc, "hi", timeout=8)
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_prompt)
+    thread.start()
+    assert entered.wait(8)
+
+    started = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    assert time.monotonic() - started < 2.0
+    assert has_live(world.agent) is True
+    assert proc.popen.poll() is None
+    assert proc.retire_on_idle is True
+    assert proc.stale is False
+
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["final_response"] == "Hello direct"
+    assert has_live(world.agent) is False
+    assert proc.popen.poll() is not None
+    assert proc.reaped is True
+    assert "session/close" in _methods(world.report())
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+
+    # 2. Direct compact_session() call
+    cworld = boot(monkeypatch, tmp_path, name="direct-compact", session_id="sess-direct-compact")
+    meter = _Meter()
+    setattr(cworld.agent, "context_compressor", meter)
+    cworld.write({
+        "session_id": "acp-direct-compact",
+        "prompts": [{
+            "updates_before": ["compacted"],
+            "raw_updates_after": [{"sessionUpdate": "usage_update", "used": 320, "size": 4096}],
+            "permission": {
+                "id": 9202,
+                "toolCall": {"name": "read_file", "kind": "read", "rawInput": {"path": "b.txt"}},
+                "options": PERMISSION_OPTIONS,
+            },
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 20, "outputTokens": 2, "totalTokens": 22},
+        }],
+    })
+    cproc = ensure(cworld.agent).proc
+    entered.clear()
+    release.clear()
+    cbox: dict = {}
+
+    def run_compact() -> None:
+        try:
+            cbox["result"] = session_proc.compact_session(cworld.agent, timeout=8)
+        except Exception as exc:
+            cbox["error"] = exc
+
+    cthread = threading.Thread(target=run_compact)
+    cthread.start()
+    assert entered.wait(8)
+
+    started = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    assert time.monotonic() - started < 2.0
+    assert has_live(cworld.agent) is True
+    assert cproc.popen.poll() is None
+    assert cproc.retire_on_idle is True
+
+    release.set()
+    cthread.join(timeout=8)
+    assert not cthread.is_alive()
+    assert cbox.get("error") is None
+    assert cbox["result"]["compacted"] is True
+    assert meter.compression_count == 1
+    assert meter.context_length == 4096
+    assert has_live(cworld.agent) is False
+    assert cproc.popen.poll() is not None
+    assert cproc.reaped is True
+    assert cworld.mcp.releases == 1
+    assert cworld.mcp.unregisters == [cworld.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_deferred_unload_racing_during_spawn_reaps_on_turn_exit(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-spawn-race")
+    world.write({
+        "session_id": "acp-spawn-race",
+        "prompts": [{"updates_before": ["spawned-ok"], "stopReason": "end_turn"}],
+    })
+    real_spawn = session_proc._spawn
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_spawn(*args, **kwargs):
+        entered.set()
+        assert release.wait(8)
+        return real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(session_proc, "_spawn", gated_spawn)
+    box: dict = {}
+
+    def run_turn_body() -> None:
+        try:
+            with session_proc.active_turn(world.agent):
+                ensured = ensure(world.agent)
+                box["proc"] = ensured.proc
+                box["retire_after_start"] = ensured.proc.retire_on_idle
+                box["stale_after_start"] = ensured.proc.stale
+                box["outcome"] = prompt(world.agent, ensured.proc, "hi", timeout=8)
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_turn_body)
+    thread.start()
+    assert entered.wait(8)
+
+    started = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    assert time.monotonic() - started < 2.0
+
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["retire_after_start"] is True
+    assert box["stale_after_start"] is False
+    assert box["outcome"]["final_response"] == "spawned-ok"
+    assert has_live(world.agent) is False
+    assert box["proc"].popen.poll() is not None
+    assert box["proc"].reaped is True
+    assert "session/close" in _methods(world.report())
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_repeated_deferred_unload_while_draining_and_fresh_turn_reuse(
+    monkeypatch, tmp_path: Path
+) -> None:
+    tracker = _GuardTracker(session_proc._GUARD)
+    guarded = _GuardedProcs(tracker)
+    monkeypatch.setattr(session_proc, "_GUARD", tracker)
+    monkeypatch.setattr(session_proc, "_PROCS", guarded)
+    world = boot(monkeypatch, tmp_path, session_id="sess-repeat-unload")
+    world.write({
+        "session_id": "acp-repeat",
+        "prompts": [
+            {
+                "updates_before": ["first"],
+                "permission": {
+                    "id": 9250,
+                    "toolCall": {"name": "read_file", "kind": "read", "rawInput": {"path": "a.txt"}},
+                    "options": PERMISSION_OPTIONS,
+                },
+                "stopReason": "end_turn",
+            },
+            {"updates_before": ["second"], "stopReason": "end_turn"},
+            {"updates_before": ["third"], "stopReason": "end_turn"},
+        ],
+    })
+    entered = threading.Event()
+    release = threading.Event()
+    real_decide = session_proc.decide
+
+    def gated_decide(*args, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(8)
+            return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+        return real_decide(*args, **kwargs)
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_first() -> None:
+        try:
+            with session_proc.active_turn(world.agent):
+                p = ensure(world.agent).proc
+                box["first_proc"] = p
+                box["first_out"] = prompt(world.agent, p, "one", timeout=8)
+        except Exception as exc:
+            box["error"] = exc
+
+    try:
+        t = threading.Thread(target=run_first)
+        t.start()
+        assert entered.wait(8)
+
+        # Repeated deferred unloads while the turn is STILL draining.
+        session_proc.close_all(defer_active=True)
+        session_proc.close_all(defer_active=True)
+        assert has_live(world.agent) is True
+
+        release.set()
+        t.join(timeout=8)
+        assert not t.is_alive()
+        assert box.get("error") is None
+        first_proc = box["first_proc"]
+        assert box["first_out"]["final_response"] == "first"
+        assert has_live(world.agent) is False
+        assert first_proc.popen.poll() is not None
+        assert first_proc.reaped is True
+        assert session_proc._DETACHED_PROCS == set()
+        assert session_proc._DETACHED_BY_KEY == {}
+        assert session_proc._ACTIVE_KEYS == {}
+
+        # Another idle deferred unload when nothing is mapped is a clean no-op.
+        session_proc.close_all(defer_active=True)
+
+        # Subsequent fresh turns on the same module stay live and reuse normally.
+        world.write({
+            "session_id": "acp-repeat-2",
+            "prompts": [
+                {"updates_before": ["fresh-1"], "stopReason": "end_turn"},
+                {"updates_before": ["fresh-2"], "stopReason": "end_turn"},
+            ],
+        })
+        with session_proc.active_turn(world.agent):
+            second_proc = ensure(world.agent).proc
+            assert prompt(world.agent, second_proc, "two", timeout=5)["final_response"] == "fresh-1"
+        assert has_live(world.agent) is True
+        assert second_proc is not first_proc
+        assert second_proc.retire_on_idle is False
+        assert second_proc.stale is False
+
+        with session_proc.active_turn(world.agent):
+            third_proc = ensure(world.agent).proc
+            assert third_proc is second_proc
+            assert prompt(world.agent, third_proc, "three", timeout=5)["final_response"] == "fresh-2"
+        assert has_live(world.agent) is True
+        assert world.spawns() == 2
+    finally:
+        session_proc.close_all()
+
+
+def test_deferred_unload_is_nonblocking_when_idle_child_hangs_on_session_close(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-slow-close")
+    world.write({"session_id": "acp-slow-close", "hang_on": ["session/close"]})
+    monkeypatch.setattr(session_proc, "SESSION_CLOSE_TIMEOUT", 2.0)
+    monkeypatch.setattr(session_proc, "REAP_WAIT_SECONDS", 1.0)
+    proc = ensure(world.agent).proc
+    assert has_live(world.agent) is True
+
+    t0 = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert has_live(world.agent) is False
+    assert proc.retire_on_idle is True
+
+    # Force close_all() waits for the already-running background idle reap to finish.
+    session_proc.close_all()
+    assert proc.reaped is True
+    assert proc.reap_done.is_set() is True
+    assert proc.popen.poll() is not None
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+
+
+def test_deferred_unload_does_not_block_on_held_session_key_lock(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-locked-key")
+    world.write({"session_id": "acp-locked-key"})
+    proc = ensure(world.agent).proc
+    key = session_proc._map_key(world.agent)
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock() -> None:
+        with session_proc._hold_key(key):
+            held.set()
+            assert release.wait(8)
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert held.wait(8)
+    try:
+        t0 = time.monotonic()
+        session_proc.close_all(defer_active=True)
+        assert time.monotonic() - t0 < 0.5
+        assert has_live(world.agent) is False
+        assert proc.reap_done.wait(timeout=8)
+        assert proc.popen.poll() is not None
+    finally:
+        release.set()
+        holder.join(timeout=8)
+        session_proc.close_all()
+
+
+def test_delayed_turn_exit_reaper_never_reaps_fresh_replacement(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-delayed-reap")
+    world.write({
+        "session_id": "acp-delayed",
+        "prompts": [
+            {"updates_before": ["turn-a"], "stopReason": "end_turn"},
+            {"updates_before": ["turn-b"], "stopReason": "end_turn"},
+        ],
+    })
+    real_reap = session_proc._reap_proc
+    reap_entered = threading.Event()
+    reap_release = threading.Event()
+    box: dict = {}
+
+    def gated_reap(agent, proc, *, claimed=False):
+        if proc is box.get("proc_a"):
+            reap_entered.set()
+            assert reap_release.wait(8)
+        return real_reap(agent, proc, claimed=claimed)
+
+    monkeypatch.setattr(session_proc, "_reap_proc", gated_reap)
+
+    def run_turn_a() -> None:
+        try:
+            with session_proc.active_turn(world.agent):
+                proc_a = ensure(world.agent).proc
+                box["proc_a"] = proc_a
+                session_proc.close_all(defer_active=True)
+                box["out_a"] = prompt(world.agent, proc_a, "a", timeout=8)
+        except Exception as exc:
+            box["err_a"] = exc
+
+    try:
+        thread_a = threading.Thread(target=run_turn_a)
+        thread_a.start()
+        assert reap_entered.wait(8)
+
+        # While Turn A is paused before reaping P, Turn B spawns and finishes on healthy Q.
+        with session_proc.active_turn(world.agent):
+            proc_b = ensure(world.agent).proc
+            assert proc_b is not box["proc_a"]
+            assert proc_b.retire_on_idle is False
+            out_b = prompt(world.agent, proc_b, "b", timeout=8)
+            assert out_b["final_response"] == "turn-a"
+
+        assert has_live(world.agent) is True
+        assert session_proc._lookup(world.agent) is proc_b
+
+        # Now let Turn A finish reaping P: Q must remain untouched and live.
+        reap_release.set()
+        thread_a.join(timeout=8)
+        assert not thread_a.is_alive()
+        assert box.get("err_a") is None
+        assert box["proc_a"].reaped is True
+        assert box["proc_a"].popen.poll() is not None
+        assert has_live(world.agent) is True
+        assert session_proc._lookup(world.agent) is proc_b
+        assert proc_b.popen.poll() is None
+        assert proc_b.reaped is False
+    finally:
+        reap_release.set()
+        session_proc.close_all()
+
+
+def test_compact_session_atomic_pin_survives_concurrent_deferred_unload(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-compact-race")
+    meter = _Meter()
+    setattr(world.agent, "context_compressor", meter)
+    world.write({
+        "session_id": "acp-compact-race",
+        "prompts": [{
+            "updates_before": ["compacted-ok"],
+            "raw_updates_after": [{"sessionUpdate": "usage_update", "used": 256, "size": 4096}],
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16},
+        }],
+    })
+    proc = ensure(world.agent).proc
+    real_alive = session_proc._alive
+    fired = False
+
+    def unload_on_first_alive(target):
+        nonlocal fired
+        if target is proc and not fired:
+            fired = True
+            session_proc.close_all(defer_active=True)
+        return real_alive(target)
+
+    monkeypatch.setattr(session_proc, "_alive", unload_on_first_alive)
+
+    result = session_proc.compact_session(world.agent, timeout=8)
+    assert fired is True
+    assert result["compacted"] is True
+    assert meter.compression_count == 1
+    assert meter.context_length == 4096
+    assert has_live(world.agent) is False
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert "session/close" in _methods(world.report())
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_detached_active_proc_reached_by_force_close_all(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-detached-force")
+    world.write({
+        "session_id": "acp-detached-force",
+        "hang_on": ["session/prompt"],
+    })
+    prompt_started = threading.Event()
+    box: dict = {}
+
+    def run_turn_a() -> None:
+        try:
+            with session_proc.active_turn(world.agent):
+                p = ensure(world.agent).proc
+                box["proc_a"] = p
+                prompt_started.set()
+                prompt(world.agent, p, "hang", timeout=8)
+        except Exception as exc:
+            box["err_a"] = exc
+
+    thread_a = threading.Thread(target=run_turn_a)
+    thread_a.start()
+    assert prompt_started.wait(8)
+    world.wait(lambda report: "session/prompt" in _methods(report), timeout=8)
+    proc_a = box["proc_a"]
+
+    # Deferred unload marks proc_a retiring; overlapping ensure() detaches proc_a and publishes proc_b.
+    session_proc.close_all(defer_active=True)
+    proc_b = ensure(world.agent).proc
+    assert proc_b is not proc_a
+    assert proc_a.popen.poll() is None
+    assert proc_a in session_proc._DETACHED_PROCS
+    assert proc_a in session_proc._DETACHED_BY_KEY[session_proc._map_key(world.agent)]
+
+    # Force close_all() must reap BOTH mapped proc_b and detached active proc_a.
+    session_proc.close_all()
+    thread_a.join(timeout=8)
+    assert not thread_a.is_alive()
+    assert proc_a.popen.poll() is not None
+    assert proc_b.popen.poll() is not None
+    assert proc_a.reaped is True
+    assert proc_b.reaped is True
+    assert has_live(world.agent) is False
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_nested_active_turn_across_reload_reaps_on_outermost_exit(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-nested-reload")
+    world.write({
+        "session_id": "acp-nested-reload",
+        "prompts": [{"updates_before": ["nested-ok"], "stopReason": "end_turn"}],
+    })
+    with session_proc.active_turn(world.agent):
+        proc = ensure(world.agent).proc
+        assert proc.active_turns == 1
+        with session_proc.active_turn(world.agent, proc=proc):
+            assert proc.active_turns == 2
+            session_proc.close_all(defer_active=True)
+            assert proc.retire_on_idle is True
+            assert proc.stale is False
+            assert has_live(world.agent) is True
+        # Still inside outer active_turn: proc must stay alive until outer exits.
+        assert proc.active_turns == 1
+        assert has_live(world.agent) is True
+        assert proc.popen.poll() is None
+    # Outer exited: proc is reaped cleanly.
+    assert has_live(world.agent) is False
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert "session/close" in _methods(world.report())
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def _bootstrap_secret_from_attachment(att: dict | None) -> str:
+    assert isinstance(att, dict)
+    for item in att.get("entry", {}).get("env") or []:
+        if item.get("name") == "HERMES_DELEGATED_MCP_BOOTSTRAP":
+            return str(item["value"])
+    raise AssertionError("bootstrap secret missing from attachment")
+
+
+def test_overlapping_replacement_preserves_real_uds_bootstrap_until_last_child_reaps(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from agent.transports import delegated_mcp_uds as uds
+
+    world = boot(monkeypatch, tmp_path, session_id="sess-real-uds-overlap")
+    world.write({
+        "session_id": "acp-uds-overlap",
+        "prompts": [
+            {
+                "updates_before": ["turn-a"],
+                "permission": {
+                    "id": 9401,
+                    "toolCall": {"name": "read_file", "kind": "read", "rawInput": {"path": "u.txt"}},
+                    "options": PERMISSION_OPTIONS,
+                },
+                "stopReason": "end_turn",
+            },
+        ],
+    })
+    monkeypatch.setattr(mcp_attach, "register_child", uds.register_child)
+    monkeypatch.setattr(mcp_attach, "unregister_child", uds.unregister_child)
+    monkeypatch.setattr(session_proc, "unregister_child", uds.unregister_child)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_decide(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_turn_a() -> None:
+        try:
+            with session_proc.active_turn(world.agent):
+                proc_p = ensure(world.agent).proc
+                box["proc_p"] = proc_p
+                box["out_a"] = prompt(world.agent, proc_p, "from-a", timeout=8)
+        except Exception as exc:
+            box["err_a"] = exc
+
+    try:
+        t_a = threading.Thread(target=run_turn_a)
+        t_a.start()
+        assert entered.wait(8)
+        proc_p = box["proc_p"]
+        p_secret = _bootstrap_secret_from_attachment(proc_p.attachment)
+        assert uds._match_bootstrap(p_secret) is world.agent
+
+        # Deferred unload marks P retiring; overlapping ensure() on the same agent
+        # detaches P and spawns replacement Q with its own real UDS bootstrap.
+        session_proc.close_all(defer_active=True)
+        world.write({"session_id": "acp-uds-replacement"})
+        proc_q = ensure(world.agent).proc
+        assert proc_q is not proc_p
+        q_secret = _bootstrap_secret_from_attachment(proc_q.attachment)
+        assert q_secret != p_secret
+        assert uds._match_bootstrap(q_secret) is world.agent
+
+        # P finishes and reaps BEFORE Q's bridge handshake: Q's bootstrap must survive.
+        release.set()
+        t_a.join(timeout=8)
+        assert not t_a.is_alive()
+        assert box.get("err_a") is None
+        assert proc_p.reaped is True
+        assert proc_p.popen.poll() is not None
+        assert uds._match_bootstrap(q_secret) is world.agent
+
+        # Once Q reaps, all UDS registration rows for world.agent are removed.
+        close_session(world.agent, proc=proc_q)
+        assert proc_q.reaped is True
+        assert proc_q.popen.poll() is not None
+        with uds._state:
+            remaining = [row for row in uds._children if row[2] is world.agent]
+        assert remaining == []
+        assert uds._match_bootstrap(q_secret) is None
+    finally:
+        release.set()
+        session_proc.close_all()
+        uds.unregister_child(world.agent)
+
+
+def test_force_close_all_takes_over_queued_background_batch_and_reaps_all_children(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "batch-home"
+    work = tmp_path / "batch-work"
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "batch.sock"))
+    slot: dict[str, str | None] = {"bin": None}
+    worlds = []
+    procs = []
+    for idx in range(3):
+        w = boot(
+            monkeypatch,
+            tmp_path,
+            name=f"batch-{idx}",
+            session_id=f"sess-batch-{idx}",
+            home=home,
+            work=work,
+            mcp=probe,
+            slot=slot,
+            activate_which=(idx == 0),
+        )
+        w.write({"session_id": f"acp-batch-{idx}"})
+        w.activate()
+        worlds.append(w)
+        procs.append(ensure(w.agent).proc)
+
+    for w in worlds:
+        assert has_live(w.agent) is True
+
+    real_reap = session_proc._reap_proc
+    caller_thread_name = threading.current_thread().name
+    reap_lock = threading.Lock()
+    reap_log: list[tuple[session_proc.Proc, str]] = []
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    first_proc_box: list[session_proc.Proc] = []
+    taken_over_by_caller: list[session_proc.Proc] = []
+
+    def wrapped_reap(agent, proc, *, claimed=False):
+        tname = threading.current_thread().name
+        is_first_bg = False
+        with reap_lock:
+            reap_log.append((proc, tname))
+            if tname == "hermes-agy-unload-reap" and not first_proc_box:
+                first_proc_box.append(proc)
+                is_first_bg = True
+        if is_first_bg:
+            first_entered.set()
+            assert release_first.wait(timeout=5.0), "background reap was not released"
+        real_reap(agent, proc, claimed=claimed)
+        if tname == caller_thread_name:
+            with reap_lock:
+                taken_over_by_caller.append(proc)
+                if len(taken_over_by_caller) == 2:
+                    release_first.set()
+
+    monkeypatch.setattr(session_proc, "_reap_proc", wrapped_reap)
+
+    try:
+        t0 = time.monotonic()
+        session_proc.close_all(defer_active=True)
+        assert time.monotonic() - t0 < 0.2
+        for w in worlds:
+            assert has_live(w.agent) is False
+
+        assert first_entered.wait(timeout=2.0)
+        first_proc = first_proc_box[0]
+        reaped_so_far = [p for p in procs if p.reaped]
+        queued_procs = [p for p in procs if not p.reaped]
+        assert reaped_so_far == [first_proc]
+        assert len(queued_procs) == 2
+        assert first_proc.reap_done.is_set() is False
+        assert all(p.popen.poll() is None for p in procs)
+
+        # Force-close on the caller thread must take over the 2 queued procs while
+        # the background worker is still blocked on the 1st proc (release_first is
+        # only set after both queued procs are reaped by the caller thread), and
+        # must wait for the 1st proc's reap_done before returning.
+        session_proc.close_all(defer_active=False)
+        assert release_first.is_set() is True
+        assert set(taken_over_by_caller) == set(queued_procs)
+        assert len(reap_log) == 3
+        assert {p for p, t in reap_log if t == "hermes-agy-unload-reap"} == {first_proc}
+        assert {p for p, t in reap_log if t == caller_thread_name} == set(queued_procs)
+        for proc in procs:
+            assert proc.reap_done.is_set() is True
+            assert proc.reaped is True
+            assert proc.popen.poll() is not None
+        assert session_proc._DETACHED_PROCS == set()
+        assert session_proc._DETACHED_BY_KEY == {}
+        assert probe.releases == 3
+        assert len(probe.unregisters) == 3
+    finally:
+        release_first.set()
+
+
+def test_force_close_all_fallback_terminates_live_proc_when_reap_done_times_out(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-reap-timeout-fallback")
+    world.write({"session_id": "acp-reap-timeout-fallback"})
+    monkeypatch.setattr(session_proc, "REAP_WAIT_SECONDS", 0.2)
+    proc = ensure(world.agent).proc
+    assert proc.popen.poll() is None
+
+    waited: list[float | None] = []
+
+    class _NeverDoneEvent:
+        def is_set(self) -> bool:
+            return False
+
+        def set(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> bool:
+            waited.append(timeout)
+            return False
+
+    proc.reap_done = _NeverDoneEvent()  # type: ignore[assignment]
+    key = session_proc._map_key(world.agent)
+    with session_proc._GUARD:
+        session_proc._PROCS.pop(key, None)
+        proc.reaped = True
+        session_proc._DETACHED_PROCS.add(proc)
+
+    try:
+        session_proc.close_all(defer_active=False)
+        assert waited
+        assert proc.popen.poll() is not None
+    finally:
+        with session_proc._GUARD:
+            session_proc._DETACHED_PROCS.discard(proc)
+        if proc.child_registered:
+            proc.child_registered = False
+            mcp_attach.release_child_registration(world.agent, unregister_fn=session_proc.unregister_child)
+        if isinstance(proc.attachment, dict):
+            mcp_attach.release_acquired(proc.attachment)
+
+
+def test_close_session_proc_argument_targets_exact_identity_only(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-close-identity")
+    world.write({"session_id": "acp-close-identity-1"})
+    proc_a = ensure(world.agent).proc
+    with session_proc.active_turn(world.agent, proc=proc_a):
+        session_proc.close_all(defer_active=True)
+        world.write({"session_id": "acp-close-identity-2"})
+        proc_b = ensure(world.agent).proc
+        assert proc_b is not proc_a
+        # Identity-scoped close on proc_a must never touch replacement proc_b.
+        close_session(world.agent, proc=proc_a)
+        assert proc_a.reaped is True
+        assert proc_a.popen.poll() is not None
+        assert has_live(world.agent) is True
+        assert session_proc._lookup(world.agent) is proc_b
+        assert proc_b.reaped is False
+        assert proc_b.popen.poll() is None
+    # Key-wide close_session(agent) still force-closes the currently mapped proc_b.
+    close_session(world.agent)
+    assert has_live(world.agent) is False
+    assert proc_b.reaped is True
+    assert proc_b.popen.poll() is not None

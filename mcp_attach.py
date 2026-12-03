@@ -12,6 +12,8 @@ user credentials, so history seeding can scrub every one of them.
 from __future__ import annotations
 
 import sys
+import threading
+import types
 from pathlib import Path
 from typing import Any, Sequence, TypedDict
 
@@ -20,6 +22,7 @@ from agent.transports.delegated_mcp_uds import (
     bridge_path,
     register_child,
     release_listener,
+    unregister_child,
 )
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from hermes_constants import get_hermes_home
@@ -29,11 +32,63 @@ try:
 except ImportError:  # Loaded as a top-level module (tests, flat plugin dir).
     from session_config import ForwardedMcpConfig, load_forwarded_mcp_servers
 
-__all__ = ["Attachment", "attachment", "attachment_secrets", "release_acquired"]
+__all__ = [
+    "Attachment",
+    "attachment",
+    "attachment_secrets",
+    "register_child_registration",
+    "release_acquired",
+    "release_child_registration",
+]
 
 _SOCKET_ENV = "HERMES_DELEGATED_MCP_SOCKET"
 _BOOTSTRAP_ENV = "HERMES_DELEGATED_MCP_BOOTSTRAP"
 _SECRET_NAMES = frozenset({_SOCKET_ENV, _BOOTSTRAP_ENV})
+_CHILD_REG_MODULE = "_hermes_agy_child_registrations"
+
+
+def _child_reg_state() -> types.ModuleType:
+    """Return the process-shared registration coordinator that survives reloads."""
+    state = sys.modules.get(_CHILD_REG_MODULE)
+    if state is None:
+        fresh = types.ModuleType(_CHILD_REG_MODULE)
+        fresh.lock = threading.Lock()  # type: ignore[attr-defined]
+        fresh.counts = {}  # type: ignore[attr-defined]
+        state = sys.modules.setdefault(_CHILD_REG_MODULE, fresh)
+    return state
+
+
+def register_child_registration(agent: Any, *, register_fn: Any = None) -> str:
+    """Register ``agent`` on the UDS bridge and increment its cross-reload count."""
+    fn = register_child if register_fn is None else register_fn
+    state = _child_reg_state()
+    with state.lock:
+        secret = fn(agent)
+        key = id(agent)
+        entry = state.counts.get(key)
+        if entry is not None and entry[0] is agent:
+            state.counts[key] = (agent, entry[1] + 1)
+        else:
+            state.counts[key] = (agent, 1)
+    return secret
+
+
+def release_child_registration(agent: Any, *, unregister_fn: Any = None) -> None:
+    """Decrement ``agent``'s cross-reload count and unregister only at zero."""
+    fn = unregister_child if unregister_fn is None else unregister_fn
+    state = _child_reg_state()
+    with state.lock:
+        key = id(agent)
+        entry = state.counts.get(key)
+        if entry is None or entry[0] is not agent:
+            fn(agent)
+            return
+        remaining = entry[1] - 1
+        if remaining > 0:
+            state.counts[key] = (agent, remaining)
+            return
+        state.counts.pop(key, None)
+        fn(agent)
 
 
 def _discover_root() -> str:
@@ -87,8 +142,10 @@ def attachment(
             listener_acquired=False,
             forwarded=forwarded,
         )
+    registered = False
     try:
-        secret = register_child(agent)
+        secret = register_child_registration(agent)
+        registered = True
         socket_path = str(bridge_path())
         env = [
             _item(_SOCKET_ENV, socket_path),
@@ -102,6 +159,11 @@ def attachment(
             forwarded=forwarded,
         )
     except Exception:
+        if registered:
+            try:
+                release_child_registration(agent, unregister_fn=unregister_child)
+            except Exception:
+                pass
         release_listener()
         raise
 

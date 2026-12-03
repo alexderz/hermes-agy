@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -978,3 +979,1109 @@ def test_j5_tool_turn_projects_cards_transcript_and_accounting(
     binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
     assert binding["session_id"] == "acp-tools"
     assert binding["mcp_fingerprint"] == ""
+
+
+def test_reload_unload_reaps_idle_and_drains_active_turn_cleanly(
+    monkeypatch, tmp_path: Path
+) -> None:
+    shared_home = tmp_path / "shared-home"
+    shared_home.mkdir()
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "bridge.sock"))
+    slot: dict[str, str | None] = {"bin": None}
+
+    idle_world = boot(
+        monkeypatch,
+        tmp_path,
+        name="idle",
+        session_id="sess-idle",
+        home=shared_home,
+        mcp=probe,
+        slot=slot,
+    )
+    idle_world.write({
+        "session_id": "acp-idle",
+        "prompts": [{"updates_before": ["idle-ok"], "stopReason": "end_turn"}],
+    })
+    idle_res = runtime.run_turn(idle_world.agent, user_message="warm", messages=[])
+    assert idle_res["error"] is None
+    idle_proc = session_proc._lookup(idle_world.agent)
+    assert idle_proc is not None
+    assert has_live(idle_world.agent) is True
+
+    active_world = boot(
+        monkeypatch,
+        tmp_path,
+        name="active",
+        session_id="sess-active",
+        home=shared_home,
+        mcp=probe,
+        slot=slot,
+    )
+    active_world.write({
+        "session_id": "acp-active",
+        "prompts": [{
+            "updates_before": ["Hello "],
+            "updates_after": ["Done"],
+            "permission": _permission("read_notes", {"path": "notes.txt"}, 9301),
+            "stopReason": "end_turn",
+        }],
+    })
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_decide(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_active() -> None:
+        try:
+            box["result"] = runtime.run_turn(
+                active_world.agent, user_message="keep going", messages=[]
+            )
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_active)
+    thread.start()
+    assert entered.wait(8)
+    active_proc = session_proc._lookup(active_world.agent)
+    assert active_proc is not None
+    assert has_live(active_world.agent) is True
+
+    # Deferred unload must not block waiting on the active turn.
+    t0 = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 2.0
+
+    # Idle child is detached immediately and reaped asynchronously; active child keeps running.
+    assert has_live(idle_world.agent) is False
+    assert idle_proc.reap_done.wait(timeout=8)
+    assert idle_proc.popen.poll() is not None
+    assert "session/close" in _methods(idle_world.report())
+    assert probe.releases == 1
+    assert probe.unregisters == [idle_world.agent]
+
+    assert thread.is_alive() is True
+    assert has_live(active_world.agent) is True
+    assert active_proc.popen.poll() is None
+    assert active_proc.retire_on_idle is True
+    assert active_proc.stale is False
+
+    # Release the turn: it finishes cleanly, persists its binding, sends session/close, and reaps.
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    result = box["result"]
+    assert result["error"] is None
+    assert result["completed"] is True
+    assert result["final_response"] == "Hello Done"
+
+    binding = active_world.agent.session_db.values[(active_world.agent.session_id, "hermes_agy_acp")]
+    assert binding["session_id"] == "acp-active"
+
+    assert has_live(active_world.agent) is False
+    assert active_proc.popen.poll() is not None
+    assert active_proc.reaped is True
+    assert "session/close" in _methods(active_world.report())
+    assert probe.releases == 2
+    assert probe.unregisters == [idle_world.agent, active_world.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_cancel_reaches_draining_turn_after_deferred_unload(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-drain-cancel")
+    world.write({
+        "session_id": "acp-drain-cancel",
+        "prompts": [{
+            "updates_before": ["partial"],
+            "permission": _permission("read_notes", {"path": "cancel.txt"}, 9302),
+            "stopReason": "end_turn",
+        }],
+    })
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_decide(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_turn_thread() -> None:
+        try:
+            box["result"] = runtime.run_turn(world.agent, user_message="cancel me", messages=[])
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_turn_thread)
+    thread.start()
+    assert entered.wait(8)
+    proc = session_proc._lookup(world.agent)
+    assert proc is not None
+
+    session_proc.close_all(defer_active=True)
+    assert has_live(world.agent) is True
+    assert proc.retire_on_idle is True
+
+    # Cancel still finds the draining proc in _PROCS and cancels it cleanly.
+    world.agent._delegated_interrupt_hooks.request_interrupt()
+    world.wait(
+        lambda item: any(
+            note.get("method") == "session/cancel" for note in item.get("notifications") or []
+        ),
+        timeout=8,
+    )
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["interrupted"] is True
+    assert box["result"]["error"] is None
+    assert has_live(world.agent) is False
+    assert proc.popen.poll() is not None
+    assert proc.reaped is True
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+
+
+def test_deferred_unload_during_startup_does_not_block_or_kill_and_reaps_on_exit(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-startup-unload")
+    world.write({
+        "session_id": "acp-startup-unload",
+        "prompts": [{"updates_before": ["started-ok"], "stopReason": "end_turn"}],
+    })
+    real_init = session_proc._initialize
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_init(proc):
+        entered.set()
+        assert release.wait(8)
+        return real_init(proc)
+
+    monkeypatch.setattr(session_proc, "_initialize", gated_init)
+    box: dict = {}
+
+    def run_turn_thread() -> None:
+        try:
+            box["result"] = runtime.run_turn(world.agent, user_message="booting", messages=[])
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_turn_thread)
+    thread.start()
+    assert entered.wait(8)
+    proc = session_proc._lookup(world.agent)
+    assert proc is not None
+    assert proc.starting is True
+
+    # Must not block on _hold_key or kill startup.
+    t0 = time.monotonic()
+    session_proc.close_all(defer_active=True)
+    assert time.monotonic() - t0 < 2.0
+    assert has_live(world.agent) is True
+    assert proc.popen.poll() is None
+    assert proc.retire_on_idle is True
+    assert proc.stale is False
+
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["error"] is None
+    assert box["result"]["final_response"] == "started-ok"
+    binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert binding["session_id"] == "acp-startup-unload"
+    assert has_live(world.agent) is False
+    assert proc.popen.poll() is not None
+    assert proc.reaped is True
+    assert "session/close" in _methods(world.report())
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_prompt_timeout_after_deferred_unload_reaps_cleanly(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-timeout-unload")
+    world.write({"session_id": "acp-timeout-unload", "hang_on": ["session/prompt"]})
+    monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.5)
+    box: dict = {}
+
+    def run_turn_thread() -> None:
+        try:
+            box["result"] = runtime.run_turn(world.agent, user_message="hang", messages=[])
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_turn_thread)
+    thread.start()
+    world.wait(lambda report: "session/prompt" in _methods(report), timeout=8)
+    proc = session_proc._lookup(world.agent)
+    assert proc is not None
+
+    session_proc.close_all(defer_active=True)
+    assert proc.retire_on_idle is True
+    assert proc.stale is False
+
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["error"] == "agy_prompt_timeout"
+    assert proc.stale is True
+    assert world.agent.session_db.values.get((world.agent.session_id, "hermes_agy_acp")) is None
+    assert "session/close" not in _methods(world.report())
+    assert has_live(world.agent) is False
+    assert proc.popen.poll() is not None
+    assert proc.reaped is True
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._DETACHED_BY_KEY == {}
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_unload_between_ensure_and_prompt_keeps_pin_and_detached_cancel(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-handoff")
+    world.write({
+        "session_id": "acp-handoff",
+        "prompts": [{
+            "updates_before": ["partial"],
+            "permission": _permission("read_notes", {"path": "handoff.txt"}, 9310),
+            "stopReason": "end_turn",
+        }],
+    })
+    real_build = runtime.build_acp_prompt
+    handoff_entered = threading.Event()
+    handoff_release = threading.Event()
+    perm_entered = threading.Event()
+    perm_release = threading.Event()
+
+    def gated_build(user_message):
+        handoff_entered.set()
+        assert handoff_release.wait(8)
+        return real_build(user_message)
+
+    def gated_decide(*_args, **_kwargs):
+        perm_entered.set()
+        assert perm_release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(runtime, "build_acp_prompt", gated_build)
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_turn_a() -> None:
+        try:
+            box["result"] = runtime.run_turn(world.agent, user_message="handoff", messages=[])
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_turn_a)
+    thread.start()
+    assert handoff_entered.wait(8)
+
+    # Turn A is paused strictly between ensure() and prompt().
+    proc_a = session_proc._lookup(world.agent)
+    assert proc_a is not None
+    assert proc_a.active_turns == 1
+
+    # Unload marks proc_a retiring without killing it.
+    session_proc.close_all(defer_active=True)
+    assert proc_a.retire_on_idle is True
+    assert proc_a.stale is False
+    assert proc_a.popen.poll() is None
+
+    # Overlapping ensure() on the same key must detach proc_a (not kill it) and publish proc_b.
+    proc_b = session_proc.ensure(world.agent).proc
+    assert proc_b is not proc_a
+    assert proc_a.popen.poll() is None
+    assert proc_a.reaped is False
+    key = session_proc._map_key(world.agent)
+    assert proc_a in session_proc._DETACHED_PROCS
+    assert proc_a in session_proc._DETACHED_BY_KEY[key]
+    assert session_proc._lookup(world.agent) is proc_b
+
+    # Release Turn A into prompt(): it must still succeed on detached proc_a and receive cancel().
+    handoff_release.set()
+    assert perm_entered.wait(8)
+    world.agent._delegated_interrupt_hooks.request_interrupt()
+    world.wait(
+        lambda item: any(
+            note.get("method") == "session/cancel" for note in item.get("notifications") or []
+        ),
+        timeout=8,
+    )
+    perm_release.set()
+    thread.join(timeout=8)
+
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["interrupted"] is True
+    assert box["result"]["error"] is None
+    assert proc_a.reaped is True
+    assert proc_a.popen.poll() is not None
+    assert proc_a not in session_proc._DETACHED_PROCS
+    assert key not in session_proc._DETACHED_BY_KEY
+    # Replacement proc_b must stay alive and untouched.
+    assert has_live(world.agent) is True
+    assert session_proc._lookup(world.agent) is proc_b
+    assert proc_b.popen.poll() is None
+
+
+def test_unload_during_transcript_flush_and_binding_persistence(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-flush-unload")
+    world.write({
+        "session_id": "acp-flush-unload",
+        "prompts": [{"updates_before": ["flushed-ok"], "stopReason": "end_turn"}],
+    })
+    flushed: list[list] = []
+    seen_during_flush: dict = {}
+
+    def flush_and_unload(messages_out):
+        proc = session_proc._lookup(world.agent)
+        session_proc.close_all(defer_active=True)
+        seen_during_flush["proc"] = proc
+        seen_during_flush["alive_after_unload"] = proc is not None and proc.popen.poll() is None
+        seen_during_flush["retire_on_idle"] = proc.retire_on_idle if proc is not None else False
+        seen_during_flush["stale"] = proc.stale if proc is not None else True
+        flushed.append(list(messages_out))
+        return True
+
+    world.agent._session_db = world.agent.session_db
+    world.agent._flush_messages_to_session_db = flush_and_unload
+
+    result = runtime.run_turn(world.agent, user_message="persist me", messages=[])
+    assert result["error"] is None
+    assert result["completed"] is True
+    assert result["agent_persisted"] is True
+    assert result["final_response"] == "flushed-ok"
+    assert seen_during_flush["alive_after_unload"] is True
+    assert seen_during_flush["retire_on_idle"] is True
+    assert seen_during_flush["stale"] is False
+    assert len(flushed) == 1
+    binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+    assert binding["session_id"] == "acp-flush-unload"
+    proc = seen_during_flush["proc"]
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert has_live(world.agent) is False
+    assert "session/close" in _methods(world.report())
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_ephemeral_turn_during_deferred_unload_reaps_once_and_drops_lock(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="")
+    world.write({
+        "session_id": "acp-ephemeral-unload",
+        "prompts": [{
+            "updates_before": ["ephemeral-ok"],
+            "permission": _permission("read_notes", {"path": "eph.txt"}, 9311),
+            "stopReason": "end_turn",
+        }],
+    })
+    entered = threading.Event()
+    release = threading.Event()
+
+    def gated_decide(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+    box: dict = {}
+
+    def run_ephemeral() -> None:
+        try:
+            box["result"] = runtime.run_turn(world.agent, user_message="one-shot", messages=[])
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=run_ephemeral)
+    thread.start()
+    assert entered.wait(8)
+    key = session_proc._map_key(world.agent)
+    assert key[1].startswith("ephemeral:")
+    proc = session_proc._lookup(world.agent)
+    assert proc is not None
+
+    session_proc.close_all(defer_active=True)
+    assert proc.retire_on_idle is True
+    assert proc.stale is False
+    assert proc.popen.poll() is None
+
+    release.set()
+    thread.join(timeout=8)
+    assert not thread.is_alive()
+    assert box.get("error") is None
+    assert box["result"]["error"] is None
+    assert box["result"]["final_response"] == "ephemeral-ok"
+    assert has_live(world.agent) is False
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert world.mcp.releases == 1
+    assert world.mcp.unregisters == [world.agent]
+    assert key not in session_proc._LOCKS
+    assert session_proc._DETACHED_PROCS == set()
+    assert session_proc._ACTIVE_KEYS == {}
+
+
+def test_full_plugin_manager_force_reload_drains_completes_resumes_and_cancels(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from agent.delegated_runtime import get_delegated_runtime
+    import agent.transports.delegated_mcp_uds as uds_mod
+    from hermes_cli.plugins import PluginManager
+    from providers import get_provider_profile, unregister_provider
+
+    plugin_home = tmp_path / "pm-home"
+    plugins_dir = plugin_home / "plugins"
+    plugins_dir.mkdir(parents=True)
+    repo_root = Path(__file__).resolve().parents[1]
+    (plugins_dir / "hermes-agy").symlink_to(repo_root)
+    empty_bundled = tmp_path / "empty-bundled"
+    empty_bundled.mkdir()
+    (plugin_home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - hermes-agy\n"
+        "  entries:\n"
+        "    hermes-agy:\n"
+        "      granted_capabilities:\n"
+        "        - delegated_runtime\n",
+        encoding="utf-8",
+    )
+
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "pm-bridge.sock"))
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name="pm-world",
+        session_id="sess-pm-reload",
+        home=plugin_home,
+        mcp=probe,
+    )
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    (fake_bin / "agy").symlink_to(world.binary)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("HERMES_HOME", str(plugin_home))
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(empty_bundled))
+    monkeypatch.setattr(uds_mod, "acquire_listener", probe.acquire_listener)
+    monkeypatch.setattr(uds_mod, "release_listener", probe.release_listener)
+    monkeypatch.setattr(uds_mod, "register_child", probe.register_child)
+    monkeypatch.setattr(uds_mod, "unregister_child", probe.unregister_child)
+    monkeypatch.setattr(uds_mod, "bridge_path", probe.bridge_path)
+
+    loaded_session_procs: list = []
+    pm = PluginManager(scope_key=str(plugin_home))
+    try:
+        pm.discover_and_load()
+        assert "hermes-agy" in pm._plugins
+        assert pm._plugins["hermes-agy"].error is None
+        old_spec = get_delegated_runtime("agy_acp_delegated")
+        assert old_spec is not None
+        old_sp = sys.modules[old_spec.run_turn.__module__.rsplit(".", 1)[0] + ".session_proc"]
+        loaded_session_procs.append(old_sp)
+
+        # Phase 1: in-flight turn on old module completes across discover_and_load(force=True)
+        # and the new module resumes its persisted binding on the next turn.
+        world.write({
+            "session_id": "acp-pm-phase1",
+            "prompts": [{
+                "updates_before": ["Old "],
+                "updates_after": ["Finished"],
+                "permission": _permission("read_notes", {"path": "pm1.txt"}, 9320),
+                "stopReason": "end_turn",
+            }],
+        })
+        entered = threading.Event()
+        release = threading.Event()
+
+        def gated_decide_1(*_args, **_kwargs):
+            entered.set()
+            assert release.wait(8)
+            return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+        monkeypatch.setattr(old_sp, "decide", gated_decide_1)
+        box1: dict = {}
+
+        def run_old_turn() -> None:
+            try:
+                box1["result"] = old_spec.run_turn(world.agent, user_message="phase1", messages=[])
+            except Exception as exc:
+                box1["error"] = exc
+
+        t1 = threading.Thread(target=run_old_turn)
+        t1.start()
+        assert entered.wait(8)
+        old_proc = old_sp._lookup(world.agent)
+        assert old_proc is not None
+
+        t0 = time.monotonic()
+        pm.discover_and_load(force=True)
+        assert time.monotonic() - t0 < 4.0
+
+        new_spec = get_delegated_runtime("agy_acp_delegated")
+        assert new_spec is not None
+        assert new_spec.run_turn is not old_spec.run_turn
+        assert get_provider_profile("hermes-agy") is not None
+        new_sp = sys.modules[new_spec.run_turn.__module__.rsplit(".", 1)[0] + ".session_proc"]
+        assert new_sp is not old_sp
+        loaded_session_procs.append(new_sp)
+
+        # Old turn is still running on old module while replacement package is live.
+        assert t1.is_alive() is True
+        assert old_proc.popen.poll() is None
+        assert old_proc.retire_on_idle is True
+        assert old_proc.stale is False
+
+        release.set()
+        t1.join(timeout=8)
+        assert not t1.is_alive()
+        assert box1.get("error") is None
+        assert box1["result"]["error"] is None
+        assert box1["result"]["final_response"] == "Old Finished"
+        assert old_proc.reaped is True
+        assert old_proc.popen.poll() is not None
+        assert old_sp.has_live(world.agent) is False
+        binding = world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")]
+        assert binding["session_id"] == "acp-pm-phase1"
+
+        # Next turn on the reloaded module resumes the persisted binding cleanly;
+        # preload prompt index 1 for Phase 2 on the same warm child.
+        world.write({
+            "session_id": "acp-pm-unused",
+            "prompts": [
+                {"updates_before": ["Resumed on new module"], "stopReason": "end_turn"},
+                {
+                    "updates_before": ["Draining..."],
+                    "permission": _permission("read_notes", {"path": "pm2.txt"}, 9321),
+                    "stopReason": "end_turn",
+                },
+            ],
+        })
+        resumed = new_spec.run_turn(world.agent, user_message="phase2", messages=[])
+        assert resumed["error"] is None
+        assert resumed["final_response"] == "Resumed on new module"
+        assert "session/resume" in _methods(world.report())
+        new_proc = new_sp._lookup(world.agent)
+        assert new_proc is not None
+        assert new_proc.acp_session_id == "acp-pm-phase1"
+
+        # Phase 2: force-reload while a turn is active on new_sp, then cancel that draining turn
+        # after a third replacement package is already loaded.
+        entered2 = threading.Event()
+        release2 = threading.Event()
+
+        def gated_decide_2(*_args, **_kwargs):
+            entered2.set()
+            assert release2.wait(8)
+            return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+        monkeypatch.setattr(new_sp, "decide", gated_decide_2)
+        box2: dict = {}
+
+        def run_cancel_turn() -> None:
+            try:
+                box2["result"] = new_spec.run_turn(world.agent, user_message="cancel-me", messages=[])
+            except Exception as exc:
+                box2["error"] = exc
+
+        t2 = threading.Thread(target=run_cancel_turn)
+        t2.start()
+        assert entered2.wait(8)
+
+        pm.discover_and_load(force=True)
+        third_spec = get_delegated_runtime("agy_acp_delegated")
+        assert third_spec is not None
+        assert third_spec.run_turn is not new_spec.run_turn
+        third_sp = sys.modules[third_spec.run_turn.__module__.rsplit(".", 1)[0] + ".session_proc"]
+        loaded_session_procs.append(third_sp)
+
+        # Interrupt still reaches the draining turn on new_sp.
+        world.agent._delegated_interrupt_hooks.request_interrupt()
+        world.wait(
+            lambda item: any(
+                note.get("method") == "session/cancel" for note in item.get("notifications") or []
+            ),
+            timeout=8,
+        )
+        release2.set()
+        t2.join(timeout=8)
+        assert not t2.is_alive()
+        assert box2.get("error") is None
+        assert box2["result"]["interrupted"] is True
+        assert box2["result"]["error"] is None
+        assert new_proc.reaped is True
+        assert new_proc.popen.poll() is not None
+        assert new_sp.has_live(world.agent) is False
+    finally:
+        try:
+            pm.unload()
+        except Exception:
+            pass
+        for sp_mod in loaded_session_procs:
+            try:
+                sp_mod.close_all()
+            except Exception:
+                pass
+        unregister_provider("hermes-agy")
+
+
+def _bootstrap_secret_of(proc: Any) -> str:
+    att = getattr(proc, "attachment", None)
+    assert isinstance(att, dict)
+    for item in att.get("entry", {}).get("env") or []:
+        if item.get("name") == "HERMES_DELEGATED_MCP_BOOTSTRAP":
+            return str(item["value"])
+    raise AssertionError("bootstrap secret missing")
+
+
+def test_cross_reload_plugin_manager_preserves_real_uds_bootstrap_across_generations(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from agent.delegated_runtime import get_delegated_runtime
+    import agent.transports.delegated_mcp_uds as uds_mod
+    from hermes_cli.plugins import PluginManager
+    from providers import unregister_provider
+
+    plugin_home = tmp_path / "pm-uds-home"
+    plugins_dir = plugin_home / "plugins"
+    plugins_dir.mkdir(parents=True)
+    repo_root = Path(__file__).resolve().parents[1]
+    (plugins_dir / "hermes-agy").symlink_to(repo_root)
+    empty_bundled = tmp_path / "empty-bundled-uds"
+    empty_bundled.mkdir()
+    (plugin_home / "config.yaml").write_text(
+        "plugins:\n"
+        "  enabled:\n"
+        "    - hermes-agy\n"
+        "  entries:\n"
+        "    hermes-agy:\n"
+        "      granted_capabilities:\n"
+        "        - delegated_runtime\n",
+        encoding="utf-8",
+    )
+
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name="pm-uds-world",
+        session_id="sess-pm-uds",
+        home=plugin_home,
+    )
+    fake_bin = tmp_path / "fake-bin-uds"
+    fake_bin.mkdir()
+    (fake_bin / "agy").symlink_to(world.binary)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("HERMES_HOME", str(plugin_home))
+    monkeypatch.setenv("HERMES_BUNDLED_PLUGINS", str(empty_bundled))
+    # Keep REAL uds_mod.register_child / unregister_child / _match_bootstrap!
+    monkeypatch.setattr(uds_mod, "acquire_listener", lambda: True)
+    monkeypatch.setattr(uds_mod, "release_listener", lambda: None)
+    monkeypatch.setattr(uds_mod, "bridge_path", lambda: str(tmp_path / "pm-uds.sock"))
+
+    loaded_session_procs: list = []
+    pm = PluginManager(scope_key=str(plugin_home))
+    entered = threading.Event()
+    release = threading.Event()
+    try:
+        pm.discover_and_load()
+        old_spec = get_delegated_runtime("agy_acp_delegated")
+        assert old_spec is not None
+        old_sp = sys.modules[old_spec.run_turn.__module__.rsplit(".", 1)[0] + ".session_proc"]
+        loaded_session_procs.append(old_sp)
+
+        world.write({
+            "session_id": "acp-pm-uds-old",
+            "prompts": [{
+                "updates_before": ["old-gen"],
+                "permission": _permission("read_notes", {"path": "uds.txt"}, 9410),
+                "stopReason": "end_turn",
+            }],
+        })
+
+        def gated_decide(*_args, **_kwargs):
+            entered.set()
+            assert release.wait(8)
+            return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+        monkeypatch.setattr(old_sp, "decide", gated_decide)
+        box: dict = {}
+
+        def run_old_turn() -> None:
+            try:
+                box["result"] = old_spec.run_turn(world.agent, user_message="old", messages=[])
+            except Exception as exc:
+                box["error"] = exc
+
+        t_old = threading.Thread(target=run_old_turn)
+        t_old.start()
+        assert entered.wait(8)
+        old_proc = old_sp._lookup(world.agent)
+        assert old_proc is not None
+        old_secret = _bootstrap_secret_of(old_proc)
+        assert uds_mod._match_bootstrap(old_secret) is world.agent
+
+        # Reload plugin while old_proc is still draining on old_sp.
+        pm.discover_and_load(force=True)
+        new_spec = get_delegated_runtime("agy_acp_delegated")
+        assert new_spec is not None
+        new_sp = sys.modules[new_spec.run_turn.__module__.rsplit(".", 1)[0] + ".session_proc"]
+        assert new_sp is not old_sp
+        loaded_session_procs.append(new_sp)
+
+        # New module starts replacement Q for the SAME agent before old_proc reaps.
+        world.write({"session_id": "acp-pm-uds-new"})
+        new_proc = new_sp.ensure(world.agent).proc
+        new_secret = _bootstrap_secret_of(new_proc)
+        assert new_secret != old_secret
+        assert uds_mod._match_bootstrap(new_secret) is world.agent
+
+        # Old module finishes and reaps P: Q's real UDS bootstrap must stay valid!
+        release.set()
+        t_old.join(timeout=8)
+        assert not t_old.is_alive()
+        assert box.get("error") is None
+        assert box["result"]["error"] is None
+        assert old_proc.reaped is True
+        assert old_proc.popen.poll() is not None
+        assert uds_mod._match_bootstrap(new_secret) is world.agent
+
+        # Reaping Q on new_sp removes all rows for world.agent cleanly.
+        new_sp.close_all()
+        assert new_proc.reaped is True
+        assert new_proc.popen.poll() is not None
+        with uds_mod._state:
+            left = [row for row in uds_mod._children if row[2] is world.agent]
+        assert left == []
+        assert uds_mod._match_bootstrap(new_secret) is None
+    finally:
+        release.set()
+        try:
+            pm.unload()
+        except Exception:
+            pass
+        for sp_mod in loaded_session_procs:
+            try:
+                sp_mod.close_all()
+            except Exception:
+                pass
+        uds_mod.unregister_child(world.agent)
+        unregister_provider("hermes-agy")
+
+
+def test_ephemeral_turn_finalizer_only_reaps_its_own_proc_leaving_replacement_alive(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "eph-overlap-home"
+    work = tmp_path / "eph-overlap-work"
+    slot: dict[str, str | None] = {"bin": None}
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "eph-overlap.sock"))
+    world_a = boot(
+        monkeypatch,
+        tmp_path,
+        name="eph-a",
+        session_id="sess-ephemeral-overlap",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=probe,
+    )
+    world_b = boot(
+        monkeypatch,
+        tmp_path,
+        name="eph-b",
+        session_id="sess-ephemeral-overlap",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=probe,
+        store=world_a.agent.session_db,
+        activate_which=False,
+    )
+    ephemeral_agent = world_a.agent
+    ephemeral_agent._oneshot_session = True
+    replacement_agent = world_b.agent
+
+    world_a.write({
+        "session_id": "acp-eph-p",
+        "prompts": [{"updates_before": ["ephemeral-a"], "stopReason": "end_turn"}],
+    })
+    world_b.write({
+        "session_id": "acp-eph-q",
+        "prompts": [{
+            "updates_before": ["replacement-b"],
+            "permission": _permission("read_notes", {"path": "rep.txt"}, 9420),
+            "stopReason": "end_turn",
+        }],
+    })
+    real_prompt = runtime.prompt
+    at_handoff = threading.Event()
+    resume_a = threading.Event()
+    b_in_prompt = threading.Event()
+    release_b = threading.Event()
+    box: dict = {}
+
+    def gated_prompt(agent, proc, blocks, *, timeout=None):
+        if agent is ephemeral_agent and "proc_p" not in box:
+            box["proc_p"] = proc
+            at_handoff.set()
+            assert resume_a.wait(8)
+        return real_prompt(agent, proc, blocks, timeout=timeout)
+
+    def gated_decide(*_args, **_kwargs):
+        b_in_prompt.set()
+        assert release_b.wait(8)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(runtime, "prompt", gated_prompt)
+    monkeypatch.setattr(session_proc, "decide", gated_decide)
+
+    def run_ephemeral_a() -> None:
+        try:
+            box["res_a"] = runtime.run_turn(ephemeral_agent, user_message="eph", messages=[])
+        except Exception as exc:
+            box["err_a"] = exc
+
+    def run_replacement_b() -> None:
+        try:
+            box["res_b"] = runtime.run_turn(replacement_agent, user_message="rep", messages=[])
+        except Exception as exc:
+            box["err_b"] = exc
+
+    try:
+        world_a.activate()
+        t_a = threading.Thread(target=run_ephemeral_a)
+        t_a.start()
+        assert at_handoff.wait(8)
+        proc_p = box["proc_p"]
+
+        # Deferred unload marks P retiring while ephemeral turn A is paused before prompt().
+        session_proc.close_all(defer_active=True)
+        assert proc_p.retire_on_idle is True
+        assert proc_p.popen.poll() is None
+
+        # Same-key replacement turn B detaches P, publishes Q, and holds an active prompt on Q.
+        world_b.activate()
+        t_b = threading.Thread(target=run_replacement_b)
+        t_b.start()
+        assert b_in_prompt.wait(8)
+        proc_q = session_proc._lookup(replacement_agent)
+        assert proc_q is not None
+        assert proc_q is not proc_p
+        assert proc_q.active_turns >= 1
+
+        # Ephemeral turn A finishes and runs its outer finally: P is reaped, Q stays alive!
+        resume_a.set()
+        t_a.join(timeout=8)
+        assert not t_a.is_alive()
+        assert box.get("err_a") is None
+        assert box["res_a"]["error"] is None
+        assert box["res_a"]["final_response"] == "ephemeral-a"
+        assert proc_p.reaped is True
+        assert proc_p.popen.poll() is not None
+        assert session_proc._lookup(replacement_agent) is proc_q
+        assert proc_q.reaped is False
+        assert proc_q.popen.poll() is None
+        assert proc_q.active_turns >= 1
+
+        # Replacement turn B completes normally on Q, and Q remains live and mapped.
+        release_b.set()
+        t_b.join(timeout=8)
+        assert not t_b.is_alive()
+        assert box.get("err_b") is None
+        assert box["res_b"]["error"] is None
+        assert box["res_b"]["final_response"] == "replacement-b"
+        assert has_live(replacement_agent) is True
+        assert session_proc._lookup(replacement_agent) is proc_q
+        assert proc_q.popen.poll() is None
+    finally:
+        resume_a.set()
+        release_b.set()
+        session_proc.close_all()
+
+
+def test_ephemeral_failed_reuse_reaps_child_and_releases_mcp_unmocked(
+    monkeypatch, tmp_path: Path
+) -> None:
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "eph-reuse-fail.sock"))
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name="eph-reuse-fail",
+        session_id="sess-eph-reuse-fail",
+        mcp=probe,
+    )
+    world.write({
+        "session_id": "acp-eph-reuse-fail",
+        "errors": {
+            "session/set_model": {"code": -32000, "message": "not logged in"},
+        },
+        "prompts": [{"updates_before": ["first-ok"], "stopReason": "end_turn"}],
+    })
+    assert runtime.close_proc is runtime._DEFAULT_CLOSE_PROC
+    set_surface_fn(lambda: "local")
+    first = runtime.run_turn(world.agent, user_message="hi", messages=[])
+    assert first["error"] is None
+    assert first["final_response"] == "first-ok"
+    assert world.spawns() == 1
+    assert has_live(world.agent) is True
+    proc_p = session_proc._lookup(world.agent)
+    assert proc_p is not None
+    assert proc_p.popen.poll() is None
+    assert probe.acquires == 1
+    assert probe.releases == 0
+    assert probe.registers == [world.agent]
+    assert probe.unregisters == []
+
+    # Ephemeral follow-up reuses P and fails during session/set_model before ensure() returns.
+    world.agent.platform = "cron"
+    world.agent.model = "claude-opus-4-6"
+    second = runtime.run_turn(world.agent, user_message="second", messages=[])
+    assert second["error"] == "auth_required"
+    assert world.spawns() == 1
+    assert has_live(world.agent) is False
+    assert session_proc._lookup(world.agent) is None
+    assert proc_p.reaped is True
+    assert proc_p.reap_done.is_set() is True
+    assert proc_p.popen.poll() is not None
+    assert probe.releases == 1
+    assert probe.unregisters == [world.agent]
+    assert getattr(world.agent, "_delegated_interrupt_hooks", None) is None
+
+
+def test_ephemeral_failed_reuse_does_not_kill_concurrent_replacement(
+    monkeypatch, tmp_path: Path
+) -> None:
+    home = tmp_path / "eph-fail-rep-home"
+    work = tmp_path / "eph-fail-rep-work"
+    slot: dict[str, str | None] = {"bin": None}
+    probe = McpProbe(acquire=True, bridge=str(tmp_path / "eph-fail-rep.sock"))
+    world_a = boot(
+        monkeypatch,
+        tmp_path,
+        name="eph-fail-a",
+        session_id="sess-eph-fail-rep",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=probe,
+    )
+    world_b = boot(
+        monkeypatch,
+        tmp_path,
+        name="eph-fail-b",
+        session_id="sess-eph-fail-rep",
+        home=home,
+        work=work,
+        slot=slot,
+        mcp=probe,
+        store=world_a.agent.session_db,
+        activate_which=False,
+    )
+    world_a.write({
+        "session_id": "acp-eph-fail-p",
+        "errors": {
+            "session/set_model": {"code": -32000, "message": "not logged in"},
+        },
+        "prompts": [{"updates_before": ["p-ok"], "stopReason": "end_turn"}],
+    })
+    world_b.write({
+        "session_id": "acp-eph-fail-q",
+        "prompts": [{"updates_before": ["q-ok"], "stopReason": "end_turn"}],
+    })
+    assert runtime.close_proc is runtime._DEFAULT_CLOSE_PROC
+    world_a.activate()
+    proc_p = session_proc.ensure(world_a.agent).proc
+    assert proc_p.popen.poll() is None
+    assert probe.acquires == 1
+    assert probe.releases == 0
+
+    world_a.agent._oneshot_session = True
+    world_a.agent.model = "claude-opus-4-6"
+
+    real_failure = runtime._failure
+    in_failure = threading.Event()
+    resume_a = threading.Event()
+    box: dict = {}
+
+    def gated_failure(exc, messages, agent=None):
+        if agent is world_a.agent:
+            in_failure.set()
+            assert resume_a.wait(8)
+        return real_failure(exc, messages, agent=agent)
+
+    monkeypatch.setattr(runtime, "_failure", gated_failure)
+
+    def run_ephemeral_a() -> None:
+        try:
+            box["res_a"] = runtime.run_turn(world_a.agent, user_message="fail", messages=[])
+        except Exception as exc:
+            box["err_a"] = exc
+
+    try:
+        t_a = threading.Thread(target=run_ephemeral_a)
+        t_a.start()
+        assert in_failure.wait(8)
+        assert proc_p.active_turns == 1
+        assert proc_p.reaped is False
+
+        # Deferred unload retires P while A is still inside its active_turn frame;
+        # replacement turn B detaches P and publishes Q on the same key.
+        session_proc.close_all(defer_active=True)
+        assert proc_p.retire_on_idle is True
+        assert proc_p.popen.poll() is None
+
+        world_b.activate()
+        res_b = runtime.run_turn(world_b.agent, user_message="rep", messages=[])
+        assert res_b["error"] is None
+        assert res_b["final_response"] == "q-ok"
+        proc_q = session_proc._lookup(world_b.agent)
+        assert proc_q is not None
+        assert proc_q is not proc_p
+        assert proc_q.popen.poll() is None
+
+        # A finishes exiting its ephemeral turn: P is reaped, Q stays alive and mapped.
+        resume_a.set()
+        t_a.join(timeout=8)
+        assert not t_a.is_alive()
+        assert box.get("err_a") is None
+        assert box["res_a"]["error"] == "auth_required"
+        assert proc_p.reaped is True
+        assert proc_p.reap_done.is_set() is True
+        assert proc_p.popen.poll() is not None
+        assert probe.releases == 1
+        assert probe.unregisters == [world_a.agent]
+        assert has_live(world_b.agent) is True
+        assert session_proc._lookup(world_b.agent) is proc_q
+        assert proc_q.reaped is False
+        assert proc_q.popen.poll() is None
+    finally:
+        resume_a.set()
+        session_proc.close_all()

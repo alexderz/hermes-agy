@@ -164,7 +164,7 @@ def register(ctx: Any) -> None:
 
 def _unload() -> None:
     global _PROFILE
-    close_all()
+    close_all(defer_active=True)
     set_surface_fn(None)
     profile = _PROFILE
     _PROFILE = None

@@ -373,3 +373,43 @@ def test_include_forwarded_mcp_opt_in_reads_config_servers(monkeypatch, tmp_path
     assert att["mcp_fingerprint"] != ""
     assert att["forwarded_secrets"] == ("docs-token-value",)
 
+
+def test_bridge_path_failure_rolls_back_child_registration_refcount(monkeypatch) -> None:
+    unregisters: list[object] = []
+    agent = object()
+    fail_bridge = False
+
+    def _bridge():
+        if fail_bridge:
+            raise RuntimeError("bridge boom")
+        return "/tmp/b.sock"
+
+    _install(
+        monkeypatch,
+        acquire=lambda: True,
+        register=lambda _agent: "secret",
+        bridge=_bridge,
+        release=lambda: None,
+    )
+    monkeypatch.setattr(mcp_attach, "unregister_child", lambda a: unregisters.append(a))
+
+    # First attach fails at bridge_path: refcount goes 1 -> 0 and unregisters.
+    fail_bridge = True
+    with pytest.raises(RuntimeError, match="bridge boom"):
+        attachment(agent, hermes_root="/opt/hermes")
+    assert unregisters == [agent]
+
+    # When an active attachment already exists, a second failed attach rolls
+    # refcount back 2 -> 1 WITHOUT unregistering the first attachment.
+    unregisters.clear()
+    fail_bridge = False
+    first = attachment(agent, hermes_root="/opt/hermes")
+    assert first["listener_acquired"] is True
+    fail_bridge = True
+    with pytest.raises(RuntimeError, match="bridge boom"):
+        attachment(agent, hermes_root="/opt/hermes")
+    assert unregisters == []
+
+    mcp_attach.release_child_registration(agent)
+    assert unregisters == [agent]
+

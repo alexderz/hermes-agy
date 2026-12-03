@@ -67,6 +67,7 @@ try:
     from .session_proc import (
         PROMPT_TIMEOUT,
         TransportSignal,
+        active_turn,
         cancel,
         clear_binding,
         close_session as close_proc,
@@ -79,6 +80,7 @@ except ImportError:
     from session_proc import (
         PROMPT_TIMEOUT,
         TransportSignal,
+        active_turn,
         cancel,
         clear_binding,
         close_session as close_proc,
@@ -113,6 +115,7 @@ __all__ = ["close_session", "compact_session", "requeued_steers", "run_turn"]
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_CLOSE_PROC = close_proc
 _STEER_LIMIT = 32
 requeued_steers: list[str] = []
 
@@ -158,34 +161,42 @@ def run_turn(
         request_interrupt=lambda: cancel(agent),
         request_steer=_requeue_steer,
     )
+    turn_proc: Any = None
     try:
-        model = getattr(agent, "model", None)
-        ensured = ensure(agent, model=model)
-        plain, blocks = build_acp_prompt(user_message)
-        if ensured.is_new_session:
-            secrets = attachment_secrets(ensured.proc.attachment or {})
-            seed = seed_turn(plain, list(copied), extra_secrets=secrets)
-            if seed:
-                blocks = apply_history_seed(blocks, seed)
-        outcome = prompt(agent, ensured.proc, blocks, timeout=PROMPT_TIMEOUT)
-        live = messages if isinstance(messages, list) else copied
-        return _success(
-            live,
-            outcome,
-            agent,
-            proc=ensured.proc,
-            original_user_message=original_user_message or user_message,
-            should_review_memory=should_review_memory,
-            turn_id=turn_id,
-        )
-    except Exception as exc:
-        return _failure(exc, copied, agent=agent)
+        with active_turn(agent, close_on_exit=ephemeral):
+            try:
+                model = getattr(agent, "model", None)
+                ensured = ensure(agent, model=model)
+                turn_proc = ensured.proc
+                plain, blocks = build_acp_prompt(user_message)
+                if ensured.is_new_session:
+                    secrets = attachment_secrets(ensured.proc.attachment or {})
+                    seed = seed_turn(plain, list(copied), extra_secrets=secrets)
+                    if seed:
+                        blocks = apply_history_seed(blocks, seed)
+                outcome = prompt(agent, ensured.proc, blocks, timeout=PROMPT_TIMEOUT)
+                live = messages if isinstance(messages, list) else copied
+                return _success(
+                    live,
+                    outcome,
+                    agent,
+                    proc=ensured.proc,
+                    original_user_message=original_user_message or user_message,
+                    should_review_memory=should_review_memory,
+                    turn_id=turn_id,
+                )
+            except Exception as exc:
+                return _failure(exc, copied, agent=agent)
     finally:
         dispose()
         if ephemeral:
             # Teardown must not replace the turn's result or error.
             with suppress(Exception):
-                close_proc(agent)
+                if close_proc is _DEFAULT_CLOSE_PROC:
+                    if turn_proc is not None:
+                        close_proc(agent, proc=turn_proc)
+                else:
+                    close_proc(agent)
 
 
 def close_session(agent: Any) -> None:
