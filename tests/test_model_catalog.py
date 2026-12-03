@@ -15,11 +15,15 @@ import model_catalog
 from errors import AgyNotFoundError
 from model_catalog import (
     CatalogRow,
+    DEFAULT_THOUGHT_LEVEL,
+    EFFORT_ORDER,
     agy_account_status,
     child_env,
     fetch_picker_models,
     list_models,
     parse_models,
+    summarize_families,
+    supported_reasoning_efforts,
 )
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -148,23 +152,43 @@ def test_account_status_is_path_presence_only(monkeypatch) -> None:
     assert "fetch_picker_models" in model_catalog.__all__
 
 
-def test_fetch_picker_models_returns_ids_or_none(monkeypatch) -> None:
+def test_fetch_picker_models_deduplicates_families_and_caches_efforts(monkeypatch) -> None:
+    monkeypatch.setattr(model_catalog, "_FAMILY_EFFORTS_CACHE", None)
+    assert supported_reasoning_efforts("gemini-4-neon") is None
+    assert DEFAULT_THOUGHT_LEVEL == "high"
+    assert EFFORT_ORDER == ("low", "medium", "high", "xhigh")
+
     timeouts: list[float] = []
 
     def rows(**kwargs):
         timeouts.append(kwargs["timeout"])
         return [
-            CatalogRow("gemini-high", "Gemini High", "gemini", "high"),
-            CatalogRow("orchestrator", "Orchestrator", "orchestrator", None),
+            CatalogRow("gemini-4-neon-high", "Gemini 4 Neon (High)", "gemini-4-neon", "high"),
+            CatalogRow("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "gemini-4-neon", "xhigh"),
+            CatalogRow("gemini-4-neon-low", "Gemini 4 Neon (Low)", "gemini-4-neon", "low"),
+            CatalogRow("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", "claude-sonnet-5-5", "low"),
+            CatalogRow("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", "claude-sonnet-5-5", "high"),
+            CatalogRow("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", "claude-sonnet-5-5", "medium"),
+            CatalogRow("gemini-pro-orchestrator", "Orchestrator", "gemini-pro-orchestrator", None),
         ]
 
     monkeypatch.setattr(model_catalog, "list_models", rows)
-    assert fetch_picker_models(True) == ["gemini-high", "orchestrator"]
-    assert fetch_picker_models(False) == ["gemini-high", "orchestrator"]
+    expected = ["gemini-4-neon", "claude-sonnet-5-5", "gemini-pro-orchestrator"]
+    assert fetch_picker_models(True) == expected
+    assert fetch_picker_models(False) == expected
     assert timeouts == [15.0, 15.0]
+    assert supported_reasoning_efforts("gemini-4-neon") == ("low", "high", "xhigh")
+    assert supported_reasoning_efforts("gemini-4-neon-low") == ("low", "high", "xhigh")
+    assert supported_reasoning_efforts("Gemini-4-Neon-High") == ("low", "high", "xhigh")
+    assert supported_reasoning_efforts("claude-sonnet-5-5") == ("low", "medium", "high")
+    assert supported_reasoning_efforts("gemini-pro-orchestrator") == ()
+    assert supported_reasoning_efforts("unknown-model") is None
+    assert supported_reasoning_efforts("") is None
 
     monkeypatch.setattr(model_catalog, "list_models", lambda **_kwargs: (_ for _ in ()).throw(AgyNotFoundError()))
     assert fetch_picker_models(False) is None
+    # Failed refreshes do not wipe an already warmed effort cache.
+    assert supported_reasoning_efforts("claude-sonnet-5-5") == ("low", "medium", "high")
     monkeypatch.setattr(
         model_catalog,
         "list_models",
@@ -179,3 +203,42 @@ def test_fetch_picker_models_returns_ids_or_none(monkeypatch) -> None:
         lambda **_kwargs: (_ for _ in ()).throw(OSError("listing failed")),
     )
     assert fetch_picker_models(False) is None
+
+
+def test_summarize_families_preserves_order_and_canonical_effort_order() -> None:
+    families, efforts = summarize_families(
+        [
+            CatalogRow("m1-xhigh", "M1 X", "m1", "xhigh"),
+            CatalogRow("m1-low", "M1 L", "m1", "low"),
+            CatalogRow("m1-high", "M1 H", "m1", "high"),
+            CatalogRow("m1-medium", "M1 M", "m1", "medium"),
+            CatalogRow("m2", "M2", "m2", None),
+        ]
+    )
+    assert families == ["m1", "m2"]
+    assert efforts == {
+        "m1": ("low", "medium", "high", "xhigh"),
+        "m2": (),
+    }
+
+
+def test_supported_reasoning_efforts_matches_mixed_case_catalog_keys(monkeypatch) -> None:
+    monkeypatch.setattr(model_catalog, "_FAMILY_EFFORTS_CACHE", None)
+    monkeypatch.setattr(
+        model_catalog,
+        "list_models",
+        lambda **_kwargs: [
+            CatalogRow("Gemini-X-High", "Gemini X High", "Gemini-X", "high"),
+            CatalogRow("gemini-x-low", "Gemini X Low", "gemini-x", "low"),
+            CatalogRow("Orch-Alpha", "Orch Alpha", "Orch-Alpha", None),
+        ],
+    )
+    assert fetch_picker_models() == ["Gemini-X", "Orch-Alpha"]
+    assert supported_reasoning_efforts("gemini-x") == ("low", "high")
+    assert supported_reasoning_efforts("GEMINI-X") == ("low", "high")
+    assert supported_reasoning_efforts("GEMINI-X-HIGH") == ("low", "high")
+    assert supported_reasoning_efforts("orch-alpha") == ()
+
+    # Direct cache update also unions efforts across casefold collisions.
+    model_catalog._update_family_efforts_cache({"Foo": ("high",), "foo": ("low",)})
+    assert supported_reasoning_efforts("FOO") == ("low", "high")

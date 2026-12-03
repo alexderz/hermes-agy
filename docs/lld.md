@@ -147,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.3"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.4"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -155,7 +155,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/resume` then `session/load` use `{sessionId, cwd, mcpServers}`. Fresh `session/new` only after both fail. Trial 2 resume succeeded and did not need load.
 
-`session/set_model` `{sessionId, modelId}` success is `{}`. On a JSON-RPC error while the process is alive, `session/set_config_option` sets `model` to the family and `thought_level` to `low|medium|high|xhigh` when the catalog id had a suffix.
+`session/set_model` `{sessionId, modelId}` success is `{}`. For bare base model ids from the deduplicated picker, the process owner resolves Hermes's `reasoning_config` effort (clamped to the model's offered thought levels, defaulting to `high` when unset, or omitted when the model offers no thought levels) and sends the matching `availableModels` variant id (e.g. `<family>-<effort>`) when advertised by `session/new`/`session/resume`/`session/load`; legacy suffixed model ids remain supported. On a JSON-RPC error while the process is alive, `session/set_config_option` sets `model` to the family and `thought_level` to the resolved effort when applicable.
 
 `session/prompt` accepts a string, wrapped as one text block, or a list of ACP blocks (`text`, `image`, `resource`, `resource_link`). Result `{stopReason, usage}` with `inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`, `totalTokens`. Observed stop reasons: `end_turn`, `cancelled`. Message chunks are forwarded to `stream_delta_callback` and to a distinct `stream_callback`. Thought chunks are forwarded to `reasoning_callback` and are left out of `final_response`.
 
@@ -438,7 +438,7 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.3"
+version: "0.2.4"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"
@@ -452,7 +452,7 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.3"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.4"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

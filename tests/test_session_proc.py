@@ -1555,7 +1555,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.3"
+    assert session_proc._CLIENT_VERSION == "0.2.4"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -1613,3 +1613,207 @@ def test_binding_helpers_need_a_persisted_session() -> None:
     assert session_proc.persist_binding(blank, proc) is False
     assert session_proc.clear_binding(blank) is False
     assert blank.session_db.calls == []
+
+
+def _sample_session_models() -> dict:
+    return {
+        "availableModels": [
+            {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+            {"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+            {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+            {"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+            {"modelId": "claude-sonnet-5-5-low", "name": "Claude Sonnet 5.5 (Low)"},
+            {"modelId": "claude-sonnet-5-5-medium", "name": "Claude Sonnet 5.5 (Medium)"},
+            {"modelId": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5 (High)"},
+            {"modelId": "gemini-pro-orchestrator", "name": "Orchestrator"},
+        ]
+    }
+
+
+def _set_model_ids(report: dict) -> list[str]:
+    return [
+        str((item.get("params") or {}).get("modelId") or "")
+        for item in report.get("methods") or []
+        if item.get("method") == "session/set_model"
+    ]
+
+
+def test_bare_model_defaults_to_high_and_clamps_per_family(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-bare", model="gemini-4-neon")
+    world.write({"session_id": "acp-bare", "session_models": _sample_session_models()})
+    proc = ensure(world.agent).proc
+    assert _set_model_ids(world.report()) == ["gemini-4-neon-high"]
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level == "high"
+
+    # Explicit xhigh on Neon uses gemini-4-neon-xhigh in one RPC.
+    setattr(world.agent, "reasoning_config", {"effort": "xhigh"})
+    ensure(world.agent)
+    assert _set_model_ids(world.report()) == ["gemini-4-neon-high", "gemini-4-neon-xhigh"]
+    assert proc.applied_thought_level == "xhigh"
+
+    # Switching to Claude while xhigh is still set clamps to high (never sends xhigh).
+    world.agent.model = "claude-sonnet-5-5"
+    ensure(world.agent)
+    assert _set_model_ids(world.report())[-1] == "claude-sonnet-5-5-high"
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level == "high"
+
+    # Disabling reasoning selects lowest supported level.
+    setattr(world.agent, "reasoning_config", {"enabled": False})
+    ensure(world.agent)
+    assert _set_model_ids(world.report())[-1] == "claude-sonnet-5-5-low"
+    assert proc.applied_thought_level == "low"
+
+    # Unsuffixed orchestrator sends bare id and no thought_level even when effort is set.
+    setattr(world.agent, "reasoning_config", {"effort": "xhigh"})
+    world.agent.model = "gemini-pro-orchestrator"
+    ensure(world.agent)
+    assert _set_model_ids(world.report())[-1] == "gemini-pro-orchestrator"
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level is None
+
+
+def test_legacy_suffixed_model_preserves_suffix_unless_overridden(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-legacy", model="gemini-4-neon-low")
+    world.write({"session_id": "acp-legacy", "session_models": _sample_session_models()})
+    proc = ensure(world.agent).proc
+    assert _set_model_ids(world.report()) == ["gemini-4-neon-low"]
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level is None
+
+    setattr(world.agent, "reasoning_config", {"effort": "medium"})
+    ensure(world.agent)
+    assert _set_model_ids(world.report()) == ["gemini-4-neon-low", "gemini-4-neon-medium"]
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level == "medium"
+
+
+def test_bare_model_without_session_models_sets_default_high_thought_level(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-bare-nomodels", model="gemini-3-pro")
+    world.write({"session_id": "acp-bare-nomodels"})
+    proc = ensure(world.agent).proc
+    assert _set_model_ids(world.report()) == ["gemini-3-pro"]
+    assert _config_options(world.report()) == [("thought_level", "high"), ("mode", "default")]
+    assert proc.applied_thought_level == "high"
+
+    # Repeated turn with unchanged bare model/effort does not spam thought_level.
+    ensure(world.agent)
+    assert _config_options(world.report()) == [("thought_level", "high"), ("mode", "default")]
+
+    # Changing reasoning effort updates thought_level on the warm child.
+    setattr(world.agent, "reasoning_config", {"effort": "low"})
+    ensure(world.agent)
+    assert _config_options(world.report()) == [
+        ("thought_level", "high"),
+        ("mode", "default"),
+        ("thought_level", "low"),
+    ]
+    assert proc.applied_thought_level == "low"
+
+
+def test_set_model_fallback_applies_default_high_and_omits_orchestrator_thought_level(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-fb-bare", model="gemini-4-neon")
+    world.write({
+        "session_id": "acp-fb-bare",
+        "session_models": _sample_session_models(),
+        "errors": {"session/set_model": {"code": -32601, "message": "unsupported"}},
+    })
+    proc = ensure(world.agent).proc
+    assert _config_options(world.report()) == [
+        ("model", "gemini-4-neon"),
+        ("thought_level", "high"),
+        ("mode", "default"),
+    ]
+    assert proc.applied_thought_level == "high"
+
+    world.agent.model = "gemini-pro-orchestrator"
+    setattr(world.agent, "reasoning_config", {"effort": "xhigh"})
+    ensure(world.agent)
+    assert _config_options(world.report()) == [
+        ("model", "gemini-4-neon"),
+        ("thought_level", "high"),
+        ("mode", "default"),
+        ("model", "gemini-pro-orchestrator"),
+    ]
+    assert proc.applied_thought_level is None
+
+
+def test_suffixed_model_reapplies_thought_level_override_on_reuse(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-reuse-override", model="gemini-3-pro-low")
+    setattr(world.agent, "reasoning_config", {"effort": "max"})
+    world.write({"session_id": "acp-reuse-override"})
+    proc = ensure(world.agent).proc
+    assert _config_options(world.report()) == [("thought_level", "xhigh"), ("mode", "default")]
+    assert proc.applied_thought_level == "xhigh"
+
+    # Re-sending session/set_model("gemini-3-pro-low") resets agy's thought_level to low,
+    # so the override must be re-applied on the second turn.
+    ensure(world.agent)
+    assert _config_options(world.report()) == [
+        ("thought_level", "xhigh"),
+        ("mode", "default"),
+        ("thought_level", "xhigh"),
+    ]
+    assert proc.applied_thought_level == "xhigh"
+
+
+def test_bare_model_family_change_invalidates_cached_thought_level(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-fam-switch", model="gemini-3-pro")
+    setattr(world.agent, "reasoning_config", {"effort": "low"})
+    world.write({"session_id": "acp-fam-switch"})
+    proc = ensure(world.agent).proc
+    assert _config_options(world.report()) == [("thought_level", "low"), ("mode", "default")]
+    assert proc.applied_thought_level == "low"
+
+    # Switching to another bare family with the same explicit effort must reapply
+    # thought_level because session/set_model can restore the new family's default.
+    world.agent.model = "claude-4-sonnet"
+    ensure(world.agent)
+    assert _config_options(world.report()) == [
+        ("thought_level", "low"),
+        ("mode", "default"),
+        ("thought_level", "low"),
+    ]
+    assert proc.applied_thought_level == "low"
+
+
+def test_live_session_models_match_mixed_case_family_queries(
+    monkeypatch, tmp_path: Path
+) -> None:
+    mixed_models = {
+        "availableModels": [
+            {"modelId": "Gemini-X-Low", "name": "Gemini X (Low)"},
+            {"modelId": "Gemini-X-High", "name": "Gemini X (High)"},
+            {"modelId": "Orch-Alpha", "name": "Orch Alpha"},
+        ]
+    }
+    world = boot(monkeypatch, tmp_path, session_id="sess-mixed-case", model="gemini-x")
+    setattr(world.agent, "reasoning_config", {"effort": "xhigh"})
+    world.write({"session_id": "acp-mixed-case", "session_models": mixed_models})
+    proc = ensure(world.agent).proc
+    # Clamps xhigh -> high via casefolded family_efforts and sends exact advertised modelId.
+    assert _set_model_ids(world.report()) == ["Gemini-X-High"]
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level == "high"
+
+    world.agent.model = "GEMINI-X-LOW"
+    setattr(world.agent, "reasoning_config", None)
+    ensure(world.agent)
+    assert _set_model_ids(world.report())[-1] == "Gemini-X-Low"
+    assert _config_options(world.report()) == [("mode", "default")]
+
+    world.agent.model = "ORCH-ALPHA"
+    setattr(world.agent, "reasoning_config", {"effort": "xhigh"})
+    ensure(world.agent)
+    assert _set_model_ids(world.report())[-1] == "Orch-Alpha"
+    assert _config_options(world.report()) == [("mode", "default")]
+    assert proc.applied_thought_level is None

@@ -161,6 +161,7 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert profile.account_card is not module.AGY_ACCOUNT_CARD
         assert profile.account_status is module.agy_account_status
         assert profile.picker_catalog is module.fetch_picker_models
+        assert profile.setup_reasoning_efforts is module.supported_reasoning_efforts
         assert profile.aliases == ()
         assert profile.env_vars == ()
         assert profile.process_command == "agy"
@@ -313,12 +314,19 @@ def test_account_status_and_picker_do_not_spawn_from_register(monkeypatch) -> No
             timeouts.append(kwargs["timeout"])
             return [
                 catalog.CatalogRow("gemini-high", "Gemini High", "gemini", "high"),
+                catalog.CatalogRow("gemini-low", "Gemini Low", "gemini", "low"),
                 catalog.CatalogRow("orchestrator", "Orchestrator", "orchestrator", None),
             ]
 
+        monkeypatch.setattr(catalog, "_FAMILY_EFFORTS_CACHE", None)
+        assert profile.supported_reasoning_efforts("gemini") is None
         monkeypatch.setattr(catalog, "list_models", rows)
-        assert profile.picker_catalog(True) == ["gemini-high", "orchestrator"]
-        assert profile.picker_catalog(False) == ["gemini-high", "orchestrator"]
+        assert profile.picker_catalog(True) == ["gemini", "orchestrator"]
+        assert profile.picker_catalog(False) == ["gemini", "orchestrator"]
+        assert profile.supported_reasoning_efforts("gemini") == ("low", "high")
+        assert profile.supported_reasoning_efforts("gemini-low") == ("low", "high")
+        assert profile.supported_reasoning_efforts("orchestrator") == ()
+        assert profile.setup_reasoning_efforts("gemini") == ("low", "high")
         assert timeouts == [15.0, 15.0]
 
         def raise_missing(**_kwargs):

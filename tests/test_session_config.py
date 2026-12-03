@@ -13,9 +13,11 @@ from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAM
 from session_config import (
     ACP_MODES,
     ACP_THOUGHT_LEVELS,
+    DEFAULT_THOUGHT_LEVEL,
     HERMES_TOOL_GUIDANCE,
     ForwardedMcpConfig,
     compose_system_prompt,
+    default_thought_level,
     load_forwarded_mcp_servers,
     mcp_servers_fingerprint,
     plugin_config_flag,
@@ -415,6 +417,25 @@ def test_resolve_thought_level(rc, expected) -> None:
 
 def test_thought_level_ladder_is_the_acp_wire() -> None:
     assert ACP_THOUGHT_LEVELS == ("low", "medium", "high", "xhigh")
+    assert DEFAULT_THOUGHT_LEVEL == "high"
+
+
+def test_default_thought_level_clamps_to_supported_levels() -> None:
+    assert default_thought_level() == "high"
+    assert default_thought_level(("low", "medium", "high", "xhigh")) == "high"
+    assert default_thought_level(("low", "medium", "high")) == "high"
+    assert default_thought_level(("low", "medium")) == "medium"
+    assert default_thought_level(()) is None
+
+
+def test_resolve_thought_level_respects_per_model_supported_levels() -> None:
+    claude = ("low", "medium", "high")
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"effort": "xhigh"}), supported_levels=claude) == "high"
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"effort": "max"}), supported_levels=claude) == "high"
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"effort": "medium"}), supported_levels=claude) == "medium"
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"enabled": False}), supported_levels=claude) == "low"
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"effort": "xhigh"}), supported_levels=()) is None
+    assert resolve_thought_level(SimpleNamespace(reasoning_config={"enabled": False}), supported_levels=()) is None
 
 
 # --- resolve_acp_mode ------------------------------------------------------
@@ -1132,12 +1153,14 @@ def test_compose_leaves_project_context_untouched_without_provenance_spans() -> 
 def test_session_config_exports_its_contract() -> None:
     assert set(session_config.__all__) == {
         "ACP_THOUGHT_LEVELS",
+        "DEFAULT_THOUGHT_LEVEL",
         "ACP_MODES",
         "HERMES_TOOL_GUIDANCE",
         "ForwardedMcpConfig",
         "compose_system_prompt",
         "prompt_fingerprint",
         "split_model_effort",
+        "default_thought_level",
         "resolve_thought_level",
         "resolve_acp_mode",
         "plugin_config_flag",

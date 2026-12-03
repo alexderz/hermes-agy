@@ -475,10 +475,16 @@ class _Server:
             session_id = self.cfg.get("session_id")
             if not isinstance(session_id, str):
                 session_id = "acp-new"
-            return {"sessionId": session_id}
+            result: dict[str, Any] = {"sessionId": session_id}
+            if isinstance(self.cfg.get("session_models"), dict):
+                result["models"] = self.cfg["session_models"]
+            return result
         if method in {"session/resume", "session/load"}:
             session_id = params.get("sessionId")
-            return {"sessionId": session_id} if isinstance(session_id, str) else {}
+            result = {"sessionId": session_id} if isinstance(session_id, str) else {}
+            if result and isinstance(self.cfg.get("session_models"), dict):
+                result["models"] = self.cfg["session_models"]
+            return result
         return {}
 
     def _send_permission(self, perm_id: Any, perm: dict) -> None:

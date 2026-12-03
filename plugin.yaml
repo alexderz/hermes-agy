@@ -1,6 +1,6 @@
 name: hermes-agy
 manifest_version: 2
-version: "0.2.3"
+version: "0.2.4"
 kind: standalone
 description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
 author: "Alex Derzhi"

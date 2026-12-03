@@ -16,9 +16,19 @@ except ImportError:
     from approval_policy import set_surface_fn
 
 try:
-    from .model_catalog import _LazyModelCapabilities, agy_account_status, fetch_picker_models
+    from .model_catalog import (
+        _LazyModelCapabilities,
+        agy_account_status,
+        fetch_picker_models,
+        supported_reasoning_efforts,
+    )
 except ImportError:
-    from model_catalog import _LazyModelCapabilities, agy_account_status, fetch_picker_models
+    from model_catalog import (
+        _LazyModelCapabilities,
+        agy_account_status,
+        fetch_picker_models,
+        supported_reasoning_efforts,
+    )
 
 try:
     from .runtime import (
@@ -47,6 +57,15 @@ AGY_ACCOUNT_CARD = {
 }
 
 _PROFILE: ProviderProfile | None = None
+
+
+class _AgyProviderProfile(ProviderProfile):
+    """Provider profile exposing cached per-model effort vocabularies."""
+
+    def supported_reasoning_efforts(
+        self, model: str | None
+    ) -> tuple[str, ...] | None:
+        return supported_reasoning_efforts(model)
 
 
 def classify_api_error(
@@ -97,7 +116,9 @@ def register(ctx: Any) -> None:
         extras["models_dev_id"] = "google"
     if "model_capabilities" in profile_fields:
         extras["model_capabilities"] = _LazyModelCapabilities()
-    profile = ProviderProfile(
+    if "setup_reasoning_efforts" in profile_fields:
+        extras["setup_reasoning_efforts"] = supported_reasoning_efforts
+    profile = _AgyProviderProfile(
         name="hermes-agy",
         api_mode="agy_acp_delegated",
         display_name="Antigravity (ACP)",

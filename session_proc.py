@@ -76,9 +76,9 @@ except ImportError:
     from mcp_attach import attachment, attachment_secrets, release_acquired
 
 try:
-    from .model_catalog import child_env
+    from .model_catalog import child_env, supported_reasoning_efforts
 except ImportError:
-    from model_catalog import child_env
+    from model_catalog import child_env, supported_reasoning_efforts
 
 try:
     from .project_dirs import (
@@ -97,8 +97,10 @@ except ImportError:
 
 try:
     from .session_config import (
+        ACP_THOUGHT_LEVELS,
         ForwardedMcpConfig,
         compose_system_prompt,
+        default_thought_level,
         load_forwarded_mcp_servers,
         prompt_fingerprint,
         resolve_acp_mode,
@@ -109,8 +111,10 @@ try:
     )
 except ImportError:
     from session_config import (
+        ACP_THOUGHT_LEVELS,
         ForwardedMcpConfig,
         compose_system_prompt,
+        default_thought_level,
         load_forwarded_mcp_servers,
         prompt_fingerprint,
         resolve_acp_mode,
@@ -151,7 +155,7 @@ PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.3"
+_CLIENT_VERSION = "0.2.4"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
@@ -205,6 +209,12 @@ class Proc:
     # Off unless initialize reports it explicitly: forwarding a prompt to an
     # ``agy`` that ignores the field would silently drop the system prompt.
     supports_system_prompt_append: bool = False
+    # Live model catalog advertised by this child's session/new, session/resume,
+    # or session/load response; keys are casefolded family/model ids so lookups
+    # stay case-insensitive while wire calls preserve exact advertised ids.
+    available_model_ids: dict[str, str] = field(default_factory=dict)
+    family_efforts: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    current_family: str = ""
 
 
 @dataclass
@@ -626,6 +636,7 @@ def _open_acp_session(
             )
         if resumed is not None:
             proc.acp_session_id = _session_id_of(resumed, resume_id)
+            _record_session_models(proc, resumed)
             return False
         clear_binding(agent)
         _emit_resume_fallback(agent)
@@ -645,6 +656,7 @@ def _open_acp_session(
     if not isinstance(session_id, str) or not session_id:
         raise AcpRejectedError("session/new")
     proc.acp_session_id = session_id
+    _record_session_models(proc, created)
     return True
 
 
@@ -701,23 +713,104 @@ def _try_existing(
     return result if isinstance(result, dict) else {}
 
 
+def _record_session_models(proc: Proc, payload: Any) -> None:
+    """Capture available model ids and per-family thought levels from ACP session state."""
+    if not isinstance(payload, dict):
+        return
+    models = payload.get("models")
+    available = models.get("availableModels") if isinstance(models, dict) else None
+    if not isinstance(available, list):
+        return
+    ids: dict[str, str] = {}
+    efforts_by_family: dict[str, set[str]] = {}
+    for entry in available:
+        if not isinstance(entry, dict):
+            continue
+        raw_id = entry.get("modelId")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            continue
+        mid = raw_id.strip()
+        ids[mid.casefold()] = mid
+        family_key, effort = split_model_effort(mid.casefold())
+        if not family_key:
+            continue
+        efforts_by_family.setdefault(family_key, set())
+        if effort in ACP_THOUGHT_LEVELS:
+            efforts_by_family[family_key].add(effort)
+    if not ids:
+        return
+    proc.available_model_ids = ids
+    proc.family_efforts = {
+        family_key: tuple(level for level in ACP_THOUGHT_LEVELS if level in levels)
+        for family_key, levels in efforts_by_family.items()
+    }
+
+
+def _supported_efforts_for(proc: Proc, family: str) -> tuple[str, ...] | None:
+    """Best-known offered thought levels for *family*: live session first, then cache."""
+    if not family:
+        return None
+    family_key = family.casefold()
+    if family_key in proc.family_efforts:
+        return proc.family_efforts[family_key]
+    return supported_reasoning_efforts(family)
+
+
 def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
-    """Set the model, then a thought level only when it differs from the suffix."""
+    """Select the model and apply Hermes's reasoning effort (defaulting bare models to high)."""
     if proc.client is None or not proc.acp_session_id:
         return
-    override = resolve_thought_level(agent, model_id)
     family, model_effort = split_model_effort(model_id)
+    effective_family = family or proc.current_family
+    supported = _supported_efforts_for(proc, effective_family)
+    override = resolve_thought_level(agent, model_id, supported_levels=supported)
     if model_id:
-        params = {"sessionId": proc.acp_session_id, "modelId": model_id}
+        previous_family = proc.current_family
+        if family:
+            if previous_family and family.casefold() != previous_family.casefold():
+                proc.applied_thought_level = None
+            proc.current_family = family
+        if supported == ():
+            target_effort: str | None = None
+        elif override is not None:
+            target_effort = override
+        elif model_effort is not None:
+            target_effort = model_effort
+        else:
+            target_effort = default_thought_level(supported)
+
+        if supported == ():
+            wire_model_id = proc.available_model_ids.get(model_id.casefold(), model_id)
+        else:
+            wire_model_id = model_id
+            if family and target_effort:
+                candidate_key = f"{family}-{target_effort}".casefold()
+                advertised = proc.available_model_ids.get(candidate_key)
+                if advertised is not None:
+                    wire_model_id = advertised
+
+        params = {"sessionId": proc.acp_session_id, "modelId": wire_model_id}
         try:
             _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
-            if (
-                override is not None
-                and override != model_effort
-                and override != proc.applied_thought_level
-                and _set_config_option(proc, "thought_level", override)
+            _, wire_effort = split_model_effort(wire_model_id.casefold())
+            if supported == ():
+                proc.applied_thought_level = None
+            elif wire_effort is not None:
+                if override is not None and override != wire_effort:
+                    if _set_config_option(proc, "thought_level", override):
+                        proc.applied_thought_level = override
+                    else:
+                        proc.applied_thought_level = wire_effort
+                elif wire_model_id != model_id:
+                    proc.applied_thought_level = wire_effort
+                else:
+                    proc.applied_thought_level = None
+            elif (
+                target_effort is not None
+                and target_effort != proc.applied_thought_level
+                and _set_config_option(proc, "thought_level", target_effort)
             ):
-                proc.applied_thought_level = override
+                proc.applied_thought_level = target_effort
             return
         except AcpRpcError as exc:
             if not _alive(proc):
@@ -735,7 +828,6 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
             {"sessionId": proc.acp_session_id, "configId": "model", "value": family or model_id},
             SET_MODEL_TIMEOUT,
         )
-        target_effort = override if override is not None else model_effort
         if target_effort:
             _request(
                 proc,
@@ -748,6 +840,8 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 SET_MODEL_TIMEOUT,
             )
             proc.applied_thought_level = target_effort
+        else:
+            proc.applied_thought_level = None
         return
     if (
         override is not None

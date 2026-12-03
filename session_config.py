@@ -43,12 +43,14 @@ from hermes_cli.config import load_config_readonly
 
 __all__ = [
     "ACP_THOUGHT_LEVELS",
+    "DEFAULT_THOUGHT_LEVEL",
     "ACP_MODES",
     "HERMES_TOOL_GUIDANCE",
     "ForwardedMcpConfig",
     "compose_system_prompt",
     "prompt_fingerprint",
     "split_model_effort",
+    "default_thought_level",
     "resolve_thought_level",
     "resolve_acp_mode",
     "plugin_config_flag",
@@ -61,6 +63,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 ACP_THOUGHT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+DEFAULT_THOUGHT_LEVEL: str = "high"
 # agy's own modes only. "accept-edits" is an ACP wire mode Hermes' guards do not
 # model, so it is never forwarded.
 ACP_MODES: frozenset[str] = frozenset({"default", "plan"})
@@ -552,24 +555,60 @@ def split_model_effort(model_id: str | None) -> tuple[str, str | None]:
     return (value, None)
 
 
-def resolve_thought_level(agent: Any, model_id: str | None = None) -> str | None:
-    """Requested reasoning effort clamped onto the ACP ``thought_level`` ladder.
+def _allowed_thought_levels(
+    supported_levels: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if supported_levels is None:
+        return ACP_THOUGHT_LEVELS
+    normalized = {
+        str(level).strip().lower()
+        for level in supported_levels
+        if isinstance(level, str) and level.strip()
+    }
+    return tuple(level for level in ACP_THOUGHT_LEVELS if level in normalized)
 
-    Only clamps; it never invents a level outside ``ACP_THOUGHT_LEVELS``. That
-    is what lets a caller query the live config options first and skip
-    ``session/set_config_option`` when the clamped value already equals
-    ``split_model_effort(model_id)[1]``.
+
+def default_thought_level(
+    supported_levels: Sequence[str] | None = None,
+) -> str | None:
+    """Default ACP ``thought_level`` for a bare base model without explicit effort.
+
+    Defaults to ``high`` clamped onto ``supported_levels``, or ``None`` when
+    ``supported_levels`` explicitly declares no thought-level support (``()``).
     """
+    allowed = _allowed_thought_levels(supported_levels)
+    if not allowed:
+        return None
+    clamped = clamp_effort(DEFAULT_THOUGHT_LEVEL, allowed)
+    return clamped if clamped in allowed else allowed[-1]
+
+
+def resolve_thought_level(
+    agent: Any,
+    model_id: str | None = None,
+    *,
+    supported_levels: Sequence[str] | None = None,
+) -> str | None:
+    """Requested reasoning effort clamped onto the model's ACP ``thought_level`` ladder.
+
+    Only clamps; it never invents a level outside the model's supported
+    ``ACP_THOUGHT_LEVELS`` subset. Returns ``None`` when ``supported_levels`` is
+    explicitly empty (model takes no thought level) or no explicit effort is set.
+    """
+    del model_id
+    allowed = _allowed_thought_levels(supported_levels)
+    if not allowed:
+        return None
     rc = getattr(agent, "reasoning_config", None)
     if not isinstance(rc, dict):
         return None
     if rc.get("enabled") is False:
-        return "low"
+        return allowed[0]
     raw_effort = str(rc.get("effort") or "").strip().lower()
     if not raw_effort:
         return None
-    clamped = clamp_effort(raw_effort, ACP_THOUGHT_LEVELS)
-    return clamped if clamped in ACP_THOUGHT_LEVELS else None
+    clamped = clamp_effort(raw_effort, allowed)
+    return clamped if clamped in allowed else None
 
 
 def resolve_acp_mode(agent: Any) -> str:

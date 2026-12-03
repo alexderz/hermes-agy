@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -22,11 +23,16 @@ except ImportError:
 
 __all__ = [
     "CatalogRow",
+    "DEFAULT_THOUGHT_LEVEL",
+    "EFFORT_ORDER",
     "_LazyModelCapabilities",
     "agy_account_status",
     "child_env",
     "fetch_picker_models",
     "list_models",
+    "parse_models",
+    "summarize_families",
+    "supported_reasoning_efforts",
 ]
 
 _POPPED_ENV = (
@@ -43,7 +49,11 @@ _EFFORT_SUFFIXES = (
     ("-low", "low"),
 )
 
+EFFORT_ORDER: tuple[str, ...] = ("low", "medium", "high", "xhigh")
+DEFAULT_THOUGHT_LEVEL: str = "high"
+
 _MODEL_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_FAMILY_EFFORTS_CACHE: dict[str, tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -85,18 +95,94 @@ def agy_account_status() -> dict[str, Any]:
     }
 
 
+def summarize_families(
+    rows: Sequence[CatalogRow],
+) -> tuple[list[str], dict[str, tuple[str, ...]]]:
+    """Deduplicate catalog rows into ordered base model families and effort ladders.
+
+    Rows are grouped case-insensitively by ``family.casefold()`` so differently
+    cased variants of the same family collapse into one picker entry (keeping
+    the first-seen spelling) with the union of their effort levels. Families
+    without effort suffixes (such as orchestrators) map to ``()``.
+    """
+    key_order: list[str] = []
+    display_family: dict[str, str] = {}
+    seen_efforts: dict[str, set[str]] = {}
+    for row in rows:
+        family = row.family.strip()
+        if not family:
+            continue
+        key = family.casefold()
+        if key not in seen_efforts:
+            seen_efforts[key] = set()
+            display_family[key] = family
+            key_order.append(key)
+        if row.effort in EFFORT_ORDER:
+            seen_efforts[key].add(row.effort)
+    order = [display_family[key] for key in key_order]
+    efforts_map = {
+        display_family[key]: tuple(level for level in EFFORT_ORDER if level in seen_efforts[key])
+        for key in key_order
+    }
+    return order, efforts_map
+
+
+def _update_family_efforts_cache(efforts_map: dict[str, tuple[str, ...]]) -> None:
+    """Replace the in-memory family effort cache atomically when non-empty.
+
+    Keys are stored casefolded and any casefold collisions union their effort
+    levels so no level can be overwritten.
+    """
+    global _FAMILY_EFFORTS_CACHE
+    if not efforts_map:
+        return
+    merged: dict[str, set[str]] = {}
+    for family, levels in efforts_map.items():
+        key = family.casefold()
+        bucket = merged.setdefault(key, set())
+        for level in levels:
+            if level in EFFORT_ORDER:
+                bucket.add(level)
+    _FAMILY_EFFORTS_CACHE = {
+        key: tuple(level for level in EFFORT_ORDER if level in levels)
+        for key, levels in merged.items()
+    }
+
+
+def supported_reasoning_efforts(model: str | None) -> tuple[str, ...] | None:
+    """Cache-only per-model effort vocabulary for Hermes's picker and runtime.
+
+    Never spawns ``agy`` or performs I/O. Returns ``None`` while the cache is
+    cold or the family is unknown, ``()`` for unsuffixed models with no effort
+    variants, and an ordered effort tuple for effort-tiered families.
+    """
+    cache = _FAMILY_EFFORTS_CACHE
+    if not cache:
+        return None
+    name = str(model or "").strip()
+    if not name:
+        return None
+    family_key, _ = _split_effort(name.casefold())
+    return cache.get(family_key)
+
+
 def fetch_picker_models(force_refresh: bool = False) -> list[str] | None:
-    """Return model ids for the Hermes picker, or ``None`` when listing fails.
+    """Return deduplicated base model ids for the Hermes picker, or ``None`` on failure.
 
     ``force_refresh`` is ignored. Hermes invalidates its own catalog cache.
-    A failure or an empty listing degrades to ``None`` so the picker stays up.
+    A failure or an empty listing degrades to ``None`` so the picker stays up
+    without clearing a previously warmed effort cache.
     """
     del force_refresh
     try:
         rows = list_models(timeout=15.0)
     except (AgyNotFoundError, OSError, subprocess.SubprocessError):
         return None
-    return [row.model_id for row in rows] or None
+    families, efforts_map = summarize_families(rows)
+    if not families:
+        return None
+    _update_family_efforts_cache(efforts_map)
+    return families
 
 
 def list_models(agy_bin: str | None = None, timeout: float = 60.0) -> list[CatalogRow]:
@@ -121,7 +207,11 @@ def list_models(agy_bin: str | None = None, timeout: float = 60.0) -> list[Catal
         )
     except FileNotFoundError as exc:
         raise AgyNotFoundError() from exc
-    return parse_models(completed.stdout or "")
+    rows = parse_models(completed.stdout or "")
+    if rows:
+        _, efforts_map = summarize_families(rows)
+        _update_family_efforts_cache(efforts_map)
+    return rows
 
 
 def parse_models(text: str) -> list[CatalogRow]:
@@ -148,8 +238,9 @@ def parse_models(text: str) -> list[CatalogRow]:
 
 
 def _split_effort(model_id: str) -> tuple[str, str | None]:
+    lowered = model_id.lower()
     for suffix, effort in _EFFORT_SUFFIXES:
-        if model_id.endswith(suffix) and len(model_id) > len(suffix):
+        if lowered.endswith(suffix) and len(model_id) > len(suffix):
             return model_id[: -len(suffix)], effort
     return model_id, None
 

@@ -272,7 +272,7 @@ def test_license_and_project_metadata() -> None:
 
     project = _read(_ROOT / "pyproject.toml")
     assert 'name = "hermes-agy"' in project
-    assert 'version = "0.2.3"' in project
+    assert 'version = "0.2.4"' in project
     assert 'license = "MIT"' in project
     assert 'requires-python = ">=3.11"' in project
     assert "dependencies = []" in project
@@ -284,7 +284,7 @@ def test_plugin_yaml_matches_lld_and_validates() -> None:
     manifest = _load_yaml(_ROOT / "plugin.yaml")
     assert manifest["name"] == "hermes-agy"
     assert manifest["manifest_version"] == 2
-    assert manifest["version"] == "0.2.3"
+    assert manifest["version"] == "0.2.4"
     assert manifest["kind"] == "standalone"
     assert manifest["description"] == (
         "Delegated Antigravity ACP provider. Antigravity stays the agent. "
@@ -323,7 +323,7 @@ def test_catalog_entry_matches_plugin_and_schema() -> None:
     assert entry["requires_hermes"] == ">=0.23.4"
     assert entry["requires_hermes"] == plugin["requires_hermes"]
     assert entry["docs_url"] == "https://github.com/alexderz/hermes-agy#readme"
-    assert entry["version"] == "0.2.3"
+    assert entry["version"] == "0.2.4"
     assert entry["version"] == plugin["version"]
     assert entry["readme"] is True
     assert entry["platforms"] == ["linux", "macos", "windows"]
