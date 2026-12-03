@@ -114,6 +114,8 @@ try:
         load_forwarded_mcp_servers,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_prompt_max_timeout,
+        resolve_prompt_timeout,
         resolve_thought_level,
         should_forward_mcp_servers,
         should_include_project_dirs,
@@ -128,11 +130,18 @@ except ImportError:
         load_forwarded_mcp_servers,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_prompt_max_timeout,
+        resolve_prompt_timeout,
         resolve_thought_level,
         should_forward_mcp_servers,
         should_include_project_dirs,
         split_model_effort,
     )
+
+try:
+    from .turn_accounting import redact_projected_messages
+except ImportError:
+    from turn_accounting import redact_projected_messages
 
 __all__ = [
     "EnsureResult",
@@ -164,9 +173,12 @@ LOAD_TIMEOUT = 40.0
 SET_MODEL_TIMEOUT = 30.0
 PROMPT_TIMEOUT = 300.0
 PROMPT_MAX_TIMEOUT = 1800.0
+_DEFAULT_PROMPT_TIMEOUT = PROMPT_TIMEOUT
+_DEFAULT_PROMPT_MAX_TIMEOUT = PROMPT_MAX_TIMEOUT
+_MAX_QUEUE_WAIT = 60.0
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.5"
+_CLIENT_VERSION = "0.2.6"
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
@@ -648,12 +660,20 @@ def _reuse_prompt_fingerprint(
     )
 
 
+def resolve_configured_max_timeout() -> float:
+    """Resolve the prompt hard ceiling, honoring monkeypatches on ``PROMPT_MAX_TIMEOUT``."""
+    if PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT:
+        return float(PROMPT_MAX_TIMEOUT)
+    return resolve_prompt_max_timeout(default=PROMPT_MAX_TIMEOUT)
+
+
 def prompt(
     agent: Any,
     proc: Proc,
     prompt_text: str | list,
     *,
     timeout: float | None = None,
+    max_timeout: float | None = None,
 ) -> dict:
     """Send ``session/prompt`` and drain events without holding the session lock.
 
@@ -661,8 +681,13 @@ def prompt(
     ``propagate_context_to_thread`` call so concurrent decisions do not share
     one ``contextvars`` snapshot.
     """
+    allow_short_shortcut = True
     if timeout is None:
-        timeout = PROMPT_TIMEOUT
+        if PROMPT_TIMEOUT != _DEFAULT_PROMPT_TIMEOUT:
+            timeout = PROMPT_TIMEOUT
+        else:
+            timeout = resolve_prompt_timeout(default=PROMPT_TIMEOUT)
+            allow_short_shortcut = False
     with active_turn(agent, proc=proc):
         client = proc.client
         acp_session_id = proc.acp_session_id
@@ -680,7 +705,15 @@ def prompt(
                     "prompt": _prompt_blocks(prompt_text),
                 },
             )
-            return _drain_turn(agent, proc, client, turn_queue, float(timeout))
+            return _drain_turn(
+                agent,
+                proc,
+                client,
+                turn_queue,
+                float(timeout),
+                max_timeout=max_timeout,
+                allow_short_shortcut=allow_short_shortcut,
+            )
         except Exception:
             if not _alive(proc):
                 try:
@@ -771,7 +804,7 @@ def compact_session(agent: Any, *, timeout: float | None = None) -> dict[str, An
     with _compact_turn(agent) as proc:
         if proc is None:
             return {"compacted": False, "error": "no_live_session"}
-        outcome = prompt(agent, proc, "/compact", timeout=timeout or PROMPT_TIMEOUT)
+        outcome = prompt(agent, proc, "/compact", timeout=timeout)
         _note_compaction(agent, outcome)
         return {
             "compacted": True,
@@ -1414,19 +1447,100 @@ def _raise_dead(proc: Proc) -> None:
     raise AgyExitedError(_exit_code(proc))
 
 
-def _activity_bounds(timeout: float) -> tuple[float, float]:
+def _activity_bounds(
+    timeout: float,
+    max_timeout: float | None = None,
+    *,
+    allow_short_shortcut: bool = True,
+) -> tuple[float, float]:
     """Return ``(idle, hard)`` deadlines for one prompt wait.
 
-    Callers that pass a short timeout, including the hang tests, keep that
-    idle exactly. A timeout of at least 10 seconds uses the 1800s ceiling
-    when it is longer than the idle window.
+    Ordering policy: ``hard = max(idle, ceiling)``, so the hard turn ceiling is
+    never shorter than one idle window.
+
+    When ``max_timeout`` is passed explicitly or ``PROMPT_MAX_TIMEOUT`` has been
+    monkeypatched, that ceiling is used directly (including when ``idle < 10s``).
+    Direct short-timeout callers with ``allow_short_shortcut=True`` and no
+    explicit ceiling keep the legacy ``max(idle * 4.0, idle)`` ceiling so hang
+    tests finish promptly without consulting plugin config. Production config
+    callers set ``allow_short_shortcut=False`` or pass ``max_timeout`` so valid
+    configured ``prompt_timeout < 10s`` honors ``prompt_max_timeout``.
     """
     idle = float(timeout)
-    if idle < 10.0:
-        hard = max(idle * 4.0, idle)
-    else:
-        hard = max(idle, PROMPT_MAX_TIMEOUT)
-    return idle, hard
+    if max_timeout is not None:
+        return idle, max(idle, float(max_timeout))
+    if PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT:
+        return idle, max(idle, float(PROMPT_MAX_TIMEOUT))
+    if allow_short_shortcut and idle < 10.0:
+        return idle, max(idle * 4.0, idle)
+    ceiling = resolve_prompt_max_timeout(default=PROMPT_MAX_TIMEOUT)
+    return idle, max(idle, ceiling)
+
+
+def _fail_closed_partial_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Fail-closed placeholder for one partial row whose redaction raised unexpectedly."""
+    role = row.get("role")
+    if role == "tool" and "tool_call_id" in row:
+        return {
+            "role": "tool",
+            "tool_call_id": row["tool_call_id"],
+            "content": "<REDACTED>",
+        }
+    if role == "assistant" and isinstance(row.get("tool_calls"), list) and row["tool_calls"]:
+        safe_calls: list[dict[str, Any]] = []
+        for call in row["tool_calls"]:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+            safe_calls.append(
+                {
+                    "id": call.get("id", ""),
+                    "type": call.get("type", "function"),
+                    "function": {
+                        "name": fn.get("name", "unknown"),
+                        "arguments": '{"redacted": "<REDACTED>"}',
+                    },
+                }
+            )
+        return {"role": "assistant", "content": None, "tool_calls": safe_calls}
+    if role == "assistant":
+        return {"role": "assistant", "content": "<REDACTED>"}
+    return None
+
+
+def _attach_partial_messages(
+    exc: BaseException,
+    projector: AcpTurnProjector,
+    extra_secrets: tuple[str, ...],
+) -> None:
+    """Attach scrubbed partial projected rows and tool-activity flag to a mid-turn failure."""
+    try:
+        setattr(exc, "had_tool_activity", bool(projector.saw_tool_activity))
+    except Exception:
+        logger.debug("recording partial tool activity flag failed", exc_info=True)
+    try:
+        rows = projector.partial_messages()
+    except Exception:
+        logger.debug("capturing partial projected messages failed", exc_info=True)
+        return
+    if rows:
+        safe_rows: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                redact_projected_messages([row], extra_secrets=extra_secrets)
+                safe_rows.append(row)
+            except Exception:
+                logger.debug("redacting one partial projected row failed", exc_info=True)
+                fallback_row = _fail_closed_partial_row(row)
+                if fallback_row is not None:
+                    safe_rows.append(fallback_row)
+        rows = safe_rows
+    try:
+        setattr(exc, "partial_messages", rows)
+    except Exception:
+        logger.debug("attaching partial projected messages failed", exc_info=True)
 
 
 def _prompt_blocks(prompt_text: Any) -> list:
@@ -1443,86 +1557,100 @@ def _drain_turn(
     client: AcpClient,
     turn_queue: queue.Queue,
     timeout: float,
+    *,
+    max_timeout: float | None = None,
+    allow_short_shortcut: bool = True,
 ) -> dict:
     import time
 
-    idle, hard = _activity_bounds(timeout)
+    idle, hard = _activity_bounds(
+        timeout, max_timeout=max_timeout, allow_short_shortcut=allow_short_shortcut
+    )
     started = time.monotonic()
     hard_deadline = started + hard
     idle_deadline = min(started + idle, hard_deadline)
     attachment = proc.attachment if isinstance(proc.attachment, dict) else None
-    projector = AcpTurnProjector(
-        agent,
-        extra_secrets=attachment_secrets(attachment) if attachment is not None else (),  # pyright: ignore[reportArgumentType] - TypedDict is a dict
-    )
+    extra_secrets = attachment_secrets(attachment) if attachment is not None else ()  # pyright: ignore[reportArgumentType] - TypedDict is a dict
+    projector = AcpTurnProjector(agent, extra_secrets=extra_secrets)
 
     def _expired() -> None:
         if _alive(proc):
             _abandon_live_prompt(proc)
-            raise AgyPromptTimeoutError()
+            raise AgyPromptTimeoutError(
+                idle_timeout=idle,
+                hard_timeout=hard,
+                hit_hard=(time.monotonic() >= hard_deadline),
+            )
         try:
             client.fail_unclaimed("cancelled")
         except Exception:
             logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
         _raise_dead(proc)
 
-    while True:
-        remaining = idle_deadline - time.monotonic()
-        if remaining <= 0:
-            _expired()
-        try:
-            event = turn_queue.get(timeout=remaining)
-        except queue.Empty:
-            _expired()
-        kind = event[0] if event else ""
-        if kind in {"permission", "update"}:
-            idle_deadline = min(time.monotonic() + idle, hard_deadline)
-        if kind == "permission":
-            _req_id, params = event[1], event[2]
-            projector.on_permission_request(params)
-            worker = propagate_context_to_thread(_handle_permission)
-            threading.Thread(
-                target=worker,
-                args=(client, _req_id, params),
-                kwargs={"agent": agent},
-                name="agy-acp-permission",
-                daemon=True,
-            ).start()
-            continue
-        if kind == "update":
-            params = event[1] if len(event) > 1 else {}
-            _note_update(proc, params)
-            projector.on_update(params)
-            continue
-        if kind == "done":
-            result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
-            stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
-            if not isinstance(stop_reason, str):
-                stop_reason = str(stop_reason)
-            projected = projector.finish(interrupted=(stop_reason == "cancelled"))
-            return {
-                "final_response": projected.final_response,
-                "projected_messages": projected.projected_messages,
-                "tool_iterations": projected.tool_iterations,
-                "stop_reason": stop_reason,
-                "usage": result.get("usage"),
-                "context_used": projected.context_used,
-                "context_window": projected.context_window,
-                "session_title": projected.session_title,
-                "available_commands": projected.available_commands,
-                "interrupted": stop_reason == "cancelled",
-            }
-        if kind == "error":
-            exc = event[1] if len(event) > 1 else RuntimeError("ACP prompt failed")
-            if isinstance(exc, AcpRpcError):
-                _raise_rpc(proc, exc.method or "session/prompt", exc)
-            raise exc
-        if kind == "eof":
+    try:
+        while True:
+            remaining = idle_deadline - time.monotonic()
+            if remaining <= 0:
+                _expired()
+            wait = min(remaining, _MAX_QUEUE_WAIT)
             try:
-                client.fail_unclaimed("cancelled")
-            except Exception:
-                logger.debug("fail_unclaimed after stdout EOF failed", exc_info=True)
-            _raise_dead(proc)
+                event = turn_queue.get(timeout=wait)
+            except queue.Empty:
+                if idle_deadline - time.monotonic() <= 0:
+                    _expired()
+                continue
+            kind = event[0] if event else ""
+            if kind in {"permission", "update"}:
+                idle_deadline = min(time.monotonic() + idle, hard_deadline)
+            if kind == "permission":
+                _req_id, params = event[1], event[2]
+                projector.on_permission_request(params)
+                worker = propagate_context_to_thread(_handle_permission)
+                threading.Thread(
+                    target=worker,
+                    args=(client, _req_id, params),
+                    kwargs={"agent": agent},
+                    name="agy-acp-permission",
+                    daemon=True,
+                ).start()
+                continue
+            if kind == "update":
+                params = event[1] if len(event) > 1 else {}
+                _note_update(proc, params)
+                projector.on_update(params)
+                continue
+            if kind == "done":
+                result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
+                stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
+                if not isinstance(stop_reason, str):
+                    stop_reason = str(stop_reason)
+                projected = projector.finish(interrupted=(stop_reason == "cancelled"))
+                return {
+                    "final_response": projected.final_response,
+                    "projected_messages": projected.projected_messages,
+                    "tool_iterations": projected.tool_iterations,
+                    "stop_reason": stop_reason,
+                    "usage": result.get("usage"),
+                    "context_used": projected.context_used,
+                    "context_window": projected.context_window,
+                    "session_title": projected.session_title,
+                    "available_commands": projected.available_commands,
+                    "interrupted": stop_reason == "cancelled",
+                }
+            if kind == "error":
+                exc = event[1] if len(event) > 1 else RuntimeError("ACP prompt failed")
+                if isinstance(exc, AcpRpcError):
+                    _raise_rpc(proc, exc.method or "session/prompt", exc)
+                raise exc
+            if kind == "eof":
+                try:
+                    client.fail_unclaimed("cancelled")
+                except Exception:
+                    logger.debug("fail_unclaimed after stdout EOF failed", exc_info=True)
+                _raise_dead(proc)
+    except Exception as exc:
+        _attach_partial_messages(exc, projector, extra_secrets)
+        raise
 
 
 def _abandon_live_prompt(proc: Proc) -> None:
@@ -1638,7 +1766,7 @@ def _note_cold(proc: Proc, text: str) -> None:
         if proc.cold_warned:
             return
         proc.cold_warned = True
-    logger.warning("agy cold MCP preload exceeded its deadline; the session continues")
+        logger.warning("agy cold MCP preload exceeded its deadline; the session continues")
 
 
 def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:

@@ -169,8 +169,20 @@ class AgyPromptTimeoutError(AgyAcpError):
 
     code = "agy_prompt_timeout"
 
-    def __init__(self, message: str = "The agy prompt timed out and the process was still alive.") -> None:
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        idle_timeout: float | None = None,
+        hard_timeout: float | None = None,
+        hit_hard: bool = False,
+    ) -> None:
         self.code = "agy_prompt_timeout"
+        self.idle_timeout = idle_timeout
+        self.hard_timeout = hard_timeout
+        self.hit_hard = bool(hit_hard)
+        if message is None:
+            message = "The agy prompt timed out and the process was still alive."
         super().__init__(message)
 
 

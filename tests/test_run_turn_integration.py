@@ -2031,11 +2031,11 @@ def test_ephemeral_failed_reuse_does_not_kill_concurrent_replacement(
     resume_a = threading.Event()
     box: dict = {}
 
-    def gated_failure(exc, messages, agent=None):
+    def gated_failure(exc, messages, agent=None, *, proc=None):
         if agent is world_a.agent:
             in_failure.set()
             assert resume_a.wait(8)
-        return real_failure(exc, messages, agent=agent)
+        return real_failure(exc, messages, agent=agent, proc=proc)
 
     monkeypatch.setattr(runtime, "_failure", gated_failure)
 
@@ -2084,4 +2084,1398 @@ def test_ephemeral_failed_reuse_does_not_kill_concurrent_replacement(
         assert proc_q.popen.poll() is None
     finally:
         resume_a.set()
+        session_proc.close_all()
+
+
+def test_mid_turn_timeout_preserves_partial_tool_rows_and_clears_binding(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE, failed_turn_notice
+
+    monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.35)
+    world = boot(monkeypatch, tmp_path, name="partial-timeout", session_id="sess-partial-to")
+    world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = {
+        "session_id": "stale-prior-binding",
+        "cwd": str(world.work),
+        "dirs_fingerprint": "",
+        "prompt_fingerprint": "",
+        "mcp_fingerprint": "",
+    }
+    world.write(
+        {
+            "session_id": "acp-partial-timeout",
+            "prompts": [
+                {
+                    "updates_before": ["Checking status..."],
+                    "raw_updates_before": [
+                        {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tool-live-1",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "rawInput": {"CommandLine": "sleep 600"},
+                        }
+                    ],
+                    "hang_after_updates": True,
+                }
+            ],
+        }
+    )
+
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run long task",
+            messages=[{"role": "user", "content": "run long task"}],
+        )
+        assert result["error"] == "agy_prompt_timeout"
+        assert result["failure_reason"] == "timeout"
+        assert result["failure_retryable"] is True
+        assert result["completed"] is False
+        assert result["partial"] is True
+        assert "0.35s" in result["final_response"]
+        assert [row["role"] for row in result["messages"]] == [
+            "user",
+            "assistant",
+            "assistant",
+            "tool",
+        ]
+        assert failed_turn_notice(result["messages"]) == PARTIAL_FAILED_TURN_NOTICE
+        # Binding must be cleared on timeout and never persisted for the failed session.
+        assert world.agent.session_db.values.get((world.agent.session_id, "hermes_agy_acp")) is None
+    finally:
+        session_proc.close_all()
+
+
+def test_startup_initialize_timeout_through_run_turn_is_retryable_timeout(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(session_proc, "INITIALIZE_TIMEOUT", 0.2)
+    world = boot(monkeypatch, tmp_path, name="hang-init", session_id="sess-hang-init")
+    world.write({"hang_on": ["initialize"]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="hello",
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        assert result["error"] == "agy_acp_timeout"
+        assert result["failure_reason"] == "timeout"
+        assert result["failure_retryable"] is True
+        assert result["api_calls"] == 0
+        assert result["completed"] is False
+        assert result["partial"] is True
+        assert "initialize" in result["final_response"]
+        assert "timed out" in result["final_response"].lower()
+        assert has_live(world.agent) is False
+    finally:
+        session_proc.close_all()
+
+
+def test_core_delegated_runtime_turn_refuses_fallback_after_tool_activity_and_allows_pre_tool_fallback(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("HERMES_DISABLE_LAZY_INSTALLS", "1")
+    from agent.conversation_loop import _close_durable_failed_turn, _delegated_runtime_turn
+    from agent.delegated_runtime import DelegatedRuntimeSpec
+    from agent.turn_failure_copy import PARTIAL_FAILED_TURN_NOTICE
+
+    spec = DelegatedRuntimeSpec(
+        api_mode="agy_acp_delegated",
+        run_turn=runtime.run_turn,
+        activate_fallback=runtime.activate_fallback,
+        owns_authoritative_thread=True,
+        supports_hermes_compaction=False,
+        refuses_checkpoint_required=True,
+        background_review_fallback_mode=None,
+        lease_host_id=None,
+        close_session=runtime.close_session,
+    )
+
+    def _wire_fallback_hooks(agent: Any) -> tuple[list[Any], list[list[dict]]]:
+        activated: list[Any] = []
+        flushed: list[list[dict]] = []
+        agent.provider = "hermes-agy"
+        agent.api_mode = "agy_acp_delegated"
+        agent.log_prefix = "[test] "
+        agent._persist_disabled = False
+        agent._has_pending_fallback = lambda: True
+        agent._buffer_diagnostic_status = lambda _msg: None
+
+        def _try_activate(*, reason=None):
+            activated.append(reason)
+            return True
+
+        def _flush(msgs):
+            flushed.append(list(msgs))
+            return True
+
+        agent._try_activate_fallback = _try_activate
+        agent._flush_messages_to_session_db = _flush
+        agent._session_db = agent.session_db
+        agent._session_db.latest_conversation_role = lambda _sid: "user"
+        return activated, flushed
+
+    # 1. Mid-turn rate_limit and billing AFTER a completed tool call refuse fallback,
+    #    preserve partial rows, and let core _close_durable_failed_turn append PARTIAL_FAILED_TURN_NOTICE.
+    slot: dict[str, str | None] = {"bin": None}
+    world_mid = boot(
+        monkeypatch,
+        tmp_path,
+        name="core-fb-mid",
+        session_id="sess-core-fb-mid",
+        slot=slot,
+        activate_which=True,
+    )
+    activated_mid, flushed_mid = _wire_fallback_hooks(world_mid.agent)
+    world_mid.write(
+        {
+            "session_id": "acp-core-fb-mid",
+            "prompts": [
+                {
+                    "raw_updates_before": [
+                        {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-mid-1",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "rawInput": {"CommandLine": "echo side-effect"},
+                        },
+                        {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-mid-1",
+                            "status": "completed",
+                            "rawOutput": {"exit_code": 0, "output": "side-effect\n"},
+                        },
+                    ],
+                    "error_after_updates": {"code": -32000, "message": "HTTP 429 rate limit exceeded"},
+                },
+                {
+                    "raw_updates_before": [
+                        {
+                            "sessionUpdate": "tool_call",
+                            "toolCallId": "tc-mid-2",
+                            "name": "run_command",
+                            "kind": "execute",
+                            "rawInput": {"CommandLine": "echo side-effect-2"},
+                        },
+                        {
+                            "sessionUpdate": "tool_call_update",
+                            "toolCallId": "tc-mid-2",
+                            "status": "completed",
+                            "rawOutput": {"exit_code": 0, "output": "side-effect-2\n"},
+                        },
+                    ],
+                    "error_after_updates": {"code": -32000, "message": "billing hard limit reached"},
+                },
+            ],
+        }
+    )
+
+    # 2. Pre-tool rate_limit (even with prior-turn tool rows in s.messages!) activates fallback.
+    world_pre = boot(
+        monkeypatch,
+        tmp_path,
+        name="core-fb-pre",
+        session_id="sess-core-fb-pre",
+        slot=slot,
+        activate_which=False,
+    )
+    activated_pre, _flushed_pre = _wire_fallback_hooks(world_pre.agent)
+    world_pre.write(
+        {
+            "session_id": "acp-core-fb-pre",
+            "prompts": [
+                {
+                    "error": {"code": -32000, "message": "HTTP 429 rate limit exceeded"},
+                }
+            ],
+        }
+    )
+
+    try:
+        for expected_error, turn_id in (("rate_limit", "turn-mid-1"), ("billing", "turn-mid-2")):
+            flushed_mid.clear()
+            state_mid = SimpleNamespace(
+                turn_id=turn_id,
+                user_message="do side effect",
+                original_user_message="do side effect",
+                messages=[{"role": "user", "content": "do side effect"}],
+                effective_task_id=None,
+                _should_review_memory=False,
+                api_call_count=0,
+                active_system_prompt="",
+            )
+            mid_result = _delegated_runtime_turn(world_mid.agent, state_mid, spec)
+            assert mid_result is not None
+            assert activated_mid == []
+            assert mid_result["error"] == expected_error
+            assert mid_result.get("partial_tool_activity") is True
+            assert [row["role"] for row in mid_result["messages"]] == ["user", "assistant", "tool"]
+
+            # Core's durable failed-turn closer persists the partial tool rows + PARTIAL_FAILED_TURN_NOTICE.
+            _close_durable_failed_turn(world_mid.agent, mid_result)
+            assert flushed_mid
+            persisted_rows = flushed_mid[-1]
+            assert [row["role"] for row in persisted_rows] == ["user", "assistant", "tool", "assistant"]
+            assert persisted_rows[-1]["content"] == PARTIAL_FAILED_TURN_NOTICE
+            assert persisted_rows[-1].get("display_kind") == "failed_turn"
+
+        world_pre.activate()
+        prior_messages = [
+            {"role": "user", "content": "turn 1"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "tc-old-1",
+                        "type": "function",
+                        "function": {"name": "exec_command", "arguments": '{"command": "pwd"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "tc-old-1", "content": "/tmp"},
+            {"role": "assistant", "content": "finished turn 1"},
+            {"role": "user", "content": "turn 2"},
+        ]
+        state_pre = SimpleNamespace(
+            turn_id="turn-pre-1",
+            user_message="turn 2",
+            original_user_message="turn 2",
+            messages=list(prior_messages),
+            effective_task_id=None,
+            _should_review_memory=False,
+            api_call_count=0,
+            active_system_prompt="",
+        )
+        pre_result = _delegated_runtime_turn(world_pre.agent, state_pre, spec)
+        assert pre_result is None
+        assert len(activated_pre) == 1
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "timeout", "eof", "rpc_error", "unexpected_error"],
+)
+def test_multi_layer_json_secret_redacted_across_run_turn_outcomes(
+    monkeypatch, tmp_path: Path, outcome: str
+) -> None:
+    secret = 'forwarded"quote\\slash\ncredential-91ab'
+    inner = json.dumps({"credential": secret, f"k-{secret}": secret})
+    middle = json.dumps({"payload": inner, inner: secret})
+    outer_dict = {"payload": middle, middle: inner, "two_layer": inner}
+
+    if outcome == "timeout":
+        monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.3)
+
+    probe = McpProbe(
+        acquire=True,
+        bridge=str(tmp_path / f"multi-{outcome}.sock"),
+        bootstrap=secret,
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"multi-{outcome}",
+        session_id=f"sess-multi-{outcome}",
+        mcp=probe,
+    )
+
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-done",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(outer_dict),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-done",
+            "status": "completed",
+            "rawOutput": dict(outer_dict),
+        },
+    ]
+    if outcome != "success":
+        raw_updates.append(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(outer_dict),
+            }
+        )
+
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [json.dumps(outer_dict)]
+        prompt_spec["stopReason"] = "end_turn"
+    elif outcome == "timeout":
+        prompt_spec["hang_after_updates"] = True
+    elif outcome == "eof":
+        prompt_spec["die_after_updates"] = True
+    elif outcome == "rpc_error":
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+    elif outcome == "unexpected_error":
+        prompt_spec["updates_after"] = ["trigger-boom"]
+        prompt_spec["stopReason"] = "end_turn"
+        real_note = session_proc._note_update
+
+        def _boom_on_sentinel(proc, params):
+            real_note(proc, params)
+            upd = params.get("update") if isinstance(params, dict) else None
+            if (
+                isinstance(upd, dict)
+                and upd.get("sessionUpdate") == "agent_message_chunk"
+                and (upd.get("content") or {}).get("text") == "trigger-boom"
+            ):
+                raise RuntimeError("unexpected mid-turn crash")
+
+        monkeypatch.setattr(session_proc, "_note_update", _boom_on_sentinel)
+
+    world.write({"session_id": f"acp-multi-{outcome}", "prompts": [prompt_spec]})
+
+    def _assert_3layer_clean(raw_str: str) -> None:
+        l1 = json.loads(raw_str)
+        l2 = json.loads(l1["payload"])
+        l3 = json.loads(l2["payload"])
+        assert l3["credential"] == "<REDACTED>"
+        assert l3["k-<REDACTED>"] == "<REDACTED>"
+        assert all(secret not in k for k in l3)
+        two = json.loads(l1["two_layer"])
+        assert two["credential"] == "<REDACTED>"
+        l1_json_keys = [k for k in l1 if k not in {"payload", "two_layer"}]
+        assert len(l1_json_keys) == 1
+        assert json.loads(json.loads(l1_json_keys[0])["payload"])["credential"] == "<REDACTED>"
+        assert json.loads(l1[l1_json_keys[0]])["credential"] == "<REDACTED>"
+
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run nested tool",
+            messages=[{"role": "user", "content": "run nested tool"}],
+        )
+        if outcome == "success":
+            assert result["error"] is None
+            _assert_3layer_clean(result["final_response"])
+        elif outcome == "timeout":
+            assert result["error"] == "agy_prompt_timeout"
+        elif outcome == "eof":
+            assert str(result["error"]).startswith("agy_exited:")
+        elif outcome == "rpc_error":
+            assert result["error"] == "overloaded"
+        elif outcome == "unexpected_error":
+            assert result["error"] is not None
+
+        tool_call_args: list[str] = []
+        tool_outputs: dict[str, str] = {}
+        for row in result["messages"]:
+            if row.get("role") == "assistant" and row.get("tool_calls"):
+                for call in row["tool_calls"]:
+                    tool_call_args.append(call["function"]["arguments"])
+            elif row.get("role") == "tool":
+                tool_outputs[row["tool_call_id"]] = row["content"]
+
+        expected_calls = 1 if outcome == "success" else 2
+        assert len(tool_call_args) == expected_calls
+        for arg_str in tool_call_args:
+            _assert_3layer_clean(arg_str)
+
+        assert "tc-done" in tool_outputs
+        _assert_3layer_clean(tool_outputs["tc-done"])
+        if outcome != "success":
+            assert "tc-live" in tool_outputs
+            assert "incomplete" in tool_outputs["tc-live"]
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize("mode", ["alone", "paired"])
+@pytest.mark.parametrize("outcome", ["success", "rpc_error"])
+def test_long_forwarded_secret_redacted_in_run_turn(
+    monkeypatch, tmp_path: Path, mode: str, outcome: str
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    long_secret = 'long"credential\\line\n' + ("x" * 16_385)
+    normal_boot = "normal-bootstrap-42"
+    probe = (
+        McpProbe(acquire=False)
+        if mode == "alone"
+        else McpProbe(
+            acquire=True,
+            bridge=str(tmp_path / f"long-{mode}-{outcome}.sock"),
+            bootstrap=normal_boot,
+        )
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"long-{mode}-{outcome}",
+        session_id=f"sess-long-{mode}-{outcome}",
+        mcp=probe,
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(entries=(), fingerprint="", secrets=(long_secret,)),
+    )
+
+    payload_dict = {
+        "credential": long_secret,
+        f"k-{long_secret}": [long_secret],
+        "nested": json.dumps({"deep": long_secret}),
+        "boot": normal_boot,
+    }
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-long-done",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-long-done",
+            "status": "completed",
+            "rawOutput": dict(payload_dict),
+        },
+    ]
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [json.dumps({"final": long_secret, "boot": normal_boot})]
+        prompt_spec["stopReason"] = "end_turn"
+    else:
+        raw_updates.append(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-long-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(payload_dict),
+            }
+        )
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+
+    world.write({"session_id": f"acp-long-{mode}-{outcome}", "prompts": [prompt_spec]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run long secret tool",
+            messages=[{"role": "user", "content": "run long secret tool"}],
+        )
+        assert long_secret not in str(result)
+        if outcome == "success":
+            assert result["error"] is None
+            final_obj = json.loads(result["final_response"])
+            assert final_obj["final"] == "<REDACTED>"
+            if mode == "paired":
+                assert final_obj["boot"] == "<REDACTED>"
+        else:
+            assert result["error"] == "overloaded"
+
+        arg_rows = [
+            call["function"]["arguments"]
+            for row in result["messages"]
+            if row.get("role") == "assistant" and row.get("tool_calls")
+            for call in row["tool_calls"]
+        ]
+        tool_rows = {
+            row["tool_call_id"]: row["content"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        }
+        assert len(arg_rows) == (1 if outcome == "success" else 2)
+        for arg_str in arg_rows:
+            decoded = json.loads(arg_str)
+            assert decoded["credential"] == "<REDACTED>"
+            assert decoded["k-<REDACTED>"] == ["<REDACTED>"]
+            assert json.loads(decoded["nested"])["deep"] == "<REDACTED>"
+            if mode == "paired":
+                assert decoded["boot"] == "<REDACTED>"
+
+        done_out = json.loads(tool_rows["tc-long-done"])
+        assert done_out["credential"] == "<REDACTED>"
+        assert done_out["k-<REDACTED>"] == ["<REDACTED>"]
+        assert json.loads(done_out["nested"])["deep"] == "<REDACTED>"
+        if outcome != "success":
+            assert "incomplete" in tool_rows["tc-long-live"]
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize("placement", ["arguments", "output", "interim"])
+def test_deep_nested_json_preserves_completed_tool_pairs_in_run_turn(
+    monkeypatch, tmp_path: Path, placement: str
+) -> None:
+    import turn_accounting
+
+    secret = "deep-secret-91ab"
+    deep = "[" * 1500 + json.dumps(secret) + "]" * 1500
+    real_loads = turn_accounting.json.loads
+
+    def _raising_loads(text: str, *args, **kwargs):
+        if text == deep:
+            raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(turn_accounting.json, "loads", _raising_loads)
+
+    probe = McpProbe(
+        acquire=True,
+        bridge=str(tmp_path / f"deep-{placement}.sock"),
+        bootstrap=secret,
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"deep-{placement}",
+        session_id=f"sess-deep-{placement}",
+        mcp=probe,
+    )
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-normal",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {"CommandLine": "echo normal"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-normal",
+            "status": "completed",
+            "rawOutput": {"exit_code": 0, "output": "normal\n"},
+        },
+    ]
+    if placement == "interim":
+        raw_updates.append(
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": json.dumps({"interim": deep})},
+            }
+        )
+    raw_updates.append(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-second",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": {"payload": deep} if placement == "arguments" else {"ok": True},
+        }
+    )
+    raw_updates.append(
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-second",
+            "status": "completed",
+            "rawOutput": {"payload": deep} if placement == "output" else {"ok": True},
+        }
+    )
+    world.write(
+        {
+            "session_id": f"acp-deep-{placement}",
+            "prompts": [
+                {
+                    "raw_updates_before": raw_updates,
+                    "error_after_updates": {"code": -32000, "message": "provider overloaded"},
+                }
+            ],
+        }
+    )
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run deep json turn",
+            messages=[{"role": "user", "content": "run deep json turn"}],
+        )
+        assert result["error"] == "overloaded"
+        assert secret not in str(result)
+        tool_ids = [
+            row["tool_call_id"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        ]
+        assert tool_ids == ["tc-normal", "tc-second"]
+        if placement == "interim":
+            interim_rows = [
+                row["content"]
+                for row in result["messages"]
+                if row.get("role") == "assistant" and isinstance(row.get("content"), str)
+            ]
+            assert any(json.loads(c) == {"interim": "<REDACTED>"} for c in interim_rows)
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize("secret,ordinary", [('credential-91ab"', "credential-91ab"), ("credential-91ab\\", "credential-91ab\nnext")])
+@pytest.mark.parametrize("outcome", ["success", "rpc_error"])
+def test_quote_and_backslash_ending_secrets_keep_valid_json_in_run_turn(
+    monkeypatch, tmp_path: Path, secret: str, ordinary: str, outcome: str
+) -> None:
+    tag = "quote" if secret.endswith('"') else "slash"
+    probe = McpProbe(
+        acquire=True,
+        bridge=str(tmp_path / f"syntax-{tag}-{outcome}.sock"),
+        bootstrap=secret,
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"syntax-{tag}-{outcome}",
+        session_id=f"sess-syntax-{tag}-{outcome}",
+        mcp=probe,
+    )
+    payload = {"credential": secret, "ordinary": ordinary}
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-syn-1",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(payload),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-syn-1",
+            "status": "completed",
+            "rawOutput": dict(payload),
+        },
+    ]
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [json.dumps({"ordinary": ordinary})]
+        prompt_spec["stopReason"] = "end_turn"
+    else:
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+
+    world.write({"session_id": f"acp-syntax-{tag}-{outcome}", "prompts": [prompt_spec]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run syntax check",
+            messages=[{"role": "user", "content": "run syntax check"}],
+        )
+        if outcome == "success":
+            assert result["error"] is None
+            assert json.loads(result["final_response"]) == {"ordinary": ordinary}
+        else:
+            assert result["error"] == "overloaded"
+
+        args_rows = [
+            call["function"]["arguments"]
+            for row in result["messages"]
+            if row.get("role") == "assistant" and row.get("tool_calls")
+            for call in row["tool_calls"]
+        ]
+        tool_rows = [
+            row["content"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        ]
+        assert len(args_rows) == 1
+        assert len(tool_rows) == 1
+        assert json.loads(args_rows[0]) == {"credential": "<REDACTED>", "ordinary": ordinary}
+        assert json.loads(tool_rows[0]) == {"credential": "<REDACTED>", "ordinary": ordinary}
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize("mode", ["alone", "paired"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "timeout", "eof", "rpc_error", "unexpected_error"],
+)
+def test_long_secret_truncated_json_redacted_across_run_turn_outcomes(
+    monkeypatch, tmp_path: Path, mode: str, outcome: str
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    long_secret = 'long"credential\\line\n' + ("x" * 16_385)
+    normal_boot = "normal-bootstrap-42"
+    escaped_1 = json.dumps(long_secret)[1:-1]
+    escaped_2 = json.dumps(escaped_1)[1:-1]
+    cut_1 = json.dumps({"credential": long_secret})[:-1]
+    cut_2 = json.dumps({"payload": json.dumps({"credential": long_secret})})[:-1]
+
+    if outcome == "timeout":
+        monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.3)
+
+    probe = (
+        McpProbe(acquire=False)
+        if mode == "alone"
+        else McpProbe(
+            acquire=True,
+            bridge=str(tmp_path / f"long-trunc-{mode}-{outcome}.sock"),
+            bootstrap=normal_boot,
+        )
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"long-trunc-{mode}-{outcome}",
+        session_id=f"sess-long-trunc-{mode}-{outcome}",
+        mcp=probe,
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(entries=(), fingerprint="", secrets=(long_secret,)),
+    )
+
+    payload_dict = {
+        "trunc_val": cut_1,
+        "trunc_multi": cut_2,
+        cut_1: "key-carried",
+        "boot": normal_boot,
+    }
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-trunc-done",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-trunc-done",
+            "status": "completed",
+            "rawOutput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-trunc-raw",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": {"payload": cut_1, cut_1: "raw-key"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-trunc-raw",
+            "status": "completed",
+            "rawOutput": cut_1,
+        },
+    ]
+    if outcome != "success":
+        raw_updates.append(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-trunc-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(payload_dict),
+            }
+        )
+
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [cut_1]
+        prompt_spec["stopReason"] = "end_turn"
+    elif outcome == "timeout":
+        prompt_spec["hang_after_updates"] = True
+    elif outcome == "eof":
+        prompt_spec["die_after_updates"] = True
+    elif outcome == "rpc_error":
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+    elif outcome == "unexpected_error":
+        prompt_spec["updates_after"] = ["trigger-boom"]
+        prompt_spec["stopReason"] = "end_turn"
+        real_note = session_proc._note_update
+
+        def _boom_on_sentinel(proc, params):
+            real_note(proc, params)
+            upd = params.get("update") if isinstance(params, dict) else None
+            if (
+                isinstance(upd, dict)
+                and upd.get("sessionUpdate") == "agent_message_chunk"
+                and (upd.get("content") or {}).get("text") == "trigger-boom"
+            ):
+                raise RuntimeError("unexpected mid-turn crash")
+
+        monkeypatch.setattr(session_proc, "_note_update", _boom_on_sentinel)
+
+    world.write({"session_id": f"acp-long-trunc-{mode}-{outcome}", "prompts": [prompt_spec]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run long truncated tool",
+            messages=[{"role": "user", "content": "run long truncated tool"}],
+        )
+        serialized_result = str(result)
+        assert long_secret not in serialized_result
+        assert escaped_1 not in serialized_result
+        assert escaped_2 not in serialized_result
+        assert "x" * 1000 not in serialized_result
+
+        if outcome == "success":
+            assert result["error"] is None
+            assert json.loads(result["final_response"] + "}") == {"credential": "<REDACTED>"}
+        elif outcome == "timeout":
+            assert result["error"] == "agy_prompt_timeout"
+        elif outcome == "eof":
+            assert str(result["error"]).startswith("agy_exited:")
+        elif outcome == "rpc_error":
+            assert result["error"] == "overloaded"
+        elif outcome == "unexpected_error":
+            assert result["error"] is not None
+
+        arg_rows = [
+            call["function"]["arguments"]
+            for row in result["messages"]
+            if row.get("role") == "assistant" and row.get("tool_calls")
+            for call in row["tool_calls"]
+        ]
+        tool_rows = {
+            row["tool_call_id"]: row["content"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        }
+        assert len(arg_rows) == (2 if outcome == "success" else 3)
+        for idx, arg_str in enumerate(arg_rows):
+            decoded = json.loads(arg_str)
+            if idx == 1:
+                assert json.loads(decoded["payload"] + "}") == {"credential": "<REDACTED>"}
+                raw_keys = [k for k in decoded if k != "payload"]
+                assert len(raw_keys) == 1
+                assert json.loads(raw_keys[0] + "}") == {"credential": "<REDACTED>"}
+                assert decoded[raw_keys[0]] == "raw-key"
+                continue
+            assert json.loads(decoded["trunc_val"] + "}") == {"credential": "<REDACTED>"}
+            assert json.loads(json.loads(decoded["trunc_multi"] + "}")["payload"]) == {
+                "credential": "<REDACTED>"
+            }
+            trunc_keys = [
+                k for k in decoded if k not in {"trunc_val", "trunc_multi", "boot"}
+            ]
+            assert len(trunc_keys) == 1
+            assert json.loads(trunc_keys[0] + "}") == {"credential": "<REDACTED>"}
+            assert decoded[trunc_keys[0]] == "key-carried"
+            if mode == "paired":
+                assert decoded["boot"] == "<REDACTED>"
+
+        done_out = json.loads(tool_rows["tc-trunc-done"])
+        assert json.loads(done_out["trunc_val"] + "}") == {"credential": "<REDACTED>"}
+        assert json.loads(json.loads(done_out["trunc_multi"] + "}")["payload"]) == {
+            "credential": "<REDACTED>"
+        }
+        out_keys = [
+            k for k in done_out if k not in {"trunc_val", "trunc_multi", "boot"}
+        ]
+        assert len(out_keys) == 1
+        assert json.loads(out_keys[0] + "}") == {"credential": "<REDACTED>"}
+        assert json.loads(tool_rows["tc-trunc-raw"] + "}") == {"credential": "<REDACTED>"}
+        if outcome != "success":
+            assert "incomplete" in tool_rows["tc-trunc-live"]
+    finally:
+        session_proc.close_all()
+
+
+def _wrap_malformed_layers(secret: str, layers: int) -> str:
+    doc = json.dumps({"credential": secret})
+    for _ in range(layers - 1):
+        doc = json.dumps({"payload": doc})
+    return doc[:-1]
+
+
+@pytest.mark.parametrize("mode", ["alone", "paired"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "timeout", "eof", "rpc_error", "unexpected_error"],
+)
+def test_deeply_escaped_malformed_json_redacted_across_run_turn_outcomes(
+    monkeypatch, tmp_path: Path, mode: str, outcome: str
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    long_secret = 'long"credential\\line\n' + ("x" * 16_385)
+    normal_boot = "normal-bootstrap-42"
+    cut_5 = _wrap_malformed_layers(long_secret, 5)
+    cut_6 = _wrap_malformed_layers(long_secret, 6)
+    cut_8 = _wrap_malformed_layers(long_secret, 8)
+    assert len(cut_5) > 16_000
+
+    if outcome == "timeout":
+        monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.3)
+
+    probe = (
+        McpProbe(acquire=False)
+        if mode == "alone"
+        else McpProbe(
+            acquire=True,
+            bridge=str(tmp_path / f"deep-mal-{mode}-{outcome}.sock"),
+            bootstrap=normal_boot,
+        )
+    )
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"deep-mal-{mode}-{outcome}",
+        session_id=f"sess-deep-mal-{mode}-{outcome}",
+        mcp=probe,
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(entries=(), fingerprint="", secrets=(long_secret,)),
+    )
+
+    payload_dict = {
+        "val_5": cut_5,
+        "val_6": cut_6,
+        "val_8": cut_8,
+        cut_5: "key-5",
+        cut_6: "key-6",
+        cut_8: "key-8",
+        "ordinary": "C:\\Users\\alice\\notes",
+        "boot": normal_boot,
+    }
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-deep-dict",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-deep-dict",
+            "status": "completed",
+            "rawOutput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-deep-raw",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": {"payload": cut_6, cut_8: "raw-key"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-deep-raw",
+            "status": "completed",
+            "rawOutput": cut_5,
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-deep-exec",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {"CommandLine": cut_5},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-deep-exec",
+            "status": "completed",
+            "rawOutput": {"exit_code": 0, "output": cut_6},
+        },
+    ]
+    if outcome != "success":
+        raw_updates.append(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-deep-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(payload_dict),
+            }
+        )
+
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [cut_5]
+        prompt_spec["stopReason"] = "end_turn"
+    elif outcome == "timeout":
+        prompt_spec["hang_after_updates"] = True
+    elif outcome == "eof":
+        prompt_spec["die_after_updates"] = True
+    elif outcome == "rpc_error":
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+    elif outcome == "unexpected_error":
+        prompt_spec["updates_after"] = ["trigger-boom"]
+        prompt_spec["stopReason"] = "end_turn"
+        real_note = session_proc._note_update
+
+        def _boom_on_sentinel(proc, params):
+            real_note(proc, params)
+            upd = params.get("update") if isinstance(params, dict) else None
+            if (
+                isinstance(upd, dict)
+                and upd.get("sessionUpdate") == "agent_message_chunk"
+                and (upd.get("content") or {}).get("text") == "trigger-boom"
+            ):
+                raise RuntimeError("unexpected mid-turn crash")
+
+        monkeypatch.setattr(session_proc, "_note_update", _boom_on_sentinel)
+
+    world.write({"session_id": f"acp-deep-mal-{mode}-{outcome}", "prompts": [prompt_spec]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run deeply escaped malformed tool",
+            messages=[{"role": "user", "content": "run deeply escaped malformed tool"}],
+        )
+        serialized_result = str(result)
+        assert long_secret not in serialized_result
+        assert "credential" not in serialized_result
+        assert "x" * 1000 not in serialized_result
+
+        if outcome == "success":
+            assert result["error"] is None
+            assert result["final_response"] == "<REDACTED>"
+        elif outcome == "timeout":
+            assert result["error"] == "agy_prompt_timeout"
+        elif outcome == "eof":
+            assert str(result["error"]).startswith("agy_exited:")
+        elif outcome == "rpc_error":
+            assert result["error"] == "overloaded"
+        elif outcome == "unexpected_error":
+            assert result["error"] is not None
+
+        arg_rows = [
+            call["function"]["arguments"]
+            for row in result["messages"]
+            if row.get("role") == "assistant" and row.get("tool_calls")
+            for call in row["tool_calls"]
+        ]
+        tool_rows = {
+            row["tool_call_id"]: row["content"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        }
+        assert len(arg_rows) == (3 if outcome == "success" else 4)
+
+        # Tool 0 (and live tool 3 on failure): structured dict with 5/6/8-layer malformed values & keys.
+        for idx in (0,) if outcome == "success" else (0, 3):
+            decoded = json.loads(arg_rows[idx])
+            assert decoded["val_5"] == "<REDACTED>"
+            assert decoded["val_6"] == "<REDACTED>"
+            assert decoded["val_8"] == "<REDACTED>"
+            assert decoded["ordinary"] == "C:\\Users\\alice\\notes"
+            assert "<REDACTED>" in decoded
+            if mode == "paired":
+                assert decoded["boot"] == "<REDACTED>"
+            else:
+                assert decoded["boot"] == normal_boot
+
+        # Tool 1: raw output (>16,000 chars) redacted BEFORE transcript truncation.
+        assert json.loads(arg_rows[1]) == {"<REDACTED>": "raw-key", "payload": "<REDACTED>"}
+        assert tool_rows["tc-deep-raw"] == "<REDACTED>"
+
+        # Tool 2: exec_command command & output (>16,000 chars) redacted BEFORE truncation.
+        assert json.loads(arg_rows[2]) == {"command": "<REDACTED>"}
+        assert json.loads(tool_rows["tc-deep-exec"]) == {"exit_code": 0, "output": "<REDACTED>"}
+
+        # Tool 0 output: structured dict redacted cleanly with ordinary preserved.
+        done_out = json.loads(tool_rows["tc-deep-dict"])
+        assert done_out["val_5"] == "<REDACTED>"
+        assert done_out["val_6"] == "<REDACTED>"
+        assert done_out["val_8"] == "<REDACTED>"
+        assert done_out["ordinary"] == "C:\\Users\\alice\\notes"
+        assert "<REDACTED>" in done_out
+        if outcome != "success":
+            assert "incomplete" in tool_rows["tc-deep-live"]
+    finally:
+        session_proc.close_all()
+
+
+@pytest.mark.parametrize("layers", [5, 6, 8])
+def test_deeply_escaped_malformed_final_response_redacted_in_run_turn(
+    monkeypatch, tmp_path: Path, layers: int
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    long_secret = 'long"credential\\line\n' + ("x" * 16_385)
+    cut = _wrap_malformed_layers(long_secret, layers)
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"deep-final-l{layers}",
+        session_id=f"sess-deep-final-l{layers}",
+        mcp=McpProbe(acquire=False),
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(entries=(), fingerprint="", secrets=(long_secret,)),
+    )
+    world.write(
+        {
+            "session_id": f"acp-deep-final-l{layers}",
+            "prompts": [{"updates_after": [cut], "stopReason": "end_turn"}],
+        }
+    )
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="echo deeply escaped",
+            messages=[{"role": "user", "content": "echo deeply escaped"}],
+        )
+        assert result["error"] is None
+        assert result["final_response"] == "<REDACTED>"
+        assert "x" * 1000 not in str(result)
+    finally:
+        session_proc.close_all()
+
+
+def _encode_json_layers(secret: str, layers: int) -> str:
+    encoded = secret
+    for _ in range(layers):
+        encoded = json.dumps(encoded)[1:-1]
+    return encoded
+
+
+@pytest.mark.parametrize("short_kind", ["prefix", "suffix", "interior"])
+@pytest.mark.parametrize(
+    "outcome",
+    ["success", "timeout", "eof", "rpc_error", "unexpected_error"],
+)
+def test_mixed_verbatim_and_deeply_escaped_substring_secret_redacted_across_run_turn_outcomes(
+    monkeypatch, tmp_path: Path, short_kind: str, outcome: str
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    tail_block = "K7fQ2mZ9pR4tX8vB1nC6hJ3sD5gL0wY"
+    tail = (tail_block * 470)[:16_500]
+    long_secret = 'sk-live-9f8e7d"Q\\Z\n' + tail
+    short_secret = {
+        "prefix": "sk-live-9f8e7d",
+        "suffix": tail[-20:],
+        "interior": tail[100:130],
+    }[short_kind]
+
+    mixed_5 = f"SHALLOW {long_secret} DEEP {_encode_json_layers(long_secret, 5)} CUT"
+    mixed_6 = f"SHALLOW {long_secret} DEEP {_encode_json_layers(long_secret, 6)} CUT"
+    mixed_8 = f"SHALLOW {long_secret} DEEP {_encode_json_layers(long_secret, 8)} CUT"
+    positive_ctrl = f"SHALLOW {long_secret} and path C:\\Users\\alice\\notes"
+    expected_pos = "SHALLOW <REDACTED> and path C:\\Users\\alice\\notes"
+    assert len(mixed_5) > 16_000
+
+    if outcome == "timeout":
+        monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.3)
+
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name=f"r7-{short_kind}-{outcome}",
+        session_id=f"sess-r7-{short_kind}-{outcome}",
+        mcp=McpProbe(acquire=False),
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(
+            entries=(), fingerprint="", secrets=(long_secret, short_secret)
+        ),
+    )
+
+    payload_dict = {
+        "val_5": mixed_5,
+        "val_6": mixed_6,
+        "val_8": mixed_8,
+        mixed_5: "key-5",
+        mixed_6: "key-6",
+        mixed_8: "key-8",
+        "positive": positive_ctrl,
+        "ordinary": "C:\\Users\\alice\\file.txt",
+    }
+    raw_updates: list[dict] = [
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-r7-dict",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-r7-dict",
+            "status": "completed",
+            "rawOutput": dict(payload_dict),
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-r7-raw",
+            "name": "rpc_call",
+            "status": "pending",
+            "rawInput": {"payload": mixed_6, mixed_8: "raw-key"},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-r7-raw",
+            "status": "completed",
+            "rawOutput": mixed_5,
+        },
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-r7-exec",
+            "name": "run_command",
+            "kind": "execute",
+            "status": "pending",
+            "rawInput": {"CommandLine": mixed_5},
+        },
+        {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "tc-r7-exec",
+            "status": "completed",
+            "rawOutput": {"exit_code": 0, "output": mixed_6},
+        },
+    ]
+    if outcome != "success":
+        raw_updates.append(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-r7-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(payload_dict),
+            }
+        )
+
+    prompt_spec: dict = {"raw_updates_before": raw_updates}
+    if outcome == "success":
+        prompt_spec["updates_after"] = [mixed_5]
+        prompt_spec["stopReason"] = "end_turn"
+    elif outcome == "timeout":
+        prompt_spec["hang_after_updates"] = True
+    elif outcome == "eof":
+        prompt_spec["die_after_updates"] = True
+    elif outcome == "rpc_error":
+        prompt_spec["error_after_updates"] = {"code": -32000, "message": "provider overloaded"}
+    elif outcome == "unexpected_error":
+        prompt_spec["updates_after"] = ["trigger-boom"]
+        prompt_spec["stopReason"] = "end_turn"
+        real_note = session_proc._note_update
+
+        def _boom_on_sentinel(proc, params):
+            real_note(proc, params)
+            upd = params.get("update") if isinstance(params, dict) else None
+            if (
+                isinstance(upd, dict)
+                and upd.get("sessionUpdate") == "agent_message_chunk"
+                and (upd.get("content") or {}).get("text") == "trigger-boom"
+            ):
+                raise RuntimeError("unexpected mid-turn crash")
+
+        monkeypatch.setattr(session_proc, "_note_update", _boom_on_sentinel)
+
+    world.write({"session_id": f"acp-r7-{short_kind}-{outcome}", "prompts": [prompt_spec]})
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="run mixed verbatim deep secret turn",
+            messages=[{"role": "user", "content": "run mixed verbatim deep secret turn"}],
+        )
+        serialized = str(result)
+        assert long_secret not in serialized
+        assert short_secret not in serialized
+        assert tail_block not in serialized
+
+        if outcome == "success":
+            assert result["error"] is None
+            assert result["final_response"] == "<REDACTED>"
+        elif outcome == "timeout":
+            assert result["error"] == "agy_prompt_timeout"
+        elif outcome == "eof":
+            assert str(result["error"]).startswith("agy_exited:")
+        elif outcome == "rpc_error":
+            assert result["error"] == "overloaded"
+        elif outcome == "unexpected_error":
+            assert result["error"] is not None
+
+        arg_rows = [
+            call["function"]["arguments"]
+            for row in result["messages"]
+            if row.get("role") == "assistant" and row.get("tool_calls")
+            for call in row["tool_calls"]
+        ]
+        tool_rows = {
+            row["tool_call_id"]: row["content"]
+            for row in result["messages"]
+            if row.get("role") == "tool"
+        }
+        assert len(arg_rows) == (3 if outcome == "success" else 4)
+
+        for idx in (0,) if outcome == "success" else (0, 3):
+            decoded = json.loads(arg_rows[idx])
+            assert decoded["val_5"] == "<REDACTED>"
+            assert decoded["val_6"] == "<REDACTED>"
+            assert decoded["val_8"] == "<REDACTED>"
+            assert decoded["positive"] == expected_pos
+            assert decoded["ordinary"] == "C:\\Users\\alice\\file.txt"
+            assert "<REDACTED>" in decoded
+
+        assert json.loads(arg_rows[1]) == {"<REDACTED>": "raw-key", "payload": "<REDACTED>"}
+        assert tool_rows["tc-r7-raw"] == "<REDACTED>"
+        assert json.loads(arg_rows[2]) == {"command": "<REDACTED>"}
+        assert json.loads(tool_rows["tc-r7-exec"]) == {"exit_code": 0, "output": "<REDACTED>"}
+
+        done_out = json.loads(tool_rows["tc-r7-dict"])
+        assert done_out["val_5"] == "<REDACTED>"
+        assert done_out["val_6"] == "<REDACTED>"
+        assert done_out["val_8"] == "<REDACTED>"
+        assert done_out["positive"] == expected_pos
+        assert done_out["ordinary"] == "C:\\Users\\alice\\file.txt"
+        assert "<REDACTED>" in done_out
+        if outcome != "success":
+            assert "incomplete" in tool_rows["tc-r7-live"]
+    finally:
+        session_proc.close_all()
+
+
+def test_verbatim_secret_with_ordinary_backslash_final_response_not_over_redacted_in_run_turn(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from session_config import ForwardedMcpConfig
+
+    long_secret = 'sk-live-9f8e7d"Q\\Z\n-TAILSECRET-42'
+    prefix_secret = "sk-live-9f8e7d"
+    positive_ctrl = f"SHALLOW {long_secret} and path C:\\Users\\alice\\notes"
+    world = boot(
+        monkeypatch,
+        tmp_path,
+        name="r7-positive-ctrl",
+        session_id="sess-r7-positive-ctrl",
+        mcp=McpProbe(acquire=False),
+    )
+    monkeypatch.setattr(session_proc, "should_forward_mcp_servers", lambda: True)
+    monkeypatch.setattr(
+        session_proc,
+        "load_forwarded_mcp_servers",
+        lambda: ForwardedMcpConfig(
+            entries=(), fingerprint="", secrets=(long_secret, prefix_secret)
+        ),
+    )
+    world.write(
+        {
+            "session_id": "acp-r7-positive-ctrl",
+            "prompts": [{"updates_after": [positive_ctrl], "stopReason": "end_turn"}],
+        }
+    )
+    try:
+        result = runtime.run_turn(
+            world.agent,
+            user_message="echo positive control",
+            messages=[{"role": "user", "content": "echo positive control"}],
+        )
+        assert result["error"] is None
+        assert result["final_response"] == "SHALLOW <REDACTED> and path C:\\Users\\alice\\notes"
+        assert long_secret not in str(result)
+        assert prefix_secret not in str(result)
+    finally:
         session_proc.close_all()

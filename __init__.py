@@ -6,9 +6,11 @@ from dataclasses import fields
 from typing import Any
 
 from agent.delegated_runtime import DelegatedRuntimeSpec
-from agent.turn_recovery import activate_delegated_runtime_fallback
-from providers import register_provider, unregister_provider
+import providers as _providers
+from providers import register_provider
 from providers.base import ProviderProfile
+
+unregister_provider = getattr(_providers, "unregister_provider", None)
 
 try:
     from .approval_policy import set_surface_fn
@@ -32,12 +34,14 @@ except ImportError:
 
 try:
     from .runtime import (
+        activate_fallback,
         close_session as runtime_close_session,
         compact_session,
         run_turn,
     )
 except ImportError:
     from runtime import (
+        activate_fallback,
         close_session as runtime_close_session,
         compact_session,
         run_turn,
@@ -98,15 +102,27 @@ def _is_exact_billing(value: Any) -> bool:
     return text.strip().lower() == "billing"
 
 
+def _unregister_provider(name: str, *, expected: Any = None) -> None:
+    if callable(unregister_provider):
+        unregister_provider(name, expected=expected)
+
+
 def register(ctx: Any) -> None:
     """Publish the provider and delegated runtime when the capability is granted.
 
-    The capability check returns before ``register_provider``. ``session_surface``
+    The capability check returns before ``register_provider``. Registration
+    fails up front when ``providers.unregister_provider`` is absent so unload
+    and rollback can never leak a live provider profile. ``session_surface``
     is stored and not called. Unload reaps children and unregisters this profile.
     """
     global _PROFILE
     if not ctx.has_capability("delegated_runtime"):
         return
+    if not callable(unregister_provider):
+        raise RuntimeError(
+            "hermes-agy requires providers.unregister_provider for reversible "
+            "provider registration; upgrade Hermes Agent to a compatible build."
+        )
     set_surface_fn(ctx.session_surface)
     extras: dict[str, Any] = {}
     profile_fields = {item.name for item in fields(ProviderProfile)}
@@ -145,7 +161,7 @@ def register(ctx: Any) -> None:
             DelegatedRuntimeSpec(
                 api_mode="agy_acp_delegated",
                 run_turn=run_turn,
-                activate_fallback=activate_delegated_runtime_fallback,
+                activate_fallback=activate_fallback,
                 owns_authoritative_thread=True,
                 supports_hermes_compaction=False,
                 refuses_checkpoint_required=True,
@@ -156,7 +172,7 @@ def register(ctx: Any) -> None:
         )
         ctx.on_unload(_unload)
     except Exception:
-        unregister_provider("hermes-agy", expected=profile)
+        _unregister_provider("hermes-agy", expected=profile)
         _PROFILE = None
         set_surface_fn(None)
         raise
@@ -169,4 +185,4 @@ def _unload() -> None:
     profile = _PROFILE
     _PROFILE = None
     if profile is not None:
-        unregister_provider("hermes-agy", expected=profile)
+        _unregister_provider("hermes-agy", expected=profile)

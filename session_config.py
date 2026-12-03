@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -54,6 +55,8 @@ __all__ = [
     "resolve_thought_level",
     "resolve_acp_mode",
     "plugin_config_flag",
+    "resolve_prompt_timeout",
+    "resolve_prompt_max_timeout",
     "should_forward_mcp_servers",
     "should_include_project_dirs",
     "load_forwarded_mcp_servers",
@@ -76,6 +79,7 @@ HERMES_TOOL_GUIDANCE: str = (
     "- Multi-session: intercom, session_role, kanban_* (never swarm/conversations).\n"
     "- Skills & external MCP/connectors: skills_list/skill_view; tool_search/tool_describe/tool_call.\n"
     "- Subagents: delegate_task for Hermes-tracked work; native invoke_subagent OK for quick in-turn read-only research.\n"
+    "- Never leave native run_command background tasks running at turn end (they hold session/prompt open silently until idle timeout; use delegate_task for async multi-minute work).\n"
     "- Files, shell, search_web: native tools."
 )
 
@@ -955,6 +959,72 @@ def should_forward_mcp_servers(config: dict[str, Any] | None = None) -> bool:
 def should_include_project_dirs(config: dict[str, Any] | None = None) -> bool:
     """True when ``projects.db`` sibling folders are explicitly opted in."""
     return plugin_config_flag("include_project_dirs", default=False, config=config)
+
+
+_MAX_CONFIGURED_TIMEOUT = 86400.0
+
+
+def _positive_finite_float(value: Any) -> float | None:
+    """Parse ``value`` as a positive finite float capped at 86400s, or ``None`` when invalid."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            parsed = float(value)
+        except OverflowError:
+            return None
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = float(text)
+        except (OverflowError, ValueError):
+            return None
+    else:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return min(parsed, _MAX_CONFIGURED_TIMEOUT)
+
+
+def _plugin_config_positive_float(
+    key: str, *, default: float, config: dict[str, Any] | None = None
+) -> float:
+    """Read a positive finite float from ``plugins.entries.hermes-agy.config.<key>``.
+
+    Falls back to ``plugins.entries.hermes-agy.<key>`` and
+    ``plugins.entries.hermes-agy.settings.<key>`` when absent from ``config``.
+    Invalid, non-positive, non-finite, overflowing, or unreadable values return
+    ``default``; huge finite values clamp to ``_MAX_CONFIGURED_TIMEOUT`` (86400s).
+    """
+    entry = _plugin_config_entry(config)
+    nested_cfg = entry.get("config")
+    if isinstance(nested_cfg, dict) and key in nested_cfg:
+        parsed = _positive_finite_float(nested_cfg.get(key))
+        return parsed if parsed is not None else float(default)
+    if key in entry:
+        parsed = _positive_finite_float(entry.get(key))
+        return parsed if parsed is not None else float(default)
+    nested_settings = entry.get("settings")
+    if isinstance(nested_settings, dict) and key in nested_settings:
+        parsed = _positive_finite_float(nested_settings.get(key))
+        return parsed if parsed is not None else float(default)
+    return float(default)
+
+
+def resolve_prompt_timeout(
+    *, default: float = 300.0, config: dict[str, Any] | None = None
+) -> float:
+    """Resolve the prompt idle timeout from plugin config, defaulting to ``default``."""
+    return _plugin_config_positive_float("prompt_timeout", default=default, config=config)
+
+
+def resolve_prompt_max_timeout(
+    *, default: float = 1800.0, config: dict[str, Any] | None = None
+) -> float:
+    """Resolve the prompt hard ceiling from plugin config, defaulting to ``default``."""
+    return _plugin_config_positive_float("prompt_max_timeout", default=default, config=config)
 
 
 def _plugin_config_mode() -> str:

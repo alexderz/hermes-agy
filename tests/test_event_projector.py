@@ -405,8 +405,8 @@ def test_tool_card_display_args_are_redacted_but_transcript_args_are_verbatim() 
     assert json.loads(arguments) == raw_input
 
 
-def test_extra_secrets_are_scrubbed_from_live_tool_cards_only() -> None:
-    secret = "opaque-forwarded-credential"
+def test_extra_secrets_are_scrubbed_from_live_tool_cards_and_projected_rows() -> None:
+    secret = 'opaque"forwarded\\cred\nline2'
     agent = RecordingAgent()
     projector = AcpTurnProjector(agent, extra_secrets=(secret,))
 
@@ -416,7 +416,7 @@ def test_extra_secrets_are_scrubbed_from_live_tool_cards_only() -> None:
                 "sessionUpdate": "tool_call",
                 "toolCallId": "call_3",
                 "name": "mcp_hermes-tools_todo_list",
-                "rawInput": {"action": "list", "token": secret},
+                "rawInput": {"action": "list", "token": secret, f"key-{secret}": "v"},
                 "status": "in_progress",
             }
         }
@@ -431,17 +431,57 @@ def test_extra_secrets_are_scrubbed_from_live_tool_cards_only() -> None:
             }
         }
     )
+    projector.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_4",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": f"run {secret}"},
+                "status": "in_progress",
+            }
+        }
+    )
+    # Secret straddling the 16k transcript truncation boundary is scrubbed before truncation.
+    prefix = "x" * (16000 - 5)
+    projector.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_4",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output": f"{prefix}{secret} tail"},
+            }
+        }
+    )
 
     call_id, name, shown = agent.starts[0]
     assert (call_id, name) == ("call_3", "todo_list")
     assert shown["token"] == "<REDACTED>"
+    assert "key-<REDACTED>" in shown
     assert secret not in repr(agent.progress)
     assert agent.completions[0][2]["token"] == "<REDACTED>"
     assert agent.completions[0][3] == "echo <REDACTED>"
 
     projection = projector.finish()
-    arguments = projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"]
-    assert json.loads(arguments)["token"] == secret
+    decoded_args_3 = json.loads(
+        projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"]
+    )
+    assert decoded_args_3["token"] == "<REDACTED>"
+    assert "key-<REDACTED>" in decoded_args_3
+    assert all(secret not in k for k in decoded_args_3)
+    assert projection.projected_messages[1]["content"] == "echo <REDACTED>"
+
+    decoded_args_4 = json.loads(
+        projection.projected_messages[2]["tool_calls"][0]["function"]["arguments"]
+    )
+    assert decoded_args_4["command"] == "run <REDACTED>"
+    decoded_out_4 = json.loads(projection.projected_messages[3]["content"])
+    assert decoded_out_4["exit_code"] == 0
+    assert secret not in decoded_out_4["output"]
+    assert "opaque" not in decoded_out_4["output"]
+    assert decoded_out_4["output"].endswith("<REDA") or "<REDACTED>" in decoded_out_4["output"]
 
 
 def test_interim_commentary_is_flushed_and_separated_from_final_answer() -> None:
@@ -882,4 +922,309 @@ def test_display_redaction_fails_closed_when_redaction_raises(monkeypatch, caplo
     # Only the exception type is logged: never the text that failed to redact.
     assert "RuntimeError" in caplog.text
     assert "notes.txt" not in caplog.text
+
+
+def test_partial_messages_preserves_tools_and_text_without_empty_reply() -> None:
+    # 1. Silent turn with no output or tool calls yields [] (no invented empty assistant row).
+    empty_agent = RecordingAgent()
+    empty_proj = AcpTurnProjector(empty_agent)
+    assert empty_proj.partial_messages() == []
+
+    # 2. Completed tool + in-flight tool + interim commentary are all preserved cleanly.
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent)
+    proj.on_update(_chunk("agent_message_chunk", "Running command..."))
+    proj.on_update(_tool_call(toolCallId="c1", name="run_command", rawInput={"CommandLine": "ls"}))
+    proj.on_update(_completed_update(toolCallId="c1", rawOutput={"exit_code": 0, "output": "a.py"}))
+    proj.on_update(_tool_call(toolCallId="c2", name="run_command", rawInput={"CommandLine": "sleep 999"}))
+
+    rows = proj.partial_messages()
+    assert [row["role"] for row in rows] == ["assistant", "assistant", "tool", "assistant", "tool"]
+    assert rows[0] == {"role": "assistant", "content": "Running command..."}
+    assert rows[1]["tool_calls"][0]["id"] == "c1"
+    assert rows[2]["tool_call_id"] == "c1"
+    assert rows[3]["tool_calls"][0]["id"] == "c2"
+    assert rows[4]["tool_call_id"] == "c2"
+    assert "incomplete" in rows[4]["content"]
+
+    # 3. Trailing streamed text before failure is kept and streamed text state is reset.
+    text_agent = RecordingAgent()
+    text_proj = AcpTurnProjector(text_agent)
+    text_proj.on_update(_chunk("agent_message_chunk", "Halfway answer"))
+    text_rows = text_proj.partial_messages()
+    assert text_rows == [{"role": "assistant", "content": "Halfway answer"}]
+    assert text_agent._current_streamed_assistant_text == ""
+
+
+def test_projector_scrubs_multi_layer_json_secrets_across_finish_and_partial() -> None:
+    secret = 'forwarded"quote\\slash\ncredential-91ab'
+    inner = json.dumps({"credential": secret, f"k-{secret}": secret})
+    middle = json.dumps({"payload": inner, inner: secret})
+    outer_dict = {"payload": middle, middle: inner, "two_layer": inner}
+    outer_json = json.dumps(outer_dict)
+
+    def _assert_decoded_clean(raw_str: str) -> None:
+        l1 = json.loads(raw_str)
+        l2 = json.loads(l1["payload"])
+        l3 = json.loads(l2["payload"])
+        assert l3["credential"] == "<REDACTED>"
+        assert l3["k-<REDACTED>"] == "<REDACTED>"
+        assert all(secret not in k for k in l3)
+        two = json.loads(l1["two_layer"])
+        assert two["credential"] == "<REDACTED>"
+        l1_json_keys = [k for k in l1 if k not in {"payload", "two_layer"}]
+        assert len(l1_json_keys) == 1
+        assert json.loads(json.loads(l1_json_keys[0])["payload"])["credential"] == "<REDACTED>"
+        assert json.loads(l1[l1_json_keys[0]])["credential"] == "<REDACTED>"
+
+    # 1. Successful turn: generic tool + exec_command with 3-layer JSON secrets in args & outputs.
+    agent_ok = RecordingAgent()
+    proj_ok = AcpTurnProjector(agent_ok, extra_secrets=(secret,))
+    proj_ok.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-gen",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(outer_dict),
+            }
+        }
+    )
+    proj_ok.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-gen",
+                "status": "completed",
+                "rawOutput": dict(outer_dict),
+            }
+        }
+    )
+    proj_ok.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-sh",
+                "name": "run_command",
+                "kind": "execute",
+                "status": "pending",
+                "rawInput": {"CommandLine": outer_json},
+            }
+        }
+    )
+    proj_ok.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-sh",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output": outer_json},
+            }
+        }
+    )
+
+    projection = proj_ok.finish()
+    _assert_decoded_clean(
+        projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"]
+    )
+    _assert_decoded_clean(projection.projected_messages[1]["content"])
+
+    sh_args = json.loads(
+        projection.projected_messages[2]["tool_calls"][0]["function"]["arguments"]
+    )
+    _assert_decoded_clean(sh_args["command"])
+    sh_out = json.loads(projection.projected_messages[3]["content"])
+    assert sh_out["exit_code"] == 0
+    _assert_decoded_clean(sh_out["output"])
+
+    # Live display cards also scrubbed across all layers.
+    _assert_decoded_clean(json.dumps(agent_ok.starts[0][2], ensure_ascii=False))
+    _assert_decoded_clean(agent_ok.completions[0][3])
+    _assert_decoded_clean(agent_ok.completions[1][3])
+
+    # 2. Mid-turn partial_messages: completed tool + in-flight tool with 3-layer JSON secrets.
+    agent_fail = RecordingAgent()
+    proj_fail = AcpTurnProjector(agent_fail, extra_secrets=(secret,))
+    proj_fail.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-done",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(outer_dict),
+            }
+        }
+    )
+    proj_fail.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-done",
+                "status": "completed",
+                "rawOutput": dict(outer_dict),
+            }
+        }
+    )
+    proj_fail.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-live",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": dict(outer_dict),
+            }
+        }
+    )
+
+    partial = proj_fail.partial_messages()
+    assert [row["role"] for row in partial] == ["assistant", "tool", "assistant", "tool"]
+    _assert_decoded_clean(partial[0]["tool_calls"][0]["function"]["arguments"])
+    _assert_decoded_clean(partial[1]["content"])
+    _assert_decoded_clean(partial[2]["tool_calls"][0]["function"]["arguments"])
+    assert "incomplete" in partial[3]["content"]
+
+
+def test_complete_tool_marks_completed_after_extraction_and_keeps_partial_pairs(monkeypatch) -> None:
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent, extra_secrets=("secret-91ab",))
+    proj.on_update(_tool_call(toolCallId="c1", name="run_command", rawInput={"CommandLine": "echo ok"}))
+    proj.on_update(_completed_update(toolCallId="c1", rawOutput={"exit_code": 0, "output": "ok"}))
+    proj.on_update(_tool_call(toolCallId="c2", name="rpc_call", rawInput={"arg": "secret-91ab"}))
+
+    real_extract = event_projector.extract_tool_output
+
+    def _boom_on_c2(update, name, *, extra_secrets=()):
+        if update.get("toolCallId") == "c2":
+            raise RuntimeError("output extraction exploded")
+        return real_extract(update, name, extra_secrets=extra_secrets)
+
+    monkeypatch.setattr(event_projector, "extract_tool_output", _boom_on_c2)
+    with pytest.raises(RuntimeError, match="output extraction exploded"):
+        proj.on_update(_completed_update(toolCallId="c2", rawOutput={"ok": True}))
+
+    # c2 must not be marked completed_emitted, so partial_messages retains c1 AND synthesizes c2.
+    assert proj._tools["c1"].completed_emitted is True
+    assert proj._tools["c2"].completed_emitted is False
+    partial = proj.partial_messages()
+    assert [row["role"] for row in partial] == ["assistant", "tool", "assistant", "tool"]
+    assert partial[0]["tool_calls"][0]["id"] == "c1"
+    assert partial[1]["tool_call_id"] == "c1"
+    assert partial[2]["tool_calls"][0]["id"] == "c2"
+    assert json.loads(partial[2]["tool_calls"][0]["function"]["arguments"]) == {"arg": "<REDACTED>"}
+    assert partial[3]["tool_call_id"] == "c2"
+    assert "incomplete" in partial[3]["content"]
+
+
+def test_projector_handles_deep_nested_json_without_losing_completed_tools(monkeypatch) -> None:
+    import turn_accounting
+
+    secret = "deep-secret-91ab"
+    deep = "[" * 1500 + json.dumps(secret) + "]" * 1500
+    real_loads = turn_accounting.json.loads
+
+    def _raising_loads(text: str, *args, **kwargs):
+        if text == deep:
+            raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(turn_accounting.json, "loads", _raising_loads)
+
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent, extra_secrets=(secret,))
+    # Completed normal tool first
+    proj.on_update(_tool_call(toolCallId="c-ok", name="run_command", rawInput={"CommandLine": "echo hi"}))
+    proj.on_update(_completed_update(toolCallId="c-ok", rawOutput={"exit_code": 0, "output": "hi"}))
+    # Deeply nested JSON in interim assistant text, tool arguments, and tool output
+    proj.on_update(_chunk("agent_message_chunk", json.dumps({"interim": deep})))
+    proj.on_update(_tool_call(toolCallId="c-deep", name="rpc_call", rawInput={"payload": deep}))
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-deep",
+                "status": "completed",
+                "rawOutput": {"payload": deep},
+            }
+        }
+    )
+
+    projection = proj.finish()
+    turn_accounting.redact_projected_messages(projection.projected_messages, extra_secrets=(secret,))
+    assert projection.tool_iterations == 2
+    assert secret not in str(projection.projected_messages)
+    assert projection.projected_messages[0]["tool_calls"][0]["id"] == "c-ok"
+    assert projection.projected_messages[1]["tool_call_id"] == "c-ok"
+    assert json.loads(projection.projected_messages[2]["content"]) == {"interim": "<REDACTED>"}
+    assert projection.projected_messages[3]["tool_calls"][0]["id"] == "c-deep"
+    assert json.loads(projection.projected_messages[3]["tool_calls"][0]["function"]["arguments"]) == {
+        "payload": "<REDACTED>"
+    }
+    assert json.loads(projection.projected_messages[4]["content"]) == {"payload": "<REDACTED>"}
+
+
+def test_projector_bounds_scrub_visits_for_large_raw_structured_inputs(monkeypatch) -> None:
+    import turn_accounting
+
+    secret = "tail-secret-91ab"
+    limit = 200
+    monkeypatch.setattr(turn_accounting, "_MAX_SCRUB_NODES", limit)
+    orig_value = turn_accounting._scrub_json_value
+    calls = 0
+    per_pass: list[int] = []
+    pass_depth = 0
+
+    def _counted_value(*args, **kwargs):
+        nonlocal calls, pass_depth
+        calls += 1
+        if pass_depth == 0:
+            per_pass.append(0)
+        per_pass[-1] += 1
+        pass_depth += 1
+        try:
+            return orig_value(*args, **kwargs)
+        finally:
+            pass_depth -= 1
+
+    monkeypatch.setattr(turn_accounting, "_scrub_json_value", _counted_value)
+
+    huge_items = ["ordinary"] * 49_999 + [secret]
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent, extra_secrets=(secret,))
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "c-huge",
+                "name": "rpc_call",
+                "status": "pending",
+                "rawInput": {"items": huge_items},
+            }
+        }
+    )
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "c-huge",
+                "status": "completed",
+                "rawOutput": {"items": huge_items},
+            }
+        }
+    )
+    projection = proj.finish()
+
+    # Every scrub pass is bounded to <= _MAX_SCRUB_NODES (never traverses or copies 50,000 items).
+    assert per_pass
+    assert max(per_pass) <= limit, per_pass
+    assert calls < 2_000, calls
+    args_decoded = json.loads(projection.projected_messages[0]["tool_calls"][0]["function"]["arguments"])
+    assert len(args_decoded["items"]) <= limit
+    assert args_decoded["items"][-1] == "<REDACTED>"
+    assert secret not in str(projection.projected_messages)
+    out_decoded = json.loads(projection.projected_messages[1]["content"])
+    assert len(out_decoded["items"]) <= limit
+    assert out_decoded["items"][-1] == "<REDACTED>"
 

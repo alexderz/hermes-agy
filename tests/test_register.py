@@ -201,7 +201,7 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         pkg_runtime = sys.modules[f"{module_name}.runtime"]
         assert loaded.api_mode == "agy_acp_delegated"
         assert loaded.run_turn is module.run_turn
-        assert loaded.activate_fallback is activate_delegated_runtime_fallback
+        assert loaded.activate_fallback is pkg_runtime.activate_fallback
         assert loaded.owns_authoritative_thread is True
         assert loaded.supports_hermes_compaction is False
         assert loaded.refuses_checkpoint_required is True
@@ -488,4 +488,59 @@ def test_register_rolls_back_when_unload_hook_fails() -> None:
         assert get_provider_profile("hermes-agy") is None
     finally:
         unregister_provider("hermes-agy")
+        _drop(module_name)
+
+
+def test_register_fails_cleanly_when_unregister_provider_is_absent(monkeypatch) -> None:
+    import providers as providers_mod
+
+    assert get_provider_profile("hermes-agy") is None
+    monkeypatch.delattr(providers_mod, "unregister_provider", raising=False)
+    module_name, module = _load_registered_module()
+    registered_calls: list = []
+    spec_calls: list = []
+    unload_calls: list = []
+    real_register = module.register_provider
+
+    def spy_register(profile):
+        registered_calls.append(profile)
+        return real_register(profile)
+
+    module.register_provider = spy_register
+
+    class Ctx:
+        def __init__(self, *, granted: bool = True) -> None:
+            self.granted = granted
+
+        def has_capability(self, name: str) -> bool:
+            return self.granted and name == "delegated_runtime"
+
+        def session_surface(self) -> str:
+            return "cli"
+
+        def register_delegated_runtime(self, spec_obj) -> None:
+            spec_calls.append(spec_obj)
+
+        def on_unload(self, fn) -> None:
+            unload_calls.append(fn)
+
+    try:
+        assert module.unregister_provider is None
+        # Without capability grant, register returns early without raising.
+        module.register(Ctx(granted=False))
+        assert registered_calls == []
+        assert get_provider_profile("hermes-agy") is None
+
+        # With capability grant, missing unregister_provider fails up front
+        # BEFORE register_provider so no live provider can ever be leaked.
+        with pytest.raises(RuntimeError, match="unregister_provider"):
+            module.register(Ctx(granted=True))
+        assert registered_calls == []
+        assert spec_calls == []
+        assert unload_calls == []
+        assert module._PROFILE is None
+        approval = sys.modules[f"{module_name}.approval_policy"]
+        assert approval.get_surface_fn() is None
+        assert get_provider_profile("hermes-agy") is None
+    finally:
         _drop(module_name)

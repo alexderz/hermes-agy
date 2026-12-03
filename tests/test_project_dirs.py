@@ -22,7 +22,7 @@ from project_dirs import (
 )
 
 _ROOT = Path(__file__).resolve().parents[1]
-_NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW
+_NOFOLLOW = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
 
 
 def test_attribution_header() -> None:
@@ -503,3 +503,86 @@ def test_attachment_cache_directories_keep_only_real_inbound_dirs(tmp_path: Path
     (leaf_home / "cache").mkdir(parents=True)
     (leaf_home / "cache" / "images").symlink_to(escaped)
     assert attachment_cache_directories(str(leaf_home)) == []
+
+
+def test_snapshot_fails_closed_when_o_nofollow_is_absent(monkeypatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    sibling = tmp_path / "sibling"
+    work.mkdir()
+    sibling.mkdir()
+    db_path = write_projects_db(home, [
+        _project("p", "app", [
+            {"path": str(work), "is_primary": True},
+            {"path": str(sibling)},
+        ]),
+    ])
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.delattr(project_dirs.os, "O_NOFOLLOW", raising=False)
+
+    opened: list[tuple[str, int]] = []
+    real_open = os.open
+
+    def _spy_open(path, flags, *args, **kwargs):
+        opened.append((os.fspath(path), flags))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(project_dirs.os, "open", _spy_open)
+    assert additional_directories(str(work)) == []
+    assert [path for path, _flags in opened if path == str(db_path)] == []
+
+
+def test_copy_nofollow_rejects_interleaved_symlink_swap(monkeypatch, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside-secret-content")
+    regular = tmp_path / "regular.db"
+    regular.write_bytes(b"regular-db-content")
+    target = tmp_path / "projects.db"
+    target.write_bytes(b"regular-db-content")
+
+    # 1. With O_NOFOLLOW absent, an attacker attempting an interleaved swap
+    # (regular file on lstat, symlink on open) fails closed without ever opening.
+    dst_no_flag = tmp_path / "copied-no-flag.db"
+    monkeypatch.delattr(project_dirs.os, "O_NOFOLLOW", raising=False)
+    real_lstat = os.lstat
+    real_open = os.open
+    open_called = False
+
+    def _interleaved_open(path, flags, *args, **kwargs):
+        nonlocal open_called
+        if os.fspath(path) == str(target):
+            open_called = True
+            target.unlink()
+            target.symlink_to(outside)
+        return real_open(path, flags, *args, **kwargs)
+
+    def _interleaved_lstat(path, *args, **kwargs):
+        if os.fspath(path) == str(target) and target.is_symlink():
+            target.unlink()
+            target.write_bytes(regular.read_bytes())
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(project_dirs.os, "open", _interleaved_open)
+    monkeypatch.setattr(project_dirs.os, "lstat", _interleaved_lstat)
+    assert project_dirs._copy_nofollow(str(target), str(dst_no_flag)) == "reject"
+    assert open_called is False
+    assert not dst_no_flag.exists()
+
+    # 2. With O_NOFOLLOW enabled, swapping a symlink in before either open is rejected.
+    monkeypatch.undo()
+    if getattr(os, "O_NOFOLLOW", 0):
+        target.unlink()
+        target.write_bytes(regular.read_bytes())
+        dst_with_flag = tmp_path / "copied-with-flag.db"
+        real_open2 = os.open
+
+        def _swap_before_open(path, flags, *args, **kwargs):
+            if os.fspath(path) == str(target):
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                target.symlink_to(outside)
+            return real_open2(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(project_dirs.os, "open", _swap_before_open)
+        assert project_dirs._copy_nofollow(str(target), str(dst_with_flag)) == "reject"
+        assert not dst_with_flag.exists()

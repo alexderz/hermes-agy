@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+
+    steps:
+      - name: Checkout hermes-agy
+        uses: actions/checkout@v4
+
+      - name: Checkout Hermes runtime dependency
+        run: |
+          git clone --depth 1 --branch alex/v0.23.1-canary-1110 \
+            https://github.com/alexderz/hermes-agent.git \
+            "${{ runner.temp }}/hermes-agent"
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            pytest \
+            pytest-asyncio \
+            ruamel.yaml \
+            python-dotenv \
+            psutil \
+            httpx \
+            requests \
+            rich \
+            click \
+            packaging \
+            jiter
+
+      - name: Run pytest
+        env:
+          PYTHONPATH: ${{ runner.temp }}/hermes-agent
+          HERMES_HOME: ${{ runner.temp }}/hermes-home
+        run: |
+          mkdir -p "${HERMES_HOME}"
+          pytest -q
+
+      - name: Validate catalog entry
+        run: |
+          python "${{ runner.temp }}/hermes-agent/scripts/validate_plugin_catalog.py" catalog-entry.yaml

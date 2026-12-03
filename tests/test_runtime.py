@@ -257,23 +257,30 @@ def test_cancel_and_end_turn(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("exc", "error", "api_calls"),
+    ("exc", "error", "api_calls", "failure_reason", "failure_retryable"),
     [
-        (AgyNotFoundError(), "agy_not_found", 0),
-        (AuthRequiredError(), "auth_required", 0),
-        (AcpRejectedError("session/new", -32602), "acp_rejected:session/new", 0),
-        (AgyExitedError(7), "agy_exited:7", 0),
-        (AgyPromptTimeoutError(), "agy_prompt_timeout", 1),
-        (ProcTransport("rate_limit"), "rate_limit", 1),
-        (ProcTransport("billing"), "billing", 1),
-        (ProcTransport("upstream_rate_limit"), "upstream_rate_limit", 1),
-        (ProcTransport("overloaded"), "overloaded", 1),
-        (RuntimeError("billing hard limit"), "billing", 1),
-        (RuntimeError("provider overloaded"), "overloaded", 1),
-        (RuntimeError("not logged in"), "auth_required", 0),
+        (AgyNotFoundError(), "agy_not_found", 0, "host_error", False),
+        (AuthRequiredError(), "auth_required", 0, "auth", False),
+        (AcpRejectedError("session/new", -32602), "acp_rejected:session/new", 0, "host_error", False),
+        (AgyExitedError(7), "agy_exited:7", 0, "host_error", True),
+        (AgyPromptTimeoutError(), "agy_prompt_timeout", 1, "timeout", True),
+        (ProcTransport("rate_limit"), "rate_limit", 1, "rate_limit", True),
+        (ProcTransport("billing"), "billing", 1, "billing", False),
+        (ProcTransport("upstream_rate_limit"), "upstream_rate_limit", 1, "upstream_rate_limit", True),
+        (ProcTransport("overloaded"), "overloaded", 1, "overloaded", True),
+        (RuntimeError("billing hard limit"), "billing", 1, "billing", False),
+        (RuntimeError("provider overloaded"), "overloaded", 1, "overloaded", True),
+        (RuntimeError("not logged in"), "auth_required", 0, "auth", False),
     ],
 )
-def test_error_table(monkeypatch, exc: BaseException, error: str, api_calls: int) -> None:
+def test_error_table(
+    monkeypatch,
+    exc: BaseException,
+    error: str,
+    api_calls: int,
+    failure_reason: str,
+    failure_retryable: bool,
+) -> None:
     def prompt(*_args, **_kwargs):
         raise exc
 
@@ -281,6 +288,8 @@ def test_error_table(monkeypatch, exc: BaseException, error: str, api_calls: int
     messages = [{"role": "user", "content": "q"}]
     result = runtime.run_turn(Agent(), user_message="hi", messages=messages)
     assert result["error"] == error
+    assert result["failure_reason"] == failure_reason
+    assert result["failure_retryable"] is failure_retryable
     assert result["completed"] is False
     assert result["partial"] is True
     assert result["api_calls"] == api_calls
@@ -288,11 +297,14 @@ def test_error_table(monkeypatch, exc: BaseException, error: str, api_calls: int
     assert messages == [{"role": "user", "content": "q"}]
     assert result["messages"] == messages
     assert result["messages"] is not messages
+    assert isinstance(result["final_response"], str) and result["final_response"].strip()
     if error == "auth_required":
         _clean(result["final_response"])
         assert result["final_response"] == str(AuthRequiredError())
-    else:
-        assert result["final_response"] == ""
+    elif error == "agy_exited:7":
+        assert "7" in result["final_response"]
+    elif error == "agy_prompt_timeout":
+        assert "timed out" in result["final_response"].lower()
 
 
 def test_hooks_dispose_on_failure(monkeypatch) -> None:
@@ -829,3 +841,315 @@ def test_session_title_is_surfaced(monkeypatch) -> None:
 
     _passthrough(monkeypatch, prompt=noisy)
     assert "session_title" not in runtime.run_turn(Agent(session_id="sess-blank-title"))
+
+
+def test_failure_preserves_scrubbed_partial_messages_and_never_persists_binding(monkeypatch) -> None:
+    from agent.turn_failure_copy import (
+        FAILED_TURN_NOTICE,
+        PARTIAL_FAILED_TURN_NOTICE,
+        failed_turn_notice,
+    )
+
+    secret = "opaque-partial-secret-8f42"
+    persisted: list[object] = []
+    cleared: list[object] = []
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def timeout_with_tools(*_args, **_kwargs):
+        exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=1800.0, hit_hard=False)
+        exc.partial_messages = [
+            {"role": "assistant", "content": f"Running check with {secret}"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": json.dumps({"command": f"echo {secret}"}),
+                        },
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call-1", "content": f"out {secret}"},
+        ]
+        raise exc
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=timeout_with_tools)
+    monkeypatch.setattr(
+        runtime,
+        "persist_binding",
+        lambda agent, proc: persisted.append((agent, proc)) or True,
+    )
+    monkeypatch.setattr(runtime, "clear_binding", lambda agent: cleared.append(agent) or True)
+
+    agent = Agent(session_id="sess-partial-timeout")
+    messages = [{"role": "user", "content": "run checks"}]
+    result = runtime.run_turn(agent, user_message="run checks", messages=messages)
+
+    assert result["error"] == "agy_prompt_timeout"
+    assert result["failure_reason"] == "timeout"
+    assert result["failure_retryable"] is True
+    assert "300s" in result["final_response"]
+    assert "1800s" in result["final_response"]
+    assert persisted == []
+    assert cleared == [agent]
+    assert messages == [{"role": "user", "content": "run checks"}]
+    assert [row["role"] for row in result["messages"]] == ["user", "assistant", "assistant", "tool"]
+    assert secret not in json.dumps(result["messages"])
+    assert failed_turn_notice(result["messages"]) == PARTIAL_FAILED_TURN_NOTICE
+
+    # Silent timeout with no tool activity preserves original messages and yields FAILED_TURN_NOTICE.
+    def silent_timeout(*_args, **_kwargs):
+        raise AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=1800.0, hit_hard=True)
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=silent_timeout)
+    silent_res = runtime.run_turn(
+        agent, user_message="hi", messages=[{"role": "user", "content": "hi"}]
+    )
+    assert silent_res["messages"] == [{"role": "user", "content": "hi"}]
+    assert failed_turn_notice(silent_res["messages"]) == FAILED_TURN_NOTICE
+    assert "1800s" in silent_res["final_response"]
+
+
+def test_run_turn_honors_configured_prompt_timeout_when_constant_not_patched(monkeypatch) -> None:
+    seen: dict = {}
+
+    def do_prompt(_agent, _proc, _blocks, timeout=None):
+        seen["timeout"] = timeout
+        return {"final_response": "ok", "stop_reason": "end_turn", "interrupted": False}
+
+    _passthrough(monkeypatch, prompt=do_prompt)
+    monkeypatch.setattr(runtime, "resolve_prompt_timeout", lambda *, default=300.0: 615.0)
+    runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert seen["timeout"] == 615.0
+
+    monkeypatch.setattr(runtime, "PROMPT_TIMEOUT", 0.25)
+    runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert seen["timeout"] == 0.25
+
+
+def test_run_turn_startup_timeout_error_classified_as_retryable_timeout(monkeypatch) -> None:
+    def fail_ensure(exc: BaseException):
+        def _ensure(*_args, **_kwargs):
+            raise exc
+
+        return _ensure
+
+    _passthrough(monkeypatch, ensure=fail_ensure(TimeoutError("initialize")))
+    res_init = runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert res_init["error"] == "agy_acp_timeout"
+    assert res_init["failure_reason"] == "timeout"
+    assert res_init["failure_retryable"] is True
+    assert res_init["api_calls"] == 0
+    assert "initialize" in res_init["final_response"]
+    assert "timed out" in res_init["final_response"].lower()
+
+    _passthrough(monkeypatch, ensure=fail_ensure(TimeoutError("raw secret detail must not echo")))
+    res_raw = runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert res_raw["error"] == "agy_acp_timeout"
+    assert res_raw["failure_reason"] == "timeout"
+    assert res_raw["failure_retryable"] is True
+    assert "raw secret detail" not in res_raw["final_response"]
+    assert "timed out" in res_raw["final_response"].lower()
+
+
+def test_activate_fallback_refuses_after_current_turn_tool_activity_but_allows_prior_turn_history(
+    monkeypatch,
+) -> None:
+    def ensure(*_args, **_kwargs):
+        return _Ensured()
+
+    # 1. Mid-turn rate_limit / billing AFTER current-turn tool activity refuses fallback.
+    for reason in ("rate_limit", "billing", "upstream_rate_limit"):
+        def fail_with_tools(*_args, _reason=reason, **_kwargs):
+            exc = ProcTransport(_reason)
+            exc.partial_messages = [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call-cur-1",
+                            "type": "function",
+                            "function": {"name": "exec_command", "arguments": '{"command": "ls"}'},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call-cur-1", "content": '{"exit_code": 0, "output": "ok"}'},
+            ]
+            raise exc
+
+        _passthrough(monkeypatch, ensure=ensure, prompt=fail_with_tools)
+        result = runtime.run_turn(
+            Agent(session_id="sess-fb-mid"),
+            user_message="run it",
+            messages=[{"role": "user", "content": "run it"}],
+        )
+        assert result["error"] == reason
+        assert result.get("partial_tool_activity") is True
+        probe = _fallback_probe()
+        assert runtime.activate_fallback(probe, result) is False
+        assert probe.reasons == []
+        assert [row["role"] for row in result["messages"]] == ["user", "assistant", "tool"]
+
+    # 2. Pre-tool rate_limit with prior-turn tool calls in history STILL activates fallback!
+    prior_history = [
+        {"role": "user", "content": "earlier turn"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call-old-1",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": '{"command": "pwd"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call-old-1", "content": "/tmp"},
+        {"role": "assistant", "content": "done earlier"},
+        {"role": "user", "content": "new turn"},
+    ]
+
+    def fail_before_tools(*_args, **_kwargs):
+        raise ProcTransport("rate_limit")
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=fail_before_tools)
+    pre_tool_result = runtime.run_turn(
+        Agent(session_id="sess-fb-pre"),
+        user_message="new turn",
+        messages=prior_history,
+    )
+    assert pre_tool_result["error"] == "rate_limit"
+    assert pre_tool_result.get("partial_tool_activity") is None
+    probe = _fallback_probe()
+    assert runtime.activate_fallback(probe, pre_tool_result) is True
+    assert probe.reasons != []
+
+
+def test_run_turn_scrubs_json_escaped_secret_on_success_and_failure(monkeypatch) -> None:
+    secret = 'rt"quote\\slash\nline-44cc'
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def ok_prompt(*_args, **_kwargs):
+        return {
+            "final_response": f"done {secret}",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+            "projected_messages": [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "c-ok",
+                            "type": "function",
+                            "function": {
+                                "name": "exec_command",
+                                "arguments": json.dumps({"command": f"echo {secret}", f"k-{secret}": "1"}),
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "c-ok",
+                    "content": json.dumps({"exit_code": 0, "output": f"out {secret}"}),
+                },
+                {"role": "assistant", "content": f"done {secret}"},
+            ],
+        }
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=ok_prompt)
+    ok_res = runtime.run_turn(Agent(), user_message="hi", messages=[{"role": "user", "content": "hi"}])
+    assert ok_res["final_response"] == "done <REDACTED>"
+    ok_args = json.loads(ok_res["messages"][1]["tool_calls"][0]["function"]["arguments"])
+    assert ok_args == {"command": "echo <REDACTED>", "k-<REDACTED>": "1"}
+    ok_out = json.loads(ok_res["messages"][2]["content"])
+    assert ok_out == {"exit_code": 0, "output": "out <REDACTED>"}
+
+    def fail_prompt(*_args, **_kwargs):
+        exc = AgyPromptTimeoutError(idle_timeout=5.0, hard_timeout=600.0, hit_hard=False)
+        exc.partial_messages = [
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c-fail",
+                        "type": "function",
+                        "function": {
+                            "name": "exec_command",
+                            "arguments": json.dumps({"command": f"echo {secret}"}),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "c-fail",
+                "content": json.dumps({"exit_code": 0, "output": f"out {secret}"}),
+            },
+        ]
+        raise exc
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=fail_prompt)
+    fail_res = runtime.run_turn(Agent(), user_message="hi", messages=[{"role": "user", "content": "hi"}])
+    fail_args = json.loads(fail_res["messages"][1]["tool_calls"][0]["function"]["arguments"])
+    assert fail_args["command"] == "echo <REDACTED>"
+    fail_out = json.loads(fail_res["messages"][2]["content"])
+    assert fail_out["output"] == "out <REDACTED>"
+
+
+def test_run_turn_passes_configured_sub_10s_idle_and_max_timeout(monkeypatch) -> None:
+    import session_proc
+
+    captured: list[tuple[float, float | None, bool]] = []
+
+    def _capture_drain(
+        _agent,
+        _proc,
+        _client,
+        _q,
+        timeout,
+        *,
+        max_timeout=None,
+        allow_short_shortcut=True,
+    ):
+        captured.append((timeout, max_timeout, allow_short_shortcut))
+        return {"final_response": "ok", "stop_reason": "end_turn", "interrupted": False}
+
+    class _Client:
+        def register_queue(self, _q):
+            pass
+
+        def send_request(self, _method, _params):
+            pass
+
+    proc = session_proc.Proc(
+        popen=type("_P", (), {"poll": lambda self: None, "returncode": None})(),
+        client=_Client(),
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-cfg-sub10",
+    )
+
+    monkeypatch.setattr(runtime, "admit", lambda *_a, **_k: None)
+    monkeypatch.setattr(runtime, "ensure", lambda *_a, **_k: type("_E", (), {"proc": proc, "is_new_session": False})())
+    monkeypatch.setattr(runtime, "resolve_prompt_timeout", lambda *, default=300.0: 5.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 600.0)
+    monkeypatch.setattr(session_proc, "_drain_turn", _capture_drain)
+
+    res = runtime.run_turn(Agent(session_id="sess-sub10-rt"), user_message="hi", messages=[])
+    assert res["error"] is None
+    assert captured == [(5.0, 600.0, True)]
+    assert session_proc._activity_bounds(
+        captured[0][0], max_timeout=captured[0][1], allow_short_shortcut=captured[0][2]
+    ) == (5.0, 600.0)

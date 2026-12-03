@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,6 +46,7 @@ __all__ = [
     "chat_keeps_phone_numbers",
     "redact_projected_messages",
     "scrub_exact_text",
+    "scrub_structured_value",
     "apply_output_hooks",
     "run_post_turn_hooks",
     "consume_user_interrupt",
@@ -88,6 +90,34 @@ _PHONE_POLICY_WARNED: set[str] = set()
 
 # Placeholder written over an exact secret before the message reaches ``state.db``.
 _REDACTED = "<REDACTED>"
+_REDACTED_JSON_OBJECT = '{"redacted": "<REDACTED>"}'
+
+# Protective bounds for recursive JSON-bearing-string scrubbing (fail closed on hit).
+_MAX_SCRUB_DEPTH = 32
+_MAX_JSON_DECODE_DEPTH = 8
+_MAX_SCRUB_NODES = 10_000
+_MAX_JSON_DECODE_CHARS = 256_000
+_MAX_VARIANT_DEPTH = 4
+_MAX_VARIANT_CHARS = 16_384
+_MAX_ESCAPED_VARIANT_CHARS = 1_048_576
+_MAX_UNESCAPE_PASSES = 16
+_MAX_UNESCAPE_CHARS = 1_048_576
+_MAX_PER_SECRET_UNESCAPE_SCANS = 64
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f]")
+_JSON_ESCAPE_RE = re.compile(
+    r'\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})'
+    r'|\\(["\\/bfnrt]|u([0-9a-fA-F]{4}))'
+)
+_JSON_SIMPLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +352,7 @@ def redact_projected_messages(
         return []
     keep_phone = chat_keeps_phone_numbers() if keep_phone_numbers is None else bool(keep_phone_numbers)
     secrets = _exact_secrets(extra_secrets)
+    variants, incomplete, own_variants_by_secret = _build_secret_variants(secrets)
     for message in messages:
         if not isinstance(message, dict):
             continue
@@ -329,33 +360,121 @@ def redact_projected_messages(
         if role == "assistant":
             content = message.get("content")
             if isinstance(content, str) and content:
-                message["content"] = _scrub_exact(
-                    redact_sensitive_text(content, keep_phone_numbers=keep_phone), secrets
+                scrubbed = (
+                    _scrub_json_payload(
+                        content,
+                        secrets,
+                        variants,
+                        incomplete=incomplete,
+                        own_variants_by_secret=own_variants_by_secret,
+                        sort_keys=False,
+                    )
+                    if secrets
+                    else content
+                )
+                redacted = redact_sensitive_text(scrubbed, keep_phone_numbers=keep_phone)
+                message["content"] = (
+                    _scrub_json_payload(
+                        redacted,
+                        secrets,
+                        variants,
+                        incomplete=incomplete,
+                        own_variants_by_secret=own_variants_by_secret,
+                        sort_keys=False,
+                    )
+                    if secrets
+                    else redacted
                 )
             reasoning = message.get("reasoning")
             if isinstance(reasoning, str) and reasoning:
-                message["reasoning"] = _scrub_exact(
-                    redact_sensitive_text(reasoning, keep_phone_numbers=keep_phone), secrets
+                scrubbed = (
+                    _scrub_json_payload(
+                        reasoning,
+                        secrets,
+                        variants,
+                        incomplete=incomplete,
+                        own_variants_by_secret=own_variants_by_secret,
+                        sort_keys=False,
+                    )
+                    if secrets
+                    else reasoning
+                )
+                redacted = redact_sensitive_text(scrubbed, keep_phone_numbers=keep_phone)
+                message["reasoning"] = (
+                    _scrub_json_payload(
+                        redacted,
+                        secrets,
+                        variants,
+                        incomplete=incomplete,
+                        own_variants_by_secret=own_variants_by_secret,
+                        sort_keys=False,
+                    )
+                    if secrets
+                    else redacted
                 )
             if secrets:
-                _scrub_tool_calls(message.get("tool_calls"), secrets)
+                _scrub_tool_calls(
+                    message.get("tool_calls"),
+                    secrets,
+                    variants,
+                    incomplete=incomplete,
+                    own_variants_by_secret=own_variants_by_secret,
+                )
         elif role == "tool" and secrets:
             content = message.get("content")
             if isinstance(content, str) and content:
-                message["content"] = _scrub_exact(content, secrets)
+                message["content"] = _scrub_json_payload(
+                    content,
+                    secrets,
+                    variants,
+                    incomplete=incomplete,
+                    own_variants_by_secret=own_variants_by_secret,
+                    sort_keys=False,
+                )
     return messages
 
 
 def scrub_exact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | str = ()) -> str:
     """Replace every exact ``extra_secrets`` occurrence in ``text``, longest first.
 
-    Used at the delivery boundary (the final answer and its pre-transform text)
-    and for live tool cards, so an echoed forwarded MCP credential never reaches
+    Recursively decodes and scrubs valid JSON-bearing strings (bounded and
+    fail-closed) while retaining the exact/escaped plain-text backstop. Used at
+    the delivery boundary (the final answer and its pre-transform text) and for
+    live tool cards, so an echoed forwarded MCP credential never reaches
     external memory sync, the caller's result dict, or the UI.
     """
     if not isinstance(text, str) or not text:
         return text
-    return _scrub_exact(text, _exact_secrets(extra_secrets))
+    secrets = _exact_secrets(extra_secrets)
+    if not secrets:
+        return text
+    variants, incomplete, own_variants_by_secret = _build_secret_variants(secrets)
+    return _scrub_json_payload(
+        text,
+        secrets,
+        variants,
+        incomplete=incomplete,
+        own_variants_by_secret=own_variants_by_secret,
+        sort_keys=False,
+    )
+
+
+def scrub_structured_value(
+    value: Any, extra_secrets: tuple[str, ...] | list[str] | str = ()
+) -> Any:
+    """Recursively scrub ``extra_secrets`` from structured strings, lists, tuples, and dict keys/values."""
+    secrets = _exact_secrets(extra_secrets)
+    if not secrets:
+        return value
+    variants, incomplete, own_variants_by_secret = _build_secret_variants(secrets)
+    scrubbed, _changed = _scrub_json_value(
+        value,
+        secrets,
+        variants,
+        incomplete=incomplete,
+        own_variants_by_secret=own_variants_by_secret,
+    )
+    return scrubbed
 
 
 def apply_output_hooks(
@@ -565,6 +684,146 @@ def _exact_secrets(extra_secrets: Any) -> tuple[str, ...]:
     return tuple(unique)
 
 
+class _ScrubBudget:
+    """Mutable work counter bounding recursive JSON/container scrubbing."""
+
+    __slots__ = ("remaining",)
+
+    def __init__(self, limit: int | None = None) -> None:
+        self.remaining = _MAX_SCRUB_NODES if limit is None else limit
+
+    def consume(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining <= 0
+
+
+def _looks_like_json_text(text: str) -> bool:
+    """Cheap syntactic check for strings that may decode as JSON objects, arrays, or strings."""
+    stripped = text.strip()
+    if len(stripped) < 2:
+        return False
+    first, last = stripped[0], stripped[-1]
+    return (
+        (first == "{" and last == "}")
+        or (first == "[" and last == "]")
+        or (first == '"' and last == '"')
+    )
+
+
+def _needs_json_escaping(text: str) -> bool:
+    """Whether JSON string encoding (UTF-8 or ASCII) alters ``text``."""
+    return (
+        '"' in text
+        or "\\" in text
+        or not text.isascii()
+        or bool(_CONTROL_CHAR_RE.search(text))
+    )
+
+
+def _single_secret_variants(secret: str) -> tuple[tuple[str, ...], bool]:
+    """Expand one secret with its own exact and multi-layer JSON-escaped forms, longest first."""
+    if not secret:
+        return (), False
+    seen: set[str] = {secret}
+    variants: list[str] = [secret]
+    incomplete = False
+
+    def _add(candidate: str) -> None:
+        if not candidate or candidate in seen:
+            return
+        seen.add(candidate)
+        variants.append(candidate)
+
+    variant_cap = min(max(_MAX_VARIANT_CHARS, len(secret) * 4), _MAX_ESCAPED_VARIANT_CHARS)
+    if len(secret) > variant_cap:
+        if _needs_json_escaping(secret):
+            incomplete = True
+    else:
+        utf8_cur: str | None = secret
+        ascii_cur: str | None = None if secret.isascii() else secret
+        for _ in range(_MAX_VARIANT_DEPTH):
+            progressed = False
+            if utf8_cur is not None:
+                utf8_next = json.dumps(utf8_cur, ensure_ascii=False)[1:-1]
+                if utf8_next != utf8_cur:
+                    if len(utf8_next) <= variant_cap:
+                        _add(utf8_next)
+                        utf8_cur = utf8_next
+                        progressed = True
+                    else:
+                        incomplete = True
+                        utf8_cur = None
+                else:
+                    utf8_cur = None
+            if ascii_cur is not None:
+                ascii_next = json.dumps(ascii_cur, ensure_ascii=True)[1:-1]
+                if ascii_next != ascii_cur:
+                    if len(ascii_next) <= variant_cap:
+                        _add(ascii_next)
+                        ascii_cur = ascii_next
+                        progressed = True
+                    else:
+                        incomplete = True
+                        ascii_cur = None
+                else:
+                    ascii_cur = None
+            if not progressed:
+                break
+    variants.sort(key=len, reverse=True)
+    return tuple(variants), incomplete
+
+
+def _build_secret_variants(
+    secrets: tuple[str, ...],
+) -> tuple[tuple[str, ...], bool, dict[str, tuple[str, ...]]]:
+    """Expand each secret into combined and per-secret multi-layer JSON-escaped forms."""
+    if not secrets:
+        return (), False, {}
+    seen: set[str] = set()
+    variants: list[str] = []
+    incomplete = False
+    own_by_secret: dict[str, tuple[str, ...]] = {}
+    for secret in secrets:
+        own_variants, own_incomplete = _single_secret_variants(secret)
+        own_by_secret[secret] = own_variants
+        if own_incomplete:
+            incomplete = True
+        for candidate in own_variants:
+            if candidate not in seen:
+                seen.add(candidate)
+                variants.append(candidate)
+    variants.sort(key=len, reverse=True)
+    return tuple(variants), incomplete, own_by_secret
+
+
+def _secret_variants_info(secrets: tuple[str, ...]) -> tuple[tuple[str, ...], bool]:
+    """Expand each secret with multi-layer JSON-escaped body forms, longest first.
+
+    Returns ``(variants, incomplete)``. Original exact secrets are always kept
+    regardless of length. Derived JSON-escaped forms are bounded per secret at
+    ``min(max(_MAX_VARIANT_CHARS, len(secret) * 4), _MAX_ESCAPED_VARIANT_CHARS)``
+    across up to ``_MAX_VARIANT_DEPTH`` layers. Recursive ``json.loads`` handles
+    valid multi-layer JSON cleanly; the escaped variants provide the
+    plain/truncated-text backstop when JSON is malformed or cut mid-payload, and
+    ``incomplete`` is ``True`` whenever any derived escaped variant exceeds that
+    ceiling so plain/malformed/truncated paths fail closed instead of leaking.
+    """
+    variants, incomplete, _own_by_secret = _build_secret_variants(secrets)
+    return variants, incomplete
+
+
+def _secret_variants(secrets: tuple[str, ...]) -> tuple[str, ...]:
+    """Return expanded exact and JSON-escaped secret variants, longest first."""
+    variants, _incomplete = _secret_variants_info(secrets)
+    return variants
+
+
 def _scrub_exact(text: str, secrets: tuple[str, ...]) -> str:
     """Replace every exact occurrence of each secret; unchanged when ``secrets`` is empty."""
     for secret in secrets:
@@ -573,7 +832,112 @@ def _scrub_exact(text: str, secrets: tuple[str, ...]) -> str:
     return text
 
 
-def _scrub_tool_calls(tool_calls: Any, secrets: tuple[str, ...]) -> None:
+def _unescape_json_match(match: re.Match[str]) -> str:
+    hi = match.group(1)
+    if hi is not None:
+        lo = match.group(2)
+        return chr(0x10000 + ((int(hi, 16) - 0xD800) << 10) + (int(lo, 16) - 0xDC00))
+    hex4 = match.group(4)
+    if hex4 is not None:
+        return chr(int(hex4, 16))
+    return _JSON_SIMPLE_ESCAPES[match.group(3)]
+
+
+def _contains_deeply_escaped_secret(
+    text: str,
+    secrets: tuple[str, ...],
+) -> bool:
+    """Detect arbitrarily deep JSON-escaped secrets in plain or malformed text.
+
+    Iteratively applies a linear-time JSON-string unescape pass up to
+    ``_MAX_UNESCAPE_PASSES`` passes, stopping immediately at fixed point. When
+    any secret requires JSON escaping, fails closed (returns ``True``) if
+    ``text`` exceeds ``_MAX_UNESCAPE_CHARS`` while containing backslashes or if
+    JSON escape sequences still remain after ``_MAX_UNESCAPE_PASSES`` passes.
+    """
+    if not secrets or "\\" not in text:
+        return False
+    has_escapable = any(_needs_json_escaping(secret) for secret in secrets)
+    if not has_escapable:
+        if len(text) > _MAX_UNESCAPE_CHARS or ("\\u" not in text and "\\/" not in text):
+            return False
+    elif len(text) > _MAX_UNESCAPE_CHARS:
+        return True
+
+    candidate = text
+    for _pass_num in range(1, _MAX_UNESCAPE_PASSES + 1):
+        nxt = _JSON_ESCAPE_RE.sub(_unescape_json_match, candidate)
+        if nxt == candidate:
+            return False
+        candidate = nxt
+        for secret in secrets:
+            if secret in candidate:
+                return True
+    return bool(_JSON_ESCAPE_RE.search(candidate))
+
+
+def _scrub_plain_text(
+    text: str,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+    fail_closed: str = _REDACTED,
+) -> str:
+    """Scrub non-JSON or malformed/truncated text, failing closed on incomplete coverage or deep escaping."""
+    if incomplete and ("\\" in text or text.lstrip()[:1] in '{["'):
+        return fail_closed
+    scrubbed = _scrub_exact(text, variants)
+    if _contains_deeply_escaped_secret(scrubbed, secrets):
+        return fail_closed
+    if scrubbed != text and "\\" in text and len(secrets) > 1:
+        has_escapable = any(_needs_json_escaping(secret) for secret in secrets)
+        if not has_escapable:
+            if len(text) > _MAX_UNESCAPE_CHARS or ("\\u" not in text and "\\/" not in text):
+                return scrubbed
+        elif len(text) > _MAX_UNESCAPE_CHARS:
+            return fail_closed
+        if not _JSON_ESCAPE_RE.search(text):
+            return scrubbed
+
+        matched_own: list[tuple[str, tuple[str, ...]]] = []
+        unmatched: list[str] = []
+        has_unicode_or_slash = "\\u" in text or "\\/" in text
+        for secret in secrets:
+            if not has_unicode_or_slash and not _needs_json_escaping(secret):
+                continue
+            own_variants = (
+                own_variants_by_secret.get(secret)
+                if own_variants_by_secret is not None
+                else None
+            )
+            if own_variants is None:
+                own_variants, _ = _single_secret_variants(secret)
+            if any(variant in text for variant in own_variants):
+                matched_own.append((secret, own_variants))
+            else:
+                unmatched.append(secret)
+
+        if unmatched and _contains_deeply_escaped_secret(text, tuple(unmatched)):
+            return fail_closed
+        if len(matched_own) > _MAX_PER_SECRET_UNESCAPE_SCANS:
+            return fail_closed
+        for secret, own_variants in matched_own:
+            without_own_shallow = _scrub_exact(text, own_variants)
+            if _contains_deeply_escaped_secret(without_own_shallow, (secret,)):
+                return fail_closed
+    return scrubbed
+
+
+def _scrub_tool_calls(
+    tool_calls: Any,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool = False,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+) -> None:
     """Scrub assistant ``tool_calls[*].function.arguments`` strings in place."""
     if not isinstance(tool_calls, list):
         return
@@ -585,32 +949,265 @@ def _scrub_tool_calls(tool_calls: Any, secrets: tuple[str, ...]) -> None:
             continue
         arguments = function.get("arguments")
         if isinstance(arguments, str) and arguments:
-            scrubbed = _scrub_arguments(arguments, secrets)
+            scrubbed = _scrub_arguments(
+                arguments,
+                secrets,
+                variants,
+                incomplete=incomplete,
+                own_variants_by_secret=own_variants_by_secret,
+            )
             if scrubbed != arguments:
                 function["arguments"] = scrubbed
 
 
-def _scrub_arguments(arguments: str, secrets: tuple[str, ...]) -> str:
-    """Scrub a JSON argument payload by value, then by exact text as a backstop."""
-    if not any(secret in arguments for secret in secrets):
-        return arguments
-    try:
-        parsed = json.loads(arguments)
-    except (TypeError, ValueError):
-        return _scrub_exact(arguments, secrets)
-    dumped = json.dumps(_scrub_json_value(parsed, secrets), ensure_ascii=False, sort_keys=True)
-    # Keys and JSON escapes can still carry a secret after the value pass.
-    return _scrub_exact(dumped, secrets)
+def _scrub_arguments(
+    arguments: str,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool = False,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+) -> str:
+    """Decode a JSON argument payload and scrub keys/values recursively."""
+    return _scrub_json_payload(
+        arguments,
+        secrets,
+        variants,
+        incomplete=incomplete,
+        own_variants_by_secret=own_variants_by_secret,
+        sort_keys=True,
+        fail_closed=_REDACTED_JSON_OBJECT,
+    )
 
 
-def _scrub_json_value(value: Any, secrets: tuple[str, ...]) -> Any:
+def _scrub_json_payload(
+    payload: str,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool = False,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+    sort_keys: bool,
+    fail_closed: str = _REDACTED,
+) -> str:
+    """Decode JSON ``payload`` and scrub keys and values recursively while keeping valid JSON.
+
+    Does not short-circuit on raw substring presence, because JSON escaping of
+    quotes, backslashes, and newlines changes the serialized spelling of a
+    secret across nesting layers. Valid JSON-bearing strings inside keys and
+    values are recursively decoded and re-encoded up to ``_MAX_JSON_DECODE_DEPTH``
+    (failing closed to ``fail_closed`` when a protective depth/size/work/parser
+    bound is exceeded). Raw-secret replacement is never applied across
+    serialized JSON syntax after a successful decode; exact + JSON-escaped text
+    scrubbing plus an iterative JSON-unescape detection backstop are reserved
+    for genuinely non-JSON or truncated payloads (failing closed to
+    ``fail_closed`` when derived escaped-variant coverage is ``incomplete``, a
+    deeply escaped secret is detected, or unescape depth/size bounds are
+    exceeded).
+    """
+    if not secrets or not payload:
+        return payload
+    if payload in secrets:
+        return fail_closed
+    if _looks_like_json_text(payload):
+        if len(payload) > _MAX_JSON_DECODE_CHARS:
+            return fail_closed
+        try:
+            parsed = json.loads(payload)
+        except RecursionError:
+            return fail_closed
+        except (TypeError, ValueError):
+            return _scrub_plain_text(
+                payload,
+                secrets,
+                variants,
+                incomplete=incomplete,
+                own_variants_by_secret=own_variants_by_secret,
+                fail_closed=fail_closed,
+            )
+        if isinstance(parsed, (dict, list, str)):
+            scrubbed, changed = _scrub_json_value(
+                parsed,
+                secrets,
+                variants,
+                incomplete=incomplete,
+                own_variants_by_secret=own_variants_by_secret,
+                depth=0,
+                json_depth=0,
+                budget=_ScrubBudget(),
+            )
+            if changed:
+                try:
+                    return json.dumps(scrubbed, ensure_ascii=False, sort_keys=sort_keys)
+                except (TypeError, ValueError, RecursionError):
+                    return fail_closed
+            return payload
+    return _scrub_plain_text(
+        payload,
+        secrets,
+        variants,
+        incomplete=incomplete,
+        own_variants_by_secret=own_variants_by_secret,
+        fail_closed=fail_closed,
+    )
+
+
+def _scrub_json_string(
+    text: str,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool = False,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+    depth: int,
+    json_depth: int,
+    budget: _ScrubBudget,
+) -> tuple[str, bool]:
+    """Scrub a string value or dict key, recursively decoding valid embedded JSON strings."""
+    if not budget.consume():
+        return _REDACTED, True
+    if not text:
+        return text, False
+    if text in secrets:
+        return _REDACTED, True
+    if _looks_like_json_text(text):
+        if (
+            json_depth >= _MAX_JSON_DECODE_DEPTH
+            or depth >= _MAX_SCRUB_DEPTH
+            or len(text) > _MAX_JSON_DECODE_CHARS
+        ):
+            return _REDACTED, True
+        try:
+            parsed = json.loads(text)
+        except RecursionError:
+            return _REDACTED, True
+        except (TypeError, ValueError):
+            pass
+        else:
+            if isinstance(parsed, (dict, list, str)):
+                scrubbed_parsed, inner_changed = _scrub_json_value(
+                    parsed,
+                    secrets,
+                    variants,
+                    incomplete=incomplete,
+                    own_variants_by_secret=own_variants_by_secret,
+                    depth=depth + 1,
+                    json_depth=json_depth + 1,
+                    budget=budget,
+                )
+                if inner_changed:
+                    try:
+                        reencoded = json.dumps(scrubbed_parsed, ensure_ascii=False)
+                    except (TypeError, ValueError, RecursionError):
+                        return _REDACTED, True
+                    return reencoded, reencoded != text
+                return text, False
+    scrubbed = _scrub_plain_text(
+        text,
+        secrets,
+        variants,
+        incomplete=incomplete,
+        own_variants_by_secret=own_variants_by_secret,
+    )
+    return scrubbed, scrubbed != text
+
+
+def _scrub_json_value(
+    value: Any,
+    secrets: tuple[str, ...],
+    variants: tuple[str, ...],
+    *,
+    incomplete: bool = False,
+    own_variants_by_secret: dict[str, tuple[str, ...]] | None = None,
+    depth: int = 0,
+    json_depth: int = 0,
+    budget: _ScrubBudget | None = None,
+) -> tuple[Any, bool]:
+    if budget is None:
+        budget = _ScrubBudget()
     if isinstance(value, str):
-        return _scrub_exact(value, secrets)
-    if isinstance(value, list):
-        return [_scrub_json_value(item, secrets) for item in value]
+        return _scrub_json_string(
+            value,
+            secrets,
+            variants,
+            incomplete=incomplete,
+            own_variants_by_secret=own_variants_by_secret,
+            depth=depth,
+            json_depth=json_depth,
+            budget=budget,
+        )
+    if not budget.consume():
+        return _REDACTED, True
+    if isinstance(value, (list, tuple, dict)) and depth >= _MAX_SCRUB_DEPTH:
+        return _REDACTED, True
+    if isinstance(value, (list, tuple)):
+        changed = False
+        out_list: list[Any] = []
+        for item in value:
+            if budget.exhausted:
+                out_list.append(_REDACTED)
+                changed = True
+                break
+            scrubbed_item, item_changed = _scrub_json_value(
+                item,
+                secrets,
+                variants,
+                incomplete=incomplete,
+                own_variants_by_secret=own_variants_by_secret,
+                depth=depth + 1,
+                json_depth=json_depth,
+                budget=budget,
+            )
+            if item_changed:
+                changed = True
+            out_list.append(scrubbed_item)
+        return out_list, changed
     if isinstance(value, dict):
-        return {key: _scrub_json_value(item, secrets) for key, item in value.items()}
-    return value
+        changed = False
+        out_dict: dict[Any, Any] = {}
+        for key, item in value.items():
+            if budget.exhausted:
+                out_dict[_REDACTED] = _REDACTED
+                changed = True
+                break
+            if isinstance(key, str):
+                scrubbed_key, key_changed = _scrub_json_string(
+                    key,
+                    secrets,
+                    variants,
+                    incomplete=incomplete,
+                    own_variants_by_secret=own_variants_by_secret,
+                    depth=depth + 1,
+                    json_depth=json_depth,
+                    budget=budget,
+                )
+                if key_changed:
+                    changed = True
+            else:
+                if not budget.consume():
+                    out_dict[_REDACTED] = _REDACTED
+                    changed = True
+                    break
+                scrubbed_key = key
+            if budget.exhausted:
+                out_dict[scrubbed_key] = _REDACTED
+                changed = True
+                continue
+            scrubbed_item, item_changed = _scrub_json_value(
+                item,
+                secrets,
+                variants,
+                incomplete=incomplete,
+                own_variants_by_secret=own_variants_by_secret,
+                depth=depth + 1,
+                json_depth=json_depth,
+                budget=budget,
+            )
+            if item_changed:
+                changed = True
+            out_dict[scrubbed_key] = scrubbed_item
+        return out_dict, changed
+    return value, False
 
 
 def _update_context_meter(

@@ -1218,8 +1218,9 @@ def test_forwarded_secret_is_scrubbed_from_live_tool_card_callbacks() -> None:
     assert completes[0][2]["token"] == "<REDACTED>"
     assert completes[0][3] == "echo <REDACTED>"
     assert secret not in repr((progress, starts, completes))
-    # The transcript keeps what the tool ran with; runtime scrubs it at storage.
-    assert secret in result["projected_messages"][1]["content"]
+    # Projected transcript arguments and outputs are also scrubbed before serialization.
+    assert json.loads(result["projected_messages"][0]["tool_calls"][0]["function"]["arguments"])["token"] == "<REDACTED>"
+    assert result["projected_messages"][1]["content"] == "echo <REDACTED>"
 
 
 def test_stream_delta_callback_receives_live_chunks_in_order() -> None:
@@ -1621,7 +1622,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.5"
+    assert session_proc._CLIENT_VERSION == "0.2.6"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -2692,3 +2693,354 @@ def test_close_session_proc_argument_targets_exact_identity_only(
     assert has_live(world.agent) is False
     assert proc_b.reaped is True
     assert proc_b.popen.poll() is not None
+
+
+def test_activity_bounds_and_prompt_honor_configured_timeouts(monkeypatch) -> None:
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 2700.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, 2700.0)
+    assert session_proc._activity_bounds(3600.0) == (3600.0, 3600.0)
+    # Direct short test timeouts still keep exact idle * 4.0 ceiling when allow_short_shortcut=True.
+    assert session_proc._activity_bounds(0.3) == (0.3, 1.2)
+    # Explicit max_timeout or production config (allow_short_shortcut=False) honors prompt_max_timeout even <10s.
+    assert session_proc._activity_bounds(5.0, max_timeout=600.0) == (5.0, 600.0)
+    assert session_proc._activity_bounds(5.0, max_timeout=1.0) == (5.0, 5.0)
+    assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, 2700.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 1.0)
+    assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, 5.0)
+    # Monkeypatching PROMPT_MAX_TIMEOUT takes precedence over plugin config and applies even <10s.
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", 900.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, 900.0)
+    assert session_proc._activity_bounds(5.0) == (5.0, 900.0)
+
+
+def test_prompt_config_sub_10s_and_drain_turn_huge_finite_timeout(monkeypatch) -> None:
+    import queue
+
+    seen: list[tuple[float, float | None, bool]] = []
+
+    def _capture_drain(
+        _agent,
+        _proc,
+        _client,
+        _q,
+        timeout,
+        *,
+        max_timeout=None,
+        allow_short_shortcut=True,
+    ):
+        seen.append((timeout, max_timeout, allow_short_shortcut))
+        return {"final_response": "ok", "stop_reason": "end_turn", "interrupted": False}
+
+    class _DummyClient:
+        def register_queue(self, _q):
+            pass
+
+        def send_request(self, _method, _params):
+            pass
+
+    proc = _turn_proc()
+    proc.client = _DummyClient()
+    proc.acp_session_id = "acp-sub10"
+    agent = type("Sub10Agent", (), {"session_id": "sess-sub10"})()
+
+    monkeypatch.setattr(session_proc, "resolve_prompt_timeout", lambda *, default=300.0: 5.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 600.0)
+    monkeypatch.setattr(session_proc, "_drain_turn", _capture_drain)
+    session_proc.prompt(agent, proc, "hello")
+    assert seen == [(5.0, None, False)]
+    assert session_proc._activity_bounds(seen[0][0], max_timeout=seen[0][1], allow_short_shortcut=seen[0][2]) == (
+        5.0,
+        600.0,
+    )
+
+    # Restore real _drain_turn and verify huge finite float (1e100) chunks safely without OverflowError.
+    monkeypatch.undo()
+    q_huge: queue.Queue = queue.Queue()
+    q_huge.put(("done", {"stopReason": "end_turn"}))
+    out = session_proc._drain_turn(agent, _turn_proc(), None, q_huge, 1e100, max_timeout=1e100)
+    assert out["stop_reason"] == "end_turn"
+
+
+def test_drain_turn_attaches_scrubbed_partial_messages_on_mid_turn_failures() -> None:
+    import queue
+
+    from acp_client import AcpRpcError
+    from errors import AcpRejectedError, AgyExitedError
+
+    secret = "drain-partial-secret-9c31"
+
+    def _make_proc(alive: bool = True):
+        class _Popen:
+            def poll(self):
+                return None if alive else 9
+
+            returncode = None if alive else 9
+
+        return session_proc.Proc(
+            popen=_Popen(),
+            client=None,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+            attachment={"forwarded_secrets": [secret]},
+        )
+
+    def _seed_tool_events(q: queue.Queue) -> None:
+        q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"text": f"Starting tool with {secret}"},
+                    }
+                },
+            )
+        )
+        q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-1",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "rawInput": {"CommandLine": f"echo {secret}"},
+                    }
+                },
+            )
+        )
+
+    agent = type("AgentStub", (), {})()
+
+    # 1. Idle timeout while tool is still in flight preserves partial rows + timeout metadata.
+    q_timeout: queue.Queue = queue.Queue()
+    _seed_tool_events(q_timeout)
+    with pytest.raises(AgyPromptTimeoutError) as caught_timeout:
+        session_proc._drain_turn(agent, _make_proc(alive=True), None, q_timeout, 0.15)
+    err_t = caught_timeout.value
+    assert err_t.idle_timeout == pytest.approx(0.15)
+    assert err_t.hard_timeout == pytest.approx(0.6)
+    assert err_t.hit_hard is False
+    partial_t = getattr(err_t, "partial_messages", [])
+    assert [row["role"] for row in partial_t] == ["assistant", "assistant", "tool"]
+    assert secret not in json.dumps(partial_t)
+
+    # 2. Stdout EOF mid-turn attaches scrubbed partial rows onto AgyExitedError.
+    q_eof: queue.Queue = queue.Queue()
+    _seed_tool_events(q_eof)
+    q_eof.put(("eof", EOFError("closed")))
+    dead_proc = _make_proc(alive=False)
+    dead_proc.stderr_done.set()
+    with pytest.raises(AgyExitedError) as caught_eof:
+        session_proc._drain_turn(agent, dead_proc, None, q_eof, 1.0)
+    partial_eof = getattr(caught_eof.value, "partial_messages", [])
+    assert [row["role"] for row in partial_eof] == ["assistant", "assistant", "tool"]
+    assert secret not in json.dumps(partial_eof)
+
+    # 3. ACP RPC error mid-turn attaches scrubbed partial rows onto AcpRejectedError.
+    q_rpc: queue.Queue = queue.Queue()
+    _seed_tool_events(q_rpc)
+    q_rpc.put(("error", AcpRpcError("session/prompt", -32000, "internal error")))
+    with pytest.raises(AcpRejectedError) as caught_rpc:
+        session_proc._drain_turn(agent, _make_proc(alive=True), None, q_rpc, 1.0)
+    partial_rpc = getattr(caught_rpc.value, "partial_messages", [])
+    assert [row["role"] for row in partial_rpc] == ["assistant", "assistant", "tool"]
+    assert secret not in json.dumps(partial_rpc)
+
+    # 4. Silent timeout with no updates attaches empty partial_messages (no fake assistant row).
+    q_silent: queue.Queue = queue.Queue()
+    with pytest.raises(AgyPromptTimeoutError) as caught_silent:
+        session_proc._drain_turn(agent, _make_proc(alive=True), None, q_silent, 0.1)
+    assert getattr(caught_silent.value, "partial_messages", None) == []
+
+
+def test_drain_turn_scrubs_json_escaped_secrets_on_success_and_mid_turn_failures() -> None:
+    import queue
+
+    from acp_client import AcpRpcError
+    from errors import AcpRejectedError, AgyExitedError
+
+    secret = 'esc"quote\\back\nline-7a2b'
+
+    def _make_proc(alive: bool = True):
+        class _Popen:
+            def poll(self):
+                return None if alive else 9
+
+            returncode = None if alive else 9
+
+        return session_proc.Proc(
+            popen=_Popen(),
+            client=None,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+            attachment={"forwarded_secrets": [secret]},
+        )
+
+    def _seed_completed_and_inflight(q: queue.Queue) -> None:
+        q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-done",
+                        "name": "run_command",
+                        "kind": "execute",
+                        "rawInput": {"CommandLine": f"echo {secret}"},
+                    }
+                },
+            )
+        )
+        q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-done",
+                        "status": "completed",
+                        "rawOutput": {"exit_code": 0, "output": f"result {secret}"},
+                    }
+                },
+            )
+        )
+        q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-live",
+                        "name": "mcp_hermes-tools_todo_list",
+                        "rawInput": {f"k-{secret}": f"v-{secret}"},
+                    }
+                },
+            )
+        )
+
+    def _assert_decoded_clean(rows: list[dict], *, expect_inflight: bool) -> None:
+        assert len(rows) >= 2
+        done_args = json.loads(rows[0]["tool_calls"][0]["function"]["arguments"])
+        assert done_args["command"] == "echo <REDACTED>"
+        assert secret not in done_args["command"]
+        done_out = json.loads(rows[1]["content"])
+        assert done_out["exit_code"] == 0
+        assert done_out["output"] == "result <REDACTED>"
+        assert secret not in done_out["output"]
+        if expect_inflight:
+            live_args = json.loads(rows[2]["tool_calls"][0]["function"]["arguments"])
+            assert "k-<REDACTED>" in live_args
+            assert live_args["k-<REDACTED>"] == "v-<REDACTED>"
+            assert all(secret not in k for k in live_args)
+
+    agent = type("AgentStub", (), {})()
+
+    # 1. Successful turn (completed shell tool + completed second tool).
+    q_ok: queue.Queue = queue.Queue()
+    _seed_completed_and_inflight(q_ok)
+    q_ok.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "tc-live",
+                    "status": "completed",
+                    "rawOutput": {f"out-{secret}": f"body {secret}"},
+                }
+            },
+        )
+    )
+    q_ok.put(("done", {"stopReason": "end_turn"}))
+    ok_res = session_proc._drain_turn(agent, _make_proc(alive=True), None, q_ok, 1.0)
+    _assert_decoded_clean(ok_res["projected_messages"], expect_inflight=True)
+    ok_live_out = json.loads(ok_res["projected_messages"][3]["content"])
+    assert ok_live_out == {"out-<REDACTED>": "body <REDACTED>"}
+
+    # 2. Idle timeout mid-turn.
+    q_to: queue.Queue = queue.Queue()
+    _seed_completed_and_inflight(q_to)
+    with pytest.raises(AgyPromptTimeoutError) as caught_to:
+        session_proc._drain_turn(agent, _make_proc(alive=True), None, q_to, 0.15)
+    assert getattr(caught_to.value, "had_tool_activity", False) is True
+    _assert_decoded_clean(getattr(caught_to.value, "partial_messages", []), expect_inflight=True)
+
+    # 3. Stdout EOF mid-turn.
+    q_eof: queue.Queue = queue.Queue()
+    _seed_completed_and_inflight(q_eof)
+    q_eof.put(("eof", EOFError("closed")))
+    dead = _make_proc(alive=False)
+    dead.stderr_done.set()
+    with pytest.raises(AgyExitedError) as caught_eof:
+        session_proc._drain_turn(agent, dead, None, q_eof, 1.0)
+    assert getattr(caught_eof.value, "had_tool_activity", False) is True
+    _assert_decoded_clean(getattr(caught_eof.value, "partial_messages", []), expect_inflight=True)
+
+    # 4. ACP RPC error mid-turn.
+    q_rpc: queue.Queue = queue.Queue()
+    _seed_completed_and_inflight(q_rpc)
+    q_rpc.put(("error", AcpRpcError("session/prompt", -32000, "internal error")))
+    with pytest.raises(AcpRejectedError) as caught_rpc:
+        session_proc._drain_turn(agent, _make_proc(alive=True), None, q_rpc, 1.0)
+    assert getattr(caught_rpc.value, "had_tool_activity", False) is True
+    _assert_decoded_clean(getattr(caught_rpc.value, "partial_messages", []), expect_inflight=True)
+
+
+def test_attach_partial_messages_retains_earlier_pairs_if_later_row_redaction_raises(
+    monkeypatch,
+) -> None:
+    from event_projector import AcpTurnProjector
+
+    secret = "secret-91ab"
+    agent = type("AgentStub", (), {})()
+    proj = AcpTurnProjector(agent, extra_secrets=(secret,))
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "echo ok"},
+            }
+        }
+    )
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-1",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output": "ok"},
+            }
+        }
+    )
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"bad-row {secret}"},
+            }
+        }
+    )
+
+    real_redact = session_proc.redact_projected_messages
+
+    def _boom_on_bad_row(rows, *, extra_secrets=()):
+        if rows and isinstance(rows[0].get("content"), str) and "bad-row" in rows[0]["content"]:
+            raise RuntimeError("injected row redaction failure")
+        return real_redact(rows, extra_secrets=extra_secrets)
+
+    monkeypatch.setattr(session_proc, "redact_projected_messages", _boom_on_bad_row)
+
+    exc = RuntimeError("mid-turn failure")
+    session_proc._attach_partial_messages(exc, proj, (secret,))
+
+    partial = getattr(exc, "partial_messages", [])
+    assert [row["role"] for row in partial] == ["assistant", "tool", "assistant"]
+    assert partial[0]["tool_calls"][0]["id"] == "tc-1"
+    assert partial[1]["tool_call_id"] == "tc-1"
+    assert partial[2] == {"role": "assistant", "content": "<REDACTED>"}
+    assert secret not in str(partial)

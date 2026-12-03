@@ -12,11 +12,13 @@ never names a turn that was not persisted.
 
 from __future__ import annotations
 
+import copy
 import logging
 from contextlib import suppress
 from typing import Any
 
 from agent.interrupt_control import register_delegated_interrupt_hooks
+from agent.turn_recovery import activate_delegated_runtime_fallback
 
 try:
     from .approval_policy import admit, is_ephemeral_turn
@@ -64,6 +66,11 @@ except ImportError:
     from mcp_attach import attachment_secrets
 
 try:
+    from .session_config import resolve_prompt_timeout
+except ImportError:
+    from session_config import resolve_prompt_timeout
+
+try:
     from .session_proc import (
         PROMPT_TIMEOUT,
         TransportSignal,
@@ -75,6 +82,7 @@ try:
         ensure,
         persist_binding,
         prompt,
+        resolve_configured_max_timeout,
     )
 except ImportError:
     from session_proc import (
@@ -88,6 +96,7 @@ except ImportError:
         ensure,
         persist_binding,
         prompt,
+        resolve_configured_max_timeout,
     )
 
 try:
@@ -111,11 +120,19 @@ except ImportError:
         scrub_exact_text,
     )
 
-__all__ = ["close_session", "compact_session", "requeued_steers", "run_turn"]
+__all__ = [
+    "activate_fallback",
+    "close_session",
+    "compact_session",
+    "requeued_steers",
+    "run_turn",
+]
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_CLOSE_PROC = close_proc
+_DEFAULT_PROMPT = prompt
+_DEFAULT_PROMPT_TIMEOUT = PROMPT_TIMEOUT
 _STEER_LIMIT = 32
 requeued_steers: list[str] = []
 
@@ -127,6 +144,16 @@ _CHECKPOINT_BLOCKED = (
 
 _RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
 _RPC_REJECT = frozenset({-32601, -32602, "-32601", "-32602"})
+_ACP_STARTUP_METHODS = frozenset(
+    {
+        "initialize",
+        "session/new",
+        "session/resume",
+        "session/load",
+        "session/set_model",
+        "session/set_config_option",
+    }
+)
 
 
 def run_turn(
@@ -174,7 +201,20 @@ def run_turn(
                     seed = seed_turn(plain, list(copied), extra_secrets=secrets)
                     if seed:
                         blocks = apply_history_seed(blocks, seed)
-                outcome = prompt(agent, ensured.proc, blocks, timeout=PROMPT_TIMEOUT)
+                turn_timeout, from_config = _resolve_turn_timeout_info()
+                if prompt is _DEFAULT_PROMPT:
+                    turn_max_timeout = (
+                        resolve_configured_max_timeout() if from_config else None
+                    )
+                    outcome = prompt(
+                        agent,
+                        ensured.proc,
+                        blocks,
+                        timeout=turn_timeout,
+                        max_timeout=turn_max_timeout,
+                    )
+                else:
+                    outcome = prompt(agent, ensured.proc, blocks, timeout=turn_timeout)
                 live = messages if isinstance(messages, list) else copied
                 return _success(
                     live,
@@ -186,7 +226,7 @@ def run_turn(
                     turn_id=turn_id,
                 )
             except Exception as exc:
-                return _failure(exc, copied, agent=agent)
+                return _failure(exc, copied, agent=agent, proc=turn_proc)
     finally:
         dispose()
         if ephemeral:
@@ -202,6 +242,20 @@ def run_turn(
 def close_session(agent: Any) -> None:
     """Idempotent teardown delegated to the process owner."""
     close_proc(agent)
+
+
+def activate_fallback(agent: Any, result: dict[str, Any]) -> bool:
+    """Delegate fallback activation to core unless the current turn already ran tools.
+
+    Hermes's delegated-runtime fallback discards the failed turn's returned
+    ``result`` and retries the user prompt from ``s.messages``. Once the
+    current turn has observed tool activity, refusing automatic same-turn
+    fallback lets Hermes preserve the partial tool rows and emit
+    ``PARTIAL_FAILED_TURN_NOTICE`` instead of blindly replaying side effects.
+    """
+    if isinstance(result, dict) and result.get("partial_tool_activity"):
+        return False
+    return bool(activate_delegated_runtime_fallback(agent, result))
 
 
 def _remember_steer(text: str) -> None:
@@ -377,6 +431,33 @@ def _persist_turn(agent: Any, messages_out: list) -> bool:
         return False
 
 
+def _resolve_turn_timeout_info() -> tuple[float, bool]:
+    """Return ``(idle_timeout, from_config)``, honoring monkeypatches on ``PROMPT_TIMEOUT``."""
+    if PROMPT_TIMEOUT != _DEFAULT_PROMPT_TIMEOUT:
+        return float(PROMPT_TIMEOUT), False
+    return resolve_prompt_timeout(default=PROMPT_TIMEOUT), True
+
+
+def _resolve_turn_timeout() -> float:
+    """Resolve the prompt idle timeout, honoring monkeypatches on ``PROMPT_TIMEOUT``."""
+    timeout, _from_config = _resolve_turn_timeout_info()
+    return timeout
+
+
+def _has_tool_activity(rows: Any) -> bool:
+    """True when current-turn projected rows include any tool call or tool result."""
+    if not isinstance(rows, list):
+        return False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("role") == "tool":
+            return True
+        if row.get("role") == "assistant" and row.get("tool_calls"):
+            return True
+    return False
+
+
 def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
     kind = exc.kind
     return {
@@ -386,6 +467,8 @@ def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
         ),
         "messages": list(messages),
         "error": f"caller_kind_refused:{kind}",
+        "failure_reason": "host_error",
+        "failure_retryable": False,
         "api_calls": 0,
         "interrupted": False,
         "completed": False,
@@ -393,8 +476,14 @@ def _refusal(exc: CallerKindRefusedError, messages: list) -> dict:
     }
 
 
-def _failure(exc: BaseException, messages: list, agent: Any = None) -> dict:
-    """Map a failed turn onto ``error`` and consume any pending interrupt."""
+def _failure(
+    exc: BaseException,
+    messages: list,
+    agent: Any = None,
+    *,
+    proc: Any = None,
+) -> dict:
+    """Map a failed turn onto ``error``, preserve scrubbed partial rows, and consume interrupts."""
     if isinstance(exc, CallerKindRefusedError):
         return _refusal(exc, messages)
     user_interrupted, interrupt_message = consume_user_interrupt(agent, active=True)
@@ -405,7 +494,20 @@ def _failure(exc: BaseException, messages: list, agent: Any = None) -> dict:
             clear_binding(agent)
         except (Exception, SystemExit):
             logger.debug("session binding was not cleared", exc_info=True)
-    result = _error_result(exc, messages)
+    messages_out = list(messages)
+    raw_partial = getattr(exc, "partial_messages", None)
+    partial_rows: list[dict[str, Any]] = []
+    if isinstance(raw_partial, list) and raw_partial:
+        partial_rows = [copy.deepcopy(row) for row in raw_partial if isinstance(row, dict)]
+        if partial_rows:
+            redact_projected_messages(partial_rows, extra_secrets=_attachment_secrets(proc))
+            messages_out.extend(partial_rows)
+    had_tool_activity = bool(getattr(exc, "had_tool_activity", False)) or _has_tool_activity(
+        partial_rows
+    )
+    result = _error_result(exc, messages_out)
+    if had_tool_activity:
+        result["partial_tool_activity"] = True
     if user_interrupted:
         result["interrupted"] = True
     if interrupt_message is not None:
@@ -413,39 +515,213 @@ def _failure(exc: BaseException, messages: list, agent: Any = None) -> dict:
     return result
 
 
+def _timeout_final_response(exc: AgyPromptTimeoutError) -> str:
+    idle = getattr(exc, "idle_timeout", None)
+    hard = getattr(exc, "hard_timeout", None)
+    hit_hard = bool(getattr(exc, "hit_hard", False))
+    if isinstance(idle, (int, float)) and isinstance(hard, (int, float)):
+        if hit_hard:
+            return (
+                f"Antigravity ACP timed out after reaching the {hard:g}s maximum turn limit "
+                f"(idle limit {idle:g}s)."
+            )
+        return (
+            f"Antigravity ACP timed out waiting for progress after {idle:g}s of inactivity "
+            f"(maximum turn limit {hard:g}s)."
+        )
+    if isinstance(idle, (int, float)):
+        return f"Antigravity ACP timed out waiting for progress after {idle:g}s of inactivity."
+    if isinstance(hard, (int, float)):
+        return f"Antigravity ACP timed out after reaching the {hard:g}s maximum turn limit."
+    return "Antigravity ACP timed out waiting for progress."
+
+
+def _exited_final_response(exc: AgyExitedError) -> str:
+    rc = getattr(exc, "returncode", None)
+    if isinstance(rc, int) and not isinstance(rc, bool) and rc != -1:
+        return f"The Antigravity ACP process exited unexpectedly (exit code {rc})."
+    return "The Antigravity ACP process exited unexpectedly before completing the turn."
+
+
+def _startup_timeout_step(exc: TimeoutError) -> str:
+    """Return a known ACP startup/control method name carried by ``TimeoutError``, else empty."""
+    if not exc.args:
+        return ""
+    raw = exc.args[0]
+    if not isinstance(raw, str):
+        return ""
+    step = raw.strip()
+    return step if step in _ACP_STARTUP_METHODS else ""
+
+
+def _transport_final_response(reason: str) -> str:
+    if reason == "billing":
+        return "Antigravity reported that the account's usage or credit limit has been reached."
+    if reason in ("rate_limit", "upstream_rate_limit"):
+        return "Antigravity rate-limited this request. Wait a moment and try again, or switch models."
+    if reason == "overloaded":
+        return "Antigravity reported that the service is temporarily overloaded. Try again in a moment."
+    return f"Antigravity returned a transport error ({reason})."
+
+
 def _error_result(exc: BaseException, messages: list) -> dict:
     if isinstance(exc, AgyNotFoundError):
-        return _fail("agy_not_found", messages, api_calls=0)
+        return _fail(
+            "agy_not_found",
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=(
+                "The `agy` CLI executable was not found on PATH. "
+                "Install the official Antigravity CLI (`agy`) and sign in with `agy auth login`."
+            ),
+        )
     if isinstance(exc, AuthRequiredError):
-        return _fail("auth_required", messages, api_calls=0, final_response=str(exc))
+        return _fail(
+            "auth_required",
+            messages,
+            api_calls=0,
+            failure_reason="auth",
+            failure_retryable=False,
+            final_response=str(exc),
+        )
     if isinstance(exc, AcpRejectedError):
-        return _fail(exc.code, messages, api_calls=0)
+        classified, _eligible = classify_error_text(str(exc))
+        if classified == "timeout":
+            return _fail(
+                exc.code,
+                messages,
+                api_calls=0,
+                failure_reason="timeout",
+                failure_retryable=True,
+                final_response=f"Antigravity ACP timed out during `{exc.method}`.",
+            )
+        return _fail(
+            exc.code,
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=f"Antigravity ACP rejected `{exc.method}`.",
+        )
     if isinstance(exc, AgyExitedError):
-        return _fail(exc.code, messages, api_calls=0)
+        return _fail(
+            exc.code,
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=True,
+            final_response=_exited_final_response(exc),
+        )
     if isinstance(exc, AgyPromptTimeoutError):
-        return _fail("agy_prompt_timeout", messages, api_calls=1)
+        return _fail(
+            "agy_prompt_timeout",
+            messages,
+            api_calls=1,
+            failure_reason="timeout",
+            failure_retryable=True,
+            final_response=_timeout_final_response(exc),
+        )
     if isinstance(exc, TransportSignal):
-        return _fail(exc.reason, messages, api_calls=1)
+        return _fail(
+            exc.reason,
+            messages,
+            api_calls=1,
+            failure_reason=exc.reason,
+            failure_retryable=(exc.reason != "billing"),
+            final_response=_transport_final_response(exc.reason),
+        )
+    if isinstance(exc, TimeoutError):
+        step = _startup_timeout_step(exc)
+        final_response = (
+            f"Antigravity ACP timed out during startup (`{step}`)."
+            if step
+            else "Antigravity ACP timed out waiting for a response."
+        )
+        return _fail(
+            "agy_acp_timeout",
+            messages,
+            api_calls=0,
+            failure_reason="timeout",
+            failure_retryable=True,
+            final_response=final_response,
+        )
     rpc_method = getattr(exc, "method", None)
     rpc_code = getattr(exc, "code", None)
     if rpc_method and rpc_code in _RPC_REJECT:
-        return _fail(f"acp_rejected:{rpc_method}", messages, api_calls=0)
+        return _fail(
+            f"acp_rejected:{rpc_method}",
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=f"Antigravity ACP rejected `{rpc_method}`.",
+        )
     text = str(exc)
     reason, _eligible = classify_error_text(text)
     if reason in _RATE_REASONS:
-        return _fail(reason, messages, api_calls=1)
+        return _fail(
+            reason,
+            messages,
+            api_calls=1,
+            failure_reason=reason,
+            failure_retryable=(reason != "billing"),
+            final_response=_transport_final_response(reason),
+        )
     if reason == "auth_required" or is_auth_failure_text(text):
-        return _fail("auth_required", messages, api_calls=0, final_response=str(AuthRequiredError()))
+        return _fail(
+            "auth_required",
+            messages,
+            api_calls=0,
+            failure_reason="auth",
+            failure_retryable=False,
+            final_response=str(AuthRequiredError()),
+        )
+    if reason == "timeout":
+        code = str(exc.code) if isinstance(exc, AgyAcpError) and getattr(exc, "code", None) else "agy_acp_error"
+        return _fail(
+            code,
+            messages,
+            api_calls=0,
+            failure_reason="timeout",
+            failure_retryable=True,
+            final_response="Antigravity ACP timed out waiting for a response.",
+        )
     if isinstance(exc, AgyAcpError) and getattr(exc, "code", None):
-        return _fail(str(exc.code), messages, api_calls=0)
-    return _fail("agy_acp_error", messages, api_calls=0)
+        return _fail(
+            str(exc.code),
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=f"Antigravity ACP failed ({exc.code}).",
+        )
+    return _fail(
+        "agy_acp_error",
+        messages,
+        api_calls=0,
+        failure_reason="host_error",
+        failure_retryable=False,
+        final_response="Antigravity ACP encountered an unexpected error.",
+    )
 
 
-def _fail(error: str, messages: list, *, api_calls: int, final_response: str = "") -> dict:
+def _fail(
+    error: str,
+    messages: list,
+    *,
+    api_calls: int,
+    final_response: str = "",
+    failure_reason: str = "host_error",
+    failure_retryable: bool = False,
+) -> dict:
     return {
         "final_response": final_response,
         "messages": list(messages),
         "error": error,
+        "failure_reason": failure_reason,
+        "failure_retryable": bool(failure_retryable),
         "api_calls": api_calls,
         "interrupted": False,
         "completed": False,

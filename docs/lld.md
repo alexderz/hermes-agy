@@ -110,7 +110,7 @@ def register(ctx) -> None:
     ctx.register_delegated_runtime(DelegatedRuntimeSpec(
         api_mode="agy_acp_delegated",
         run_turn=runtime.run_turn,
-        activate_fallback=activate_delegated_runtime_fallback,
+        activate_fallback=runtime.activate_fallback,
         owns_authoritative_thread=True,
         supports_hermes_compaction=False,
         refuses_checkpoint_required=True,
@@ -127,7 +127,7 @@ def _unload() -> None:
     unregister_provider("hermes-agy", expected=profile)
 ```
 
-`ctx.granted_capabilities` is not an attribute. `ctx.register_delegated_runtime` tracks the spec, unregisters it on unload, and raises `PermissionError` if the capability is missing. The grant is `<HERMES_HOME>/config.yaml` at `plugins.entries.hermes-agy.granted_capabilities: ["delegated_runtime"]`. The capability check returns **before** `register_provider`. There is no blanket `release_listener()` on unload beyond the per-proc releases inside `close_all`.
+`ctx.granted_capabilities` is not an attribute. `ctx.register_delegated_runtime` tracks the spec, unregisters it on unload, and raises `PermissionError` if the capability is missing. The grant is `<HERMES_HOME>/config.yaml` at `plugins.entries.hermes-agy.granted_capabilities: ["delegated_runtime"]`. The capability check returns **before** `register_provider`. If `providers.unregister_provider` is absent on the host Hermes build, `register` fails up front with a `RuntimeError` compatibility error **before** calling `set_surface_fn` or `register_provider`, so unload and rollback can never leak a live provider profile. There is no blanket `release_listener()` on unload beyond the per-proc releases inside `close_all`.
 
 `session_surface` is already public and is stored, not called, during `register` or `_unload`. `account_status` and `picker_catalog` are passed as function references. `register` and `_unload` do not call them, do not call `shutil.which("agy")`, and do not call `subprocess.Popen`. `auth_type="oauth_external"` plus the non-empty marker `base_url="agy://local"` is what makes Hermes v0.23.4 resolve this profile as `source="delegated_runtime"` with `api_mode="agy_acp_delegated"` instead of the legacy external-process chat-completions shim. `register_provider`, `ProviderProfile`, `DelegatedRuntimeSpec`, `activate_delegated_runtime_fallback`, `register_delegated_interrupt_hooks`, `get_hermes_home`, `resolve_agent_cwd`, and `redact_sensitive_text` are already public.
 
@@ -147,7 +147,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.5"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.6"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -165,7 +165,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/request_permission` params: `sessionId`, `toolCall` (`name`, `kind`, `title`, `args`, `rawInput`, `status`, `toolCallId`), `options` of `{optionId, name, kind}`. Trial options: `allow`/`allow_once` and `deny`/`reject_once`. Native shell is `run_command`, `kind: "execute"`, with `CommandLine`. MCP tools are `kind: "other"` and names `mcp_hermes-tools_*`. `agy` may add `toolSummary`. The Hermes MCP server tolerates it. This plugin does not use `title` or `toolSummary` as the approval reason.
 
-Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s. Prompt idle is 300s and resets on each `session/update` or permission request. The hard ceiling is 1800s. A caller timeout under 10s keeps that idle value so tests still observe it. Reader is unbuffered.
+Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s. Prompt idle defaults to 300s (`PROMPT_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_timeout`) and resets on each `session/update` or permission request. The hard ceiling defaults to 1800s (`PROMPT_MAX_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_max_timeout`). Both config overrides require a positive finite number, fall back to the defaults when absent, invalid, or overflowing `float()`, and clamp to a safe 86400s ceiling; effective hard timeout ordering is `hard = max(idle, configured_max)` (including when configured `prompt_timeout < 10s`), while direct short-timeout test callers without an explicit `max_timeout` keep `max(idle * 4.0, idle)` and `_drain_turn` chunks `turn_queue.get()` waits so large finite floats cannot overflow `time_t`. Reader is unbuffered.
 
 **Permission id lock (one mutex).** `acp_client` holds one `threading.Lock` over `_claimed_permission_ids: set` and `_stdin_open: bool`. Shared by the stdout reader, permission workers, `session/cancel`, process EOF, and `close_session`.
 
@@ -208,7 +208,7 @@ def additional_directories(cwd: str) -> list[str]: ...
 Follows `plugins/t3-provider/project_sync.py`. Hermes MIT attribution on the copied algorithm. Never returns folders from a project that does not own `cwd`.
 
 1. `root = tempfile.mkdtemp(prefix="hermes-agy-proj-")`. `os.chmod(root, 0o700)`.
-2. For `projects.db` and, when present, `projects.db-wal` and `projects.db-journal`: open the source with `os.open(path, os.O_RDONLY | os.O_NOFOLLOW)` and copy bytes directly from that open file descriptor (`os.fdopen(fd, "rb")` + `shutil.copyfileobj`, never reopening by path). `O_NOFOLLOW` rejects a symlink or a non-regular file in the same call as the open. Record `(size, mtime_ns, inode)` before the copy and again after. Up to 3 attempts. On mismatch, delete the temp tree and retry. After 3 mismatches, return `[]`.
+2. For `projects.db` and, when present, `projects.db-wal` and `projects.db-journal`: open the source with `os.open(path, os.O_RDONLY | os.O_NOFOLLOW)` (failing closed with `"reject"` if `os.O_NOFOLLOW` is unavailable so pathname opens can never race against a symlink swap) and copy bytes directly from that open file descriptor (`os.fdopen(fd, "rb")` + `shutil.copyfileobj`, never reopening by path). `O_NOFOLLOW` rejects a symlink in the same call as the open, and the subsequent `os.fstat(fd)` + `stat.S_ISREG` check rejects non-regular files on the opened descriptor before reading. Record `(size, mtime_ns, inode)` before the copy and again after. Up to 3 attempts. On mismatch, delete the temp tree and retry. After 3 mismatches, return `[]`.
 3. Connect only to the temp copy: `sqlite3.connect(f"file:{tmp_db}?mode=ro", uri=True)`. Never fall back to opening `<HERMES_HOME>/projects.db`.
 4. Query:
 
@@ -356,7 +356,7 @@ def _child_env() -> dict:
 
 `prompt` does not hold the session lock across the model wait. It snapshots the client and drains a per-turn `queue.Queue` fed by the stdout reader (`("permission", req_id, params)`, `("done", result)`, `("eof", exc)`). For each `("permission", req_id, params)` event popped on the turn thread, it spawns a fresh worker wrapped by a fresh `propagate_context_to_thread(...)` call on the turn thread (avoiding concurrent `contextvars.Context.run` re-entry errors while never blocking the stdout reader).
 
-`_drain_turn` owns one `event_projector.AcpTurnProjector(agent)` per turn. It forwards every `("update", params)` to `projector.on_update`, every permission to `projector.on_permission_request` plus `_handle_permission(client, req_id, params, agent=agent)`, and calls `projector.finish(interrupted=(stop_reason == "cancelled"))` on `("done", result)`. The returned dict carries `final_response`, `projected_messages`, `tool_iterations`, `stop_reason`, `usage`, `context_used`, `context_window`, `session_title`, `available_commands`, `interrupted`.
+`_drain_turn` owns one `event_projector.AcpTurnProjector(agent)` per turn. It forwards every `("update", params)` to `projector.on_update`, every permission to `projector.on_permission_request` plus `_handle_permission(client, req_id, params, agent=agent)`, and calls `projector.finish(interrupted=(stop_reason == "cancelled"))` on `("done", result)`. The returned dict carries `final_response`, `projected_messages`, `tool_iterations`, `stop_reason`, `usage`, `context_used`, `context_window`, `session_title`, `available_commands`, `interrupted`. On any mid-turn failure (`AgyPromptTimeoutError`, `AgyExitedError`, `eof`, `AcpRpcError`, or transport/auth error), `_drain_turn` captures `projector.partial_messages()` (completed tool rounds, in-flight tool calls paired with synthetic incomplete tool rows, and non-empty interim/trailing text — never inventing an empty assistant reply), scrubs them with `redact_projected_messages`, and attaches them to the raised exception as `partial_messages`.
 
 ### Runtime — `runtime.py`
 
@@ -412,9 +412,9 @@ Success return:
 
 Order on the success path: `consume_user_interrupt`, `apply_output_hooks`, `redact_projected_messages(extra_secrets=attachment_secrets(proc.attachment))`, splice the projected rows into the caller's list (in place), `_persist_turn`, `persist_binding` only after that flush lands (or when there is no flushable database and persistence is enabled), `record_turn_usage`, `map_legacy_usage`, `run_post_turn_hooks`, `session_title` (also passed to `agent.on_session_title` when callable).
 
-`error` is `None` on success, cancel, and permission deny. `completed` is true unless the turn was interrupted, and `partial` is the opposite. A pending user interrupt is consumed and reported on both paths. A failure of type `AgyExitedError` or `AgyPromptTimeoutError` also calls `clear_binding`. `should_review_memory` and `turn_id` are used; `effective_task_id` is accepted and ignored.
+`error` is `None` on success, cancel, and permission deny. `completed` is true unless the turn was interrupted, and `partial` is the opposite. A pending user interrupt is consumed and reported on both paths. On failure, `_failure` appends any scrubbed `partial_messages` carried on the exception to the returned `messages` list (never persisting a session binding), marks `partial_tool_activity: True` when the current turn observed tool calls (never scanning prior turns), stamps typed `failure_reason` (`"timeout"`, `"auth"`, `"host_error"`, or the classified transport reason) and `failure_retryable`, and sets a plain-English `final_response`. `TimeoutError` from ACP startup/control RPCs (`initialize`, `session/new`, `session/resume`, `session/load`, `session/set_model`, `session/set_config_option`), when propagated to `run_turn` (`session/resume` and `session/load` timeouts are recovered internally by falling back toward `session/new`), maps to `error="agy_acp_timeout"`, `failure_reason="timeout"`, `failure_retryable=True`, naming only an allowlisted ACP method in `final_response`. A failure of type `AgyExitedError` or `AgyPromptTimeoutError` also calls `clear_binding`. `should_review_memory` and `turn_id` are used; `effective_task_id` is accepted and ignored.
 
-**Error table.** Fallback only when `error` is one of `_RATE_LIMIT_REASONS`: `rate_limit`, `billing`, `upstream_rate_limit`. `overloaded` classifies as a transport reason and does not activate fallback unless the error text itself classifies as one of those three. Do not put `overloaded` in the fallback column.
+**Error table.** `activate_fallback` delegates to core's `activate_delegated_runtime_fallback` only when the current failed turn had **no** tool activity (`partial_tool_activity` not set) and `error` is one of `_RATE_LIMIT_REASONS`: `rate_limit`, `billing`, `upstream_rate_limit`. Once current-turn tool activity has occurred, `activate_fallback` returns `False` so Hermes preserves the partial tool rows and emits `PARTIAL_FAILED_TURN_NOTICE` instead of discarding them and replaying side effects on a fallback model. `overloaded` classifies as a transport reason and does not activate fallback unless the error text itself classifies as one of those three. Do not put `overloaded` in the fallback column.
 
 | Condition | `error` | `interrupted` | `api_calls` | Fallback |
 | --- | --- | --- | --- | --- |
@@ -422,11 +422,12 @@ Order on the success path: `consume_user_interrupt`, `apply_output_hooks`, `reda
 | `agy` missing | `agy_not_found` | false | 0 | no |
 | agy auth failure (`not logged in`, `unauthenticated`) | `auth_required` | false | 0 | no |
 | JSON-RPC `-32602` / `-32601` on a method we sent | `acp_rejected:<method>` | false | 0 | no |
+| Startup/control `TimeoutError` (e.g. `initialize`, `session/new`) | `agy_acp_timeout` | false | 0 | no |
 | Process exit before a prompt result | `agy_exited:<code>` | false | 0 | no |
 | Prompt timeout, process alive | `agy_prompt_timeout` | false | 1 | no |
 | `stopReason: cancelled` | `null` | true | 1 | no |
 | Permission deny (`end_turn`) | `null` | false | 1 | no |
-| Text that `classify_api_error` maps to `rate_limit`, `billing`, or `upstream_rate_limit` | that reason, unchanged | false | 1 | yes |
+| Text that `classify_api_error` maps to `rate_limit`, `billing`, or `upstream_rate_limit` | that reason, unchanged | false | 1 | yes (only before current-turn tool activity) |
 | `overloaded` or other transport text that is not one of those three | the transport reason, unchanged | false | 1 | no |
 | MCP preload `context deadline exceeded` | `null` (warning only) | false | 1 if the prompt returned | no |
 | Tool-body error inside a completed MCP call | `null` | false | 1 | no |
@@ -440,13 +441,18 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.5"
+version: "0.2.6"
 kind: standalone
-description: "Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts Hermes tools and approvals."
+description: >-
+  Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
+  Hermes tools and approvals. Fork-only for v0.2.6 (upstream catalog PR held):
+  requires alexderz/hermes-agent (>=0.23.4); stock upstream
+  NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
+  and agent.delegated_mcp_scope until upstream PRs land.
 author: "Alex Derzhi"
 license: MIT
 homepage: https://github.com/alexderz/hermes-agy
-platforms: [linux, macos, windows]
+platforms: [linux, macos]
 requires_hermes: ">=0.23.4"
 external_dependencies:
   - command: agy
@@ -454,7 +460,9 @@ capabilities:
   - delegated_runtime
 ```
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"`, `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.5"`, `readme: true`, `platforms: [linux, macos, windows]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+**Fork-only compatibility (`v0.2.6`).** `hermes-agy` `v0.2.6` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
+
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope`) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.6`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.6"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

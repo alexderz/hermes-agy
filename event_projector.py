@@ -25,9 +25,9 @@ from agent.redact import redact_sensitive_text
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 
 try:
-    from .turn_accounting import scrub_exact_text
+    from .turn_accounting import scrub_exact_text, scrub_structured_value
 except ImportError:
-    from turn_accounting import scrub_exact_text
+    from turn_accounting import scrub_exact_text, scrub_structured_value
 
 __all__ = [
     "TERMINAL_TOOL_STATUSES",
@@ -194,15 +194,34 @@ def tool_preview(name: str, display_args: dict[str, Any], title: str = "") -> st
     return None
 
 
-def extract_tool_output(update: dict[str, Any], name: str) -> tuple[str, str, bool]:
-    """Return ``(display_result, transcript_content, is_error)`` for one terminal update."""
+def extract_tool_output(
+    update: dict[str, Any],
+    name: str,
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> tuple[str, str, bool]:
+    """Return ``(display_result, transcript_content, is_error)`` for one terminal update.
+
+    When ``extra_secrets`` is non-empty, structured tool outputs are scrubbed
+    before JSON serialization and truncation so escaped or split secrets cannot
+    survive into the projected transcript or live tool cards.
+    """
     status = str(update.get("status") or "").strip().lower()
     is_error = status in _ERROR_STATUSES
     raw_output = update.get("rawOutput")
     content = update.get("content")
+    secrets: tuple[str, ...] = (
+        (extra_secrets,)
+        if isinstance(extra_secrets, str) and extra_secrets
+        else tuple(s for s in extra_secrets if isinstance(s, str) and s)
+        if not isinstance(extra_secrets, str)
+        else ()
+    )
 
     if name == "exec_command" and isinstance(raw_output, dict):
         out = str(raw_output.get("output") or "")
+        if secrets:
+            out = scrub_exact_text(out, secrets)
         exit_code = raw_output.get("exit_code", raw_output.get("exitCode"))
         has_exit = isinstance(exit_code, int) and not isinstance(exit_code, bool)
         if has_exit and exit_code != 0:
@@ -223,6 +242,10 @@ def extract_tool_output(update: dict[str, Any], name: str) -> tuple[str, str, bo
             transcript_content = out[:_TRANSCRIPT_CHARS]
         return display_result, transcript_content, is_error
 
+    if secrets:
+        content = scrub_structured_value(content, secrets)
+        raw_output = scrub_structured_value(raw_output, secrets)
+
     text = "\n".join(_content_segments(content))
     if not text and raw_output is not None:
         if isinstance(raw_output, str):
@@ -233,6 +256,8 @@ def extract_tool_output(update: dict[str, Any], name: str) -> tuple[str, str, bo
             except Exception:  # noqa: BLE001 - unserialisable payload, show its repr
                 logger.debug("raw output serialisation failed", exc_info=True)
                 text = str(raw_output)
+    if secrets and text:
+        text = scrub_exact_text(text, secrets)
     if not text and is_error:
         text = f"[{status}]"
     return text[:_DISPLAY_CHARS], text[:_TRANSCRIPT_CHARS], is_error
@@ -307,6 +332,11 @@ class AcpTurnProjector:
         self._available_commands: list[dict[str, Any]] = []
         self._synth_seq = 0
         self._finished: TurnProjection | None = None
+
+    @property
+    def saw_tool_activity(self) -> bool:
+        """True once any tool call notification was observed during this turn."""
+        return self._saw_tool_call
 
     # -- notification entry points -------------------------------------
 
@@ -411,7 +441,6 @@ class AcpTurnProjector:
             self._complete_tool(active, update)
 
     def _complete_tool(self, active: _ToolState, update: dict[str, Any]) -> None:
-        active.completed_emitted = True
         duration_ms = update.get("durationMs")
         if (
             isinstance(duration_ms, (int, float))
@@ -421,8 +450,12 @@ class AcpTurnProjector:
             duration = duration_ms / 1000.0
         else:
             duration = max(0.0, time.monotonic() - active.started_monotonic)
-        display_result, transcript_content, is_error = extract_tool_output(update, active.name)
+        display_result, transcript_content, is_error = extract_tool_output(
+            update, active.name, extra_secrets=self._extra_secrets
+        )
         display_result = self._scrub_display(display_result)
+        arguments = self._serialize_transcript_args(active.args)
+
         self._emit(
             "tool_progress_callback",
             "tool.completed",
@@ -435,11 +468,6 @@ class AcpTurnProjector:
         )
         self._emit("tool_complete_callback", active.call_id, active.name, active.display_args, display_result)
 
-        try:
-            arguments = json.dumps(active.args, ensure_ascii=False, sort_keys=True, default=str)
-        except Exception:  # noqa: BLE001 - one bad payload must not abort the turn
-            logger.debug("tool arguments serialisation failed", exc_info=True)
-            arguments = "{}"
         assistant_msg: dict[str, Any] = {
             "role": "assistant",
             "content": None,
@@ -465,6 +493,7 @@ class AcpTurnProjector:
         self._projected_messages.append(assistant_msg)
         self._projected_messages.append(tool_msg)
         self._tool_iterations += 1
+        active.completed_emitted = True
 
     # -- metadata ------------------------------------------------------
 
@@ -523,25 +552,105 @@ class AcpTurnProjector:
         )
         return self._finished
 
+    def partial_messages(self) -> list[dict[str, Any]]:
+        """Capture projected transcript rows recorded before a mid-turn failure.
+
+        Includes already-completed tool rounds and flushed interim commentary,
+        any started-but-incomplete tool calls (paired with a synthetic tool row
+        so the transcript stays well-formed and downstream failure closers see
+        that tool activity occurred), and any non-empty un-flushed trailing
+        assistant text. Never invents an empty assistant reply when no output
+        or tool activity occurred.
+        """
+        rows: list[dict[str, Any]] = [dict(row) for row in self._projected_messages]
+        reasoning = self._take_reasoning()
+
+        for active in self._tools.values():
+            if active.completed_emitted:
+                continue
+            arguments = self._serialize_transcript_args(active.args)
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": active.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": active.name,
+                            "arguments": arguments,
+                        },
+                    }
+                ],
+            }
+            if reasoning:
+                assistant_msg["reasoning"] = reasoning
+                reasoning = ""
+            rows.append(assistant_msg)
+            rows.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": active.call_id,
+                    "content": "[incomplete: tool did not finish before turn failed]",
+                }
+            )
+
+        trailing = "".join(self._current_text_parts)
+        self._current_text_parts.clear()
+        if trailing:
+            row: dict[str, Any] = {"role": "assistant", "content": trailing}
+            if reasoning:
+                row["reasoning"] = reasoning
+            rows.append(row)
+
+        self._reset_streamed_text()
+        return rows
+
     # -- internals -----------------------------------------------------
 
+    def _serialize_transcript_args(self, args: Any) -> str:
+        """Scrub structured tool arguments before JSON serialization so escaped secrets never survive."""
+        try:
+            payload = (
+                scrub_structured_value(args, self._extra_secrets) if self._extra_secrets else args
+            )
+            serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+        except Exception:  # noqa: BLE001 - one bad payload must not abort the turn
+            logger.debug("tool arguments serialisation failed", exc_info=True)
+            return '{"redacted": "<REDACTED>"}' if self._extra_secrets else "{}"
+        if self._extra_secrets:
+            try:
+                parsed = json.loads(serialized)
+            except RecursionError:
+                return '{"redacted": "<REDACTED>"}'
+            except (TypeError, ValueError):
+                return scrub_exact_text(serialized, self._extra_secrets)
+            try:
+                scrubbed = scrub_structured_value(parsed, self._extra_secrets)
+                if scrubbed != parsed:
+                    return json.dumps(scrubbed, ensure_ascii=False, sort_keys=True)
+            except Exception:  # noqa: BLE001 - fail closed if post-serialisation scrub raises
+                logger.debug("tool arguments post-serialisation scrub failed", exc_info=True)
+                return '{"redacted": "<REDACTED>"}'
+        return serialized
+
     def _display_args(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Display-safe args: pattern redaction, then exact forwarded secrets."""
-        return self._scrub_display(redact_display_args(name, args))
+        """Display-safe args: exact forwarded secrets first, then pattern redaction."""
+        pre_scrubbed = self._scrub_display(args)
+        if not isinstance(pre_scrubbed, dict):
+            return {"value": pre_scrubbed}
+        return self._scrub_display(redact_display_args(name, pre_scrubbed))
 
     def _scrub_display(self, value: Any, depth: int = 0) -> Any:
         """Exact-scrub forwarded secrets from a display-only value (copy, never in place)."""
+        del depth
         if not self._extra_secrets:
             return value
-        if isinstance(value, str):
-            return scrub_exact_text(value, self._extra_secrets)
-        if depth >= _MAX_REDACT_DEPTH:
-            return value
-        if isinstance(value, dict):
-            return {key: self._scrub_display(item, depth + 1) for key, item in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [self._scrub_display(item, depth + 1) for item in value]
-        return value
+        try:
+            return scrub_structured_value(value, self._extra_secrets)
+        except Exception:  # noqa: BLE001 - fail closed: never display an unredacted value
+            logger.debug("display exact scrub failed", exc_info=True)
+            return "<REDACTED>"
 
     def _append_assistant(self, content: str, reasoning: str) -> None:
         row: dict[str, Any] = {"role": "assistant", "content": content}

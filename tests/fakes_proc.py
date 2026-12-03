@@ -85,9 +85,16 @@ class Agent:
 class McpProbe:
     """Stand-in counters for the delegated MCP listener."""
 
-    def __init__(self, *, acquire: bool = True, bridge: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        acquire: bool = True,
+        bridge: str = "",
+        bootstrap: str = "boot-secret",
+    ) -> None:
         self.acquire_enabled = acquire
         self.bridge = bridge
+        self.bootstrap = bootstrap
         self.fail_register = False
         self.acquires = 0
         self.releases = 0
@@ -107,7 +114,7 @@ class McpProbe:
         if self.fail_register:
             raise RuntimeError("register_child failed")
         self.registers.append(agent)
-        return "boot-secret"
+        return self.bootstrap
 
     def bridge_path(self) -> str:
         return self.bridge
@@ -429,6 +436,14 @@ class _Server:
         for text in spec.get("updates_after") or []:
             self._update(str(text))
         self._raw_updates(spec.get("raw_updates_after"))
+        if spec.get("die_after_updates"):
+            self._die()
+        if spec.get("hang_after_updates"):
+            return
+        error_after = spec.get("error_after_updates")
+        if isinstance(error_after, dict):
+            self._send_error(msg_id, error_after)
+            return
         self._send_result(msg_id, _prompt_result(spec))
 
     def _finish_prompt(self) -> None:
@@ -440,6 +455,14 @@ class _Server:
         for text in spec.get("updates_after") or []:
             self._update(str(text))
         self._raw_updates(spec.get("raw_updates_after"))
+        if spec.get("die_after_updates"):
+            self._die()
+        if spec.get("hang_after_updates"):
+            return
+        error_after = spec.get("error_after_updates")
+        if isinstance(error_after, dict):
+            self._send_error(msg_id, error_after)
+            return
         self._send_result(msg_id, _prompt_result(spec))
 
     def _raw_updates(self, updates: Any) -> None:

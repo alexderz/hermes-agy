@@ -272,7 +272,7 @@ def test_license_and_project_metadata() -> None:
 
     project = _read(_ROOT / "pyproject.toml")
     assert 'name = "hermes-agy"' in project
-    assert 'version = "0.2.5"' in project
+    assert 'version = "0.2.6"' in project
     assert 'license = "MIT"' in project
     assert 'requires-python = ">=3.11"' in project
     assert "dependencies = []" in project
@@ -284,16 +284,19 @@ def test_plugin_yaml_matches_lld_and_validates() -> None:
     manifest = _load_yaml(_ROOT / "plugin.yaml")
     assert manifest["name"] == "hermes-agy"
     assert manifest["manifest_version"] == 2
-    assert manifest["version"] == "0.2.5"
+    assert manifest["version"] == "0.2.6"
     assert manifest["kind"] == "standalone"
     assert manifest["description"] == (
         "Delegated Antigravity ACP provider. Antigravity stays the agent. "
-        "Hermes hosts Hermes tools and approvals."
+        "Hermes hosts Hermes tools and approvals. Fork-only for v0.2.6 "
+        "(upstream catalog PR held): requires alexderz/hermes-agent (>=0.23.4); "
+        "stock upstream NousResearch/hermes-agent (including v0.23.6) lacks "
+        "agent.delegated_runtime and agent.delegated_mcp_scope until upstream PRs land."
     )
     assert manifest["author"] == "Alex Derzhi"
     assert manifest["license"] == "MIT"
     assert manifest["homepage"] == "https://github.com/alexderz/hermes-agy"
-    assert manifest["platforms"] == ["linux", "macos", "windows"]
+    assert manifest["platforms"] == ["linux", "macos"]
     assert manifest["requires_hermes"] == ">=0.23.4"
     assert manifest["external_dependencies"] == [{"command": "agy"}]
     assert manifest["capabilities"] == ["delegated_runtime"]
@@ -323,10 +326,10 @@ def test_catalog_entry_matches_plugin_and_schema() -> None:
     assert entry["requires_hermes"] == ">=0.23.4"
     assert entry["requires_hermes"] == plugin["requires_hermes"]
     assert entry["docs_url"] == "https://github.com/alexderz/hermes-agy#readme"
-    assert entry["version"] == "0.2.5"
+    assert entry["version"] == "0.2.6"
     assert entry["version"] == plugin["version"]
     assert entry["readme"] is True
-    assert entry["platforms"] == ["linux", "macos", "windows"]
+    assert entry["platforms"] == ["linux", "macos"]
     assert entry["platforms"] == plugin["platforms"]
     assert entry["capabilities"] == {
         "provides_tools": [],
@@ -337,6 +340,14 @@ def test_catalog_entry_matches_plugin_and_schema() -> None:
     assert "auth_type" not in entry
     description = entry["description"]
     assert isinstance(description, str)
+    lowered_desc = description.lower()
+    assert "fork-only" in lowered_desc
+    assert "catalog" in lowered_desc and "held" in lowered_desc
+    assert "alexderz/hermes-agent" in description
+    assert "stock upstream" in lowered_desc
+    assert "v0.23.6" in description
+    assert "agent.delegated_runtime" in description
+    assert "agent.delegated_mcp_scope" in description
     assert _DISCLOSURE in description
     tail = description.split(_DISCLOSURE, 1)[1].lower()
     assert "official" in tail and "agy" in tail

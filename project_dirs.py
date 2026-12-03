@@ -3,9 +3,10 @@
 Adapted from hermes-agent plugins/t3-provider/project_sync.py (MIT).
 
 The live database is never opened. Bytes are copied from an ``O_NOFOLLOW``
-file descriptor into a private ``0700`` temp directory, and SQLite is connected
-only to that copy with ``mode=ro``. A relative or empty database path is
-discarded before ``realpath`` so it cannot pick up the process cwd.
+file descriptor into a private ``0700`` temp directory (failing closed when
+``os.O_NOFOLLOW`` is unavailable), and SQLite is connected only to that copy
+with ``mode=ro``. A relative or empty database path is discarded before
+``realpath`` so it cannot pick up the process cwd.
 """
 
 from __future__ import annotations
@@ -244,12 +245,17 @@ def _snapshot_into(db_path: Path, root: Path) -> str:
 def _copy_nofollow(src: str, dst: str) -> str:
     """Copy ``src`` from one ``O_RDONLY | O_NOFOLLOW`` descriptor.
 
-    The descriptor is never reopened by path for the byte copy. A second
-    no-follow open compares ``(st_size, st_mtime_ns, st_ino)``.
+    Fails closed when ``os.O_NOFOLLOW`` is unavailable so pathname opens can
+    never race against a symlink swap. The descriptor is never reopened by path
+    for the byte copy. A second no-follow open compares
+    ``(st_size, st_mtime_ns, st_ino)``.
     """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        return "reject"
     fd = -1
     try:
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(src, os.O_RDONLY | nofollow)
     except FileNotFoundError:
         return "missing"
     except OSError:
@@ -272,9 +278,12 @@ def _copy_nofollow(src: str, dst: str) -> str:
 
 
 def _post_signature(src: str, before: tuple[int, int, int]) -> str:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        return "reject"
     fd = -1
     try:
-        fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(src, os.O_RDONLY | nofollow)
         st = os.fstat(fd)
     except OSError:
         return "mismatch"

@@ -23,6 +23,8 @@ from session_config import (
     plugin_config_flag,
     prompt_fingerprint,
     resolve_acp_mode,
+    resolve_prompt_max_timeout,
+    resolve_prompt_timeout,
     resolve_thought_level,
     should_forward_mcp_servers,
     should_include_project_dirs,
@@ -1150,6 +1152,108 @@ def test_compose_leaves_project_context_untouched_without_provenance_spans() -> 
     assert out == full
 
 
+def test_hermes_tool_guidance_warns_against_background_run_command() -> None:
+    assert "run_command" in HERMES_TOOL_GUIDANCE
+    assert "session/prompt" in HERMES_TOOL_GUIDANCE
+    assert "delegate_task" in HERMES_TOOL_GUIDANCE
+
+
+def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -> None:
+    monkeypatch.setattr(session_config, "load_config_readonly", lambda: {})
+    assert resolve_prompt_timeout() == 300.0
+    assert resolve_prompt_max_timeout() == 1800.0
+    assert resolve_prompt_timeout(default=42.5) == 42.5
+    assert resolve_prompt_max_timeout(default=90.0) == 90.0
+
+    def _boom():
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(session_config, "load_config_readonly", _boom)
+    assert resolve_prompt_timeout() == 300.0
+    assert resolve_prompt_max_timeout() == 1800.0
+
+    # Preferred location: plugins.entries.hermes-agy.config
+    cfg_nested = {
+        "plugins": {
+            "entries": {
+                "hermes-agy": {
+                    "config": {"prompt_timeout": 450, "prompt_max_timeout": "2400.5"},
+                    "prompt_timeout": 999,
+                }
+            }
+        }
+    }
+    assert resolve_prompt_timeout(config=cfg_nested) == 450.0
+    assert resolve_prompt_max_timeout(config=cfg_nested) == 2400.5
+
+    # Top-level entry and settings fallbacks when config sub-dict omits the key
+    cfg_top = {"plugins": {"entries": {"hermes-agy": {"prompt_timeout": 120.0}}}}
+    assert resolve_prompt_timeout(config=cfg_top) == 120.0
+    cfg_settings = {
+        "plugins": {"entries": {"hermes-agy": {"settings": {"prompt_max_timeout": 3600}}}}
+    }
+    assert resolve_prompt_max_timeout(config=cfg_settings) == 3600.0
+
+    # Invalid, non-positive, non-finite, overflowing int/str, and boolean values fall back safely
+    for bad in (
+        0,
+        -1,
+        -0.5,
+        True,
+        False,
+        None,
+        "",
+        "  ",
+        "abc",
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        "inf",
+        "nan",
+        "1e400",
+        10**400,
+        [],
+    ):
+        cfg_bad = {
+            "plugins": {
+                "entries": {
+                    "hermes-agy": {
+                        "config": {"prompt_timeout": bad, "prompt_max_timeout": bad}
+                    }
+                }
+            }
+        }
+        assert resolve_prompt_timeout(config=cfg_bad) == 300.0
+        assert resolve_prompt_max_timeout(config=cfg_bad) == 1800.0
+
+    # Huge finite floats clamp cleanly to the safe 86400s ceiling (never overflowing platform time_t).
+    for huge in (1e100, "1e100", 1000000):
+        cfg_huge = {
+            "plugins": {
+                "entries": {
+                    "hermes-agy": {
+                        "config": {"prompt_timeout": huge, "prompt_max_timeout": huge}
+                    }
+                }
+            }
+        }
+        assert resolve_prompt_timeout(config=cfg_huge) == 86400.0
+        assert resolve_prompt_max_timeout(config=cfg_huge) == 86400.0
+
+    # Valid sub-10s idle config and explicit prompt_max_timeout both resolve cleanly.
+    cfg_short = {
+        "plugins": {
+            "entries": {
+                "hermes-agy": {
+                    "config": {"prompt_timeout": 5, "prompt_max_timeout": 600}
+                }
+            }
+        }
+    }
+    assert resolve_prompt_timeout(config=cfg_short) == 5.0
+    assert resolve_prompt_max_timeout(config=cfg_short) == 600.0
+
+
 def test_session_config_exports_its_contract() -> None:
     assert set(session_config.__all__) == {
         "ACP_THOUGHT_LEVELS",
@@ -1164,6 +1268,8 @@ def test_session_config_exports_its_contract() -> None:
         "resolve_thought_level",
         "resolve_acp_mode",
         "plugin_config_flag",
+        "resolve_prompt_timeout",
+        "resolve_prompt_max_timeout",
         "should_forward_mcp_servers",
         "should_include_project_dirs",
         "load_forwarded_mcp_servers",
