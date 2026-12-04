@@ -1,9 +1,11 @@
 """Parse ``agy models`` into catalog rows.
 
-The child environment is a copy of ``os.environ`` with the bridge variables
-and ``HERMES_HOME`` removed. The parent environment is not changed, ``HOME``
-stays the operator's home, and this module does not open an ACP session or
-any credential file.
+The child environment is built from a strict allow-list of baseline OS, proxy,
+locale, and ``AGY_*`` / ``HERMES_AGY_*`` variables (plus explicit operator
+opt-in passthrough), with ``HERMES_HOME``, ``HERMES_AGY_ENV_ALLOWLIST``, and
+all ``HERMES_DELEGATED_MCP_*`` bridge variables unconditionally blocked. The
+parent environment is not changed, ``HOME`` stays the operator's home, and
+this module does not open an ACP session or any credential file.
 """
 
 from __future__ import annotations
@@ -21,8 +23,14 @@ try:
 except ImportError:
     from errors import AgyNotFoundError
 
+try:
+    from .session_config import resolve_env_passthrough
+except ImportError:
+    from session_config import resolve_env_passthrough
+
 __all__ = [
     "CatalogRow",
+    "ChildEnvEmptyError",
     "DEFAULT_THOUGHT_LEVEL",
     "EFFORT_ORDER",
     "_LazyModelCapabilities",
@@ -35,11 +43,66 @@ __all__ = [
     "supported_reasoning_efforts",
 ]
 
-_POPPED_ENV = (
-    "HERMES_DELEGATED_MCP_SOCKET",
-    "HERMES_DELEGATED_MCP_BOOTSTRAP",
-    "HERMES_HOME",
+_BASELINE_ENV_NAMES: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "GIT_EDITOR",
+        "GIT_PAGER",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+        "all_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SYSTEMROOT",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+        "PROGRAMFILES(X86)",
+    }
 )
+_ALLOWED_ENV_PREFIXES: tuple[str, ...] = ("LC_", "AGY_", "HERMES_AGY_")
+_ENV_ALLOWLIST_VAR = "HERMES_AGY_ENV_ALLOWLIST"
+_HARD_DENY_ENV_NAMES: frozenset[str] = frozenset({"HERMES_HOME", _ENV_ALLOWLIST_VAR})
+_HARD_DENY_ENV_PREFIXES: tuple[str, ...] = ("HERMES_DELEGATED_MCP_",)
 
 # Longer suffix first so ``-xhigh`` is not read as ``-high``.
 _EFFORT_SUFFIXES = (
@@ -56,6 +119,10 @@ _MODEL_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _FAMILY_EFFORTS_CACHE: dict[str, tuple[str, ...]] | None = None
 
 
+class ChildEnvEmptyError(RuntimeError):
+    """Raised when ``child_env()`` produces an empty child environment."""
+
+
 @dataclass(frozen=True)
 class CatalogRow:
     model_id: str
@@ -64,11 +131,65 @@ class CatalogRow:
     effort: str | None
 
 
-def child_env() -> dict[str, str]:
-    """Copy of the process environment without bridge vars or ``HERMES_HOME``."""
-    env = os.environ.copy()
-    for name in _POPPED_ENV:
-        env.pop(name, None)
+def _env_allowlist_from_environ(case_insensitive: bool) -> list[str]:
+    raw = ""
+    if case_insensitive:
+        for key, value in os.environ.items():
+            if key.upper() == _ENV_ALLOWLIST_VAR:
+                raw = value
+                break
+    else:
+        raw = os.environ.get(_ENV_ALLOWLIST_VAR, "")
+    if not raw:
+        return []
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def child_env(
+    *,
+    extra_allowlist: Sequence[str] | None = None,
+    config: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Build a strict allow-listed child environment for ``agy``.
+
+    Only baseline OS/proxy/keyring/SSH-agent/XDG/display variables,
+    ``LC_*`` / ``AGY_*`` / ``HERMES_AGY_*`` prefixes, and explicit operator
+    opt-ins (``plugins.hermes-agy.env_passthrough`` or
+    ``HERMES_AGY_ENV_ALLOWLIST``) are copied from ``os.environ``.
+    ``HERMES_HOME``, ``HERMES_AGY_ENV_ALLOWLIST``, and
+    ``HERMES_DELEGATED_MCP_*`` are unconditionally blocked. Fails closed
+    with ``ChildEnvEmptyError`` if the resulting environment is empty.
+    """
+    case_insensitive = os.name == "nt"
+    norm = (lambda name: name.upper()) if case_insensitive else (lambda name: name)
+
+    denied_names = {norm(name) for name in _HARD_DENY_ENV_NAMES}
+    denied_prefixes = tuple(norm(prefix) for prefix in _HARD_DENY_ENV_PREFIXES)
+    allowed_names = {norm(name) for name in _BASELINE_ENV_NAMES}
+    allowed_prefixes = tuple(norm(prefix) for prefix in _ALLOWED_ENV_PREFIXES)
+
+    for name in resolve_env_passthrough(config=config):
+        allowed_names.add(norm(name))
+    for name in _env_allowlist_from_environ(case_insensitive):
+        allowed_names.add(norm(name))
+    if extra_allowlist is not None:
+        if isinstance(extra_allowlist, (str, bytes)):
+            raise TypeError("extra_allowlist must be a sequence of variable names, not str or bytes")
+        for item in extra_allowlist:
+            if isinstance(item, str) and item.strip():
+                allowed_names.add(norm(item.strip()))
+
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        matched = norm(key)
+        if matched in denied_names or any(matched.startswith(prefix) for prefix in denied_prefixes):
+            continue
+        if matched in allowed_names or any(matched.startswith(prefix) for prefix in allowed_prefixes):
+            env[key] = value
+    if not env:
+        raise ChildEnvEmptyError(
+            "hermes-agy child_env produced an empty environment; refusing to spawn agy"
+        )
     return env
 
 
@@ -176,7 +297,7 @@ def fetch_picker_models(force_refresh: bool = False) -> list[str] | None:
     del force_refresh
     try:
         rows = list_models(timeout=15.0)
-    except (AgyNotFoundError, OSError, subprocess.SubprocessError):
+    except (AgyNotFoundError, ChildEnvEmptyError, OSError, subprocess.SubprocessError):
         return None
     families, efforts_map = summarize_families(rows)
     if not families:

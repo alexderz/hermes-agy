@@ -15,6 +15,7 @@ import model_catalog
 from errors import AgyNotFoundError
 from model_catalog import (
     CatalogRow,
+    ChildEnvEmptyError,
     DEFAULT_THOUGHT_LEVEL,
     EFFORT_ORDER,
     agy_account_status,
@@ -63,14 +64,105 @@ def test_parse_effort_suffixes_longest_first() -> None:
 def test_child_env_pops_bridge_vars_without_mutating_parent(monkeypatch) -> None:
     monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "/tmp/sock")
     monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "sek")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP_FILE", "/tmp/boot")
     monkeypatch.setenv("HERMES_HOME", "/tmp/hh")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy_openrouter_val")
+    monkeypatch.setenv("GITHUB_TOKEN", "dummy_github_val")
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_secret")
+    monkeypatch.setenv("HASS_TOKEN", "hass_secret")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    monkeypatch.setenv("AGY_CUSTOM_FLAG", "1")
+    monkeypatch.setenv("HERMES_AGY_TRACE", "0")
     before = dict(os.environ)
-    env = child_env()
+    env = child_env(config={})
     assert dict(os.environ) == before
-    assert "HERMES_DELEGATED_MCP_SOCKET" not in env
-    assert "HERMES_DELEGATED_MCP_BOOTSTRAP" not in env
-    assert "HERMES_HOME" not in env
+    for stripped in (
+        "HERMES_DELEGATED_MCP_SOCKET",
+        "HERMES_DELEGATED_MCP_BOOTSTRAP",
+        "HERMES_DELEGATED_MCP_BOOTSTRAP_FILE",
+        "HERMES_HOME",
+        "OPENROUTER_API_KEY",
+        "GITHUB_TOKEN",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "HASS_TOKEN",
+    ):
+        assert stripped not in env
     assert env["HOME"] == os.environ["HOME"]
+    assert env["LC_ALL"] == "C.UTF-8"
+    assert env["AGY_CUSTOM_FLAG"] == "1"
+    assert env["HERMES_AGY_TRACE"] == "0"
+
+
+def test_child_env_opt_in_passthrough_and_hard_denylist(monkeypatch) -> None:
+    monkeypatch.setenv("CUSTOM_BUILD_VAR", "ok-cfg")
+    monkeypatch.setenv("ANOTHER_OPT_VAR", "ok-env")
+    monkeypatch.setenv("UNLISTED_SECRET", "must-strip")
+    monkeypatch.setenv("HERMES_HOME", "/tmp/blocked-home")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "/tmp/blocked-sock")
+    monkeypatch.setenv("HERMES_DELEGATED_MCP_FD", "9")
+    monkeypatch.setenv(
+        "HERMES_AGY_ENV_ALLOWLIST",
+        "ANOTHER_OPT_VAR, HERMES_HOME, HERMES_DELEGATED_MCP_SOCKET, HERMES_AGY_ENV_ALLOWLIST",
+    )
+    cfg = {
+        "plugins": {
+            "hermes-agy": {
+                "env_passthrough": [
+                    "CUSTOM_BUILD_VAR",
+                    "HERMES_HOME",
+                    "HERMES_DELEGATED_MCP_FD",
+                    "HERMES_AGY_ENV_ALLOWLIST",
+                ]
+            }
+        }
+    }
+    env = child_env(config=cfg)
+    assert env["CUSTOM_BUILD_VAR"] == "ok-cfg"
+    assert env["ANOTHER_OPT_VAR"] == "ok-env"
+    assert "UNLISTED_SECRET" not in env
+    assert "HERMES_HOME" not in env
+    assert "HERMES_DELEGATED_MCP_SOCKET" not in env
+    assert "HERMES_DELEGATED_MCP_FD" not in env
+    assert "HERMES_AGY_ENV_ALLOWLIST" not in env
+
+
+def test_child_env_empty_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr(model_catalog.os, "environ", {"OPENROUTER_API_KEY": "dummy_only"})
+    with pytest.raises(ChildEnvEmptyError, match="empty environment"):
+        child_env(config={})
+    assert issubclass(ChildEnvEmptyError, RuntimeError)
+    assert "ChildEnvEmptyError" in model_catalog.__all__
+
+    # fetch_picker_models catches ChildEnvEmptyError and degrades cleanly to None.
+    monkeypatch.setattr(model_catalog.shutil, "which", lambda _name: "/usr/bin/agy")
+    assert fetch_picker_models() is None
+
+
+def test_child_env_rejects_scalar_str_or_bytes_extra_allowlist(monkeypatch) -> None:
+    monkeypatch.setattr(model_catalog.os, "environ", {"HOME": "/tmp/home", "F": "1"})
+    with pytest.raises(TypeError, match="extra_allowlist"):
+        child_env(extra_allowlist="FOO", config={})
+    with pytest.raises(TypeError, match="extra_allowlist"):
+        child_env(extra_allowlist=b"FOO", config={})  # type: ignore[arg-type]
+
+
+def test_child_env_nt_case_insensitive_matching(monkeypatch) -> None:
+    monkeypatch.setattr(model_catalog.os, "name", "nt")
+    monkeypatch.setattr(
+        model_catalog.os,
+        "environ",
+        {
+            "Path": r"C:\Windows",
+            "lc_all": "C",
+            "hermes_home": r"C:\hermes",
+            "hermes_delegated_mcp_socket": "sock",
+            "hermes_agy_env_allowlist": "custom_flag,hermes_home",
+            "Custom_Flag": "yes",
+            "github_token": "strip-me",
+        },
+    )
+    env = child_env(config={})
+    assert env == {"Path": r"C:\Windows", "lc_all": "C", "Custom_Flag": "yes"}
 
 
 def test_list_models_uses_child_env_and_parses(monkeypatch, tmp_path: Path) -> None:

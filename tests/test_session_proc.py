@@ -70,6 +70,10 @@ def test_attribution_and_public_binding_only() -> None:
 def test_spawn_copies_env_and_keeps_parent_unchanged(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HERMES_DELEGATED_MCP_SOCKET", "parent-socket")
     monkeypatch.setenv("HERMES_DELEGATED_MCP_BOOTSTRAP", "parent-boot")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "dummy_openrouter_val")
+    monkeypatch.setenv("GITHUB_TOKEN", "dummy_github_val")
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops_secret")
+    monkeypatch.setenv("HASS_TOKEN", "hass_secret")
     seen: dict = {}
     real = session_proc.subprocess.Popen
 
@@ -93,15 +97,24 @@ def test_spawn_copies_env_and_keeps_parent_unchanged(monkeypatch, tmp_path: Path
     assert seen["kwargs"]["start_new_session"] is True
     assert seen["kwargs"]["bufsize"] == 0
     child_env = seen["kwargs"]["env"]
-    assert "HERMES_HOME" not in child_env
-    assert "HERMES_DELEGATED_MCP_SOCKET" not in child_env
-    assert "HERMES_DELEGATED_MCP_BOOTSTRAP" not in child_env
+    for blocked in (
+        "HERMES_HOME",
+        "HERMES_DELEGATED_MCP_SOCKET",
+        "HERMES_DELEGATED_MCP_BOOTSTRAP",
+        "OPENROUTER_API_KEY",
+        "GITHUB_TOKEN",
+        "OP_SERVICE_ACCOUNT_TOKEN",
+        "HASS_TOKEN",
+    ):
+        assert blocked not in child_env
     assert child_env["HOME"] == before["HOME"]
     report = world.report()
     assert report["env"]["HERMES_HOME"] is None
     assert report["env"]["HERMES_DELEGATED_MCP_SOCKET"] is None
     assert report["env"]["HERMES_DELEGATED_MCP_BOOTSTRAP"] is None
     assert report["env"]["HOME"] == before["HOME"]
+    for secret_key in ("OPENROUTER_API_KEY", "GITHUB_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN", "HASS_TOKEN"):
+        assert secret_key not in report["env_keys"]
     assert world.mcp.acquires == 1
     assert world.mcp.registers == [world.agent]
     # The binding is written by the runtime after the turn commits, never here.
@@ -1622,7 +1635,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.6"
+    assert session_proc._CLIENT_VERSION == "0.2.7"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(

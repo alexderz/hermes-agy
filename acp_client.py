@@ -19,8 +19,9 @@ import select
 import threading
 from typing import Any, Iterator
 
-__all__ = ["AcpClient", "AcpRpcError"]
+__all__ = ["AcpClient", "AcpRpcError", "MAX_FRAME_BYTES"]
 
+MAX_FRAME_BYTES = 16 * 1024 * 1024
 _FORBIDDEN_METHODS = frozenset({"newSession", "session/create", "session/steer"})
 _JSON_SEPARATORS = (",", ":")
 
@@ -39,11 +40,26 @@ class AcpRpcError(Exception):
 class AcpClient:
     """Speak ACP over an already-open stdio pair. This type does not spawn."""
 
-    def __init__(self, stdin: Any, stdout: Any, *, version: str = "0.1.0") -> None:
+    def __init__(
+        self,
+        stdin: Any,
+        stdout: Any,
+        *,
+        version: str = "0.1.0",
+        max_frame_bytes: int = MAX_FRAME_BYTES,
+    ) -> None:
+        if (
+            isinstance(max_frame_bytes, bool)
+            or not isinstance(max_frame_bytes, int)
+            or max_frame_bytes < 1
+        ):
+            raise ValueError("max_frame_bytes must be a positive integer")
         self._stdin = stdin
         self._stdout = stdout
         self.version = version
+        self._max_frame_bytes = max_frame_bytes
         self._lock = threading.Lock()
+        self._frame_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._claimed_permission_ids: set[Any] = set()
         self._owners: dict[Any, int] = {}
@@ -52,17 +68,38 @@ class AcpClient:
         self._tracked_set: set[Any] = set()
         self._permission_params: dict[Any, dict] = {}
         self._stdin_open = True
+        self._stdin_closed = False
+        self._stdin_fd = self._init_selectable_stdin(stdin)
         self._next_id = 1
         self._pending: dict[Any, queue.Queue] = {}
         self._turn_ids: set[Any] = set()
         self._methods: dict[Any, str] = {}
         self._turn_queue: queue.Queue | None = None
         self._server_q: queue.Queue = queue.Queue()
+        self._terminating = False
+        self._eof_published = False
         self._finished = False
+        self._terminal_exc: BaseException | None = None
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_w, False)
+        self._write_wake_r, self._write_wake_w = os.pipe()
+        os.set_blocking(self._write_wake_w, False)
         self._reader = threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True)
         self._reader.start()
+
+    @staticmethod
+    def _init_selectable_stdin(stdin: Any) -> int:
+        fileno = getattr(stdin, "fileno", None)
+        if fileno is None:
+            return -1
+        try:
+            fd = fileno()
+            if isinstance(fd, int) and fd >= 0:
+                os.set_blocking(fd, False)
+                return fd
+        except (OSError, ValueError, AttributeError):
+            pass
+        return -1
 
     def initialize_params(self) -> dict[str, Any]:
         """``initialize`` params. ``protocolVersion`` is the integer 1."""
@@ -76,6 +113,13 @@ class AcpClient:
         """Register the per-turn queue the reader fills. ``None`` detaches it."""
         with self._lock:
             self._turn_queue = turn_queue
+            terminal_exc = (
+                self._terminal_exc
+                if (turn_queue is not None and self._eof_published)
+                else None
+            )
+        if terminal_exc is not None and turn_queue is not None:
+            turn_queue.put(("eof", terminal_exc))
 
     def request(self, method: str, params: dict | None, timeout: float) -> dict:
         """Send one request and return its ``result``.
@@ -90,6 +134,8 @@ class AcpClient:
             raise TypeError("params must be a dict")
         waiter: queue.Queue = queue.Queue(maxsize=1)
         with self._lock:
+            if self._terminating:
+                raise self._terminal_exc or EOFError("agy stdout closed")
             if not self._stdin_open:
                 raise ConnectionError("stdin is closed")
             msg_id = self._next_id
@@ -101,6 +147,9 @@ class AcpClient:
             with self._lock:
                 self._pending.pop(msg_id, None)
                 self._methods.pop(msg_id, None)
+                terminal_exc = self._terminal_exc if self._terminating else None
+            if terminal_exc is not None:
+                raise terminal_exc
             raise ConnectionError("failed to write request")
         try:
             kind, body = waiter.get(timeout=timeout)
@@ -127,6 +176,8 @@ class AcpClient:
         if not isinstance(params, dict):
             raise TypeError("params must be a dict")
         with self._lock:
+            if self._terminating:
+                raise self._terminal_exc or EOFError("agy stdout closed")
             if not self._stdin_open:
                 raise ConnectionError("stdin is closed")
             msg_id = self._next_id
@@ -138,6 +189,9 @@ class AcpClient:
             with self._lock:
                 self._turn_ids.discard(msg_id)
                 self._methods.pop(msg_id, None)
+                terminal_exc = self._terminal_exc if self._terminating else None
+            if terminal_exc is not None:
+                raise terminal_exc
             raise ConnectionError("failed to write request")
         return msg_id
 
@@ -164,10 +218,20 @@ class AcpClient:
         """Mark stdin closed and close the write side. Further claims fail."""
         with self._lock:
             self._stdin_open = False
-            stdin = self._stdin
+        self._signal_writer()
+        self._close_stdin_synced()
+
+    def _close_stdin_synced(self) -> None:
         with self._write_lock:
+            with self._lock:
+                if self._stdin_closed:
+                    return
+                self._stdin_closed = True
+                self._stdin_fd = -1
+                stdin = self._stdin
             try:
-                stdin.close()
+                if stdin is not None:
+                    stdin.close()
             except (OSError, ValueError):
                 pass
 
@@ -183,6 +247,22 @@ class AcpClient:
         self._close_fd(self._wake_w)
         self._wake_r = -1
         self._wake_w = -1
+        with self._lock:
+            wr, ww = self._write_wake_r, self._write_wake_w
+            self._write_wake_r = -1
+            self._write_wake_w = -1
+        self._close_fd(wr)
+        self._close_fd(ww)
+
+    def _signal_writer(self) -> None:
+        with self._lock:
+            fd = self._write_wake_w
+        if fd < 0:
+            return
+        try:
+            os.write(fd, b"\x00")
+        except OSError:
+            pass
 
     def _signal_reader(self) -> None:
         # Closing the stdout read end does not wake a thread blocked in os.read.
@@ -211,12 +291,12 @@ class AcpClient:
             pass
 
     def claim_permission(self, req_id: Any) -> bool:
-        """Return True at most once, and only while stdin is open.
+        """Return True at most once, and only while stdin is open and active.
 
         Only the caller that receives True may write the permission result.
         """
         with self._lock:
-            if not self._stdin_open or req_id in self._claimed_permission_ids:
+            if self._terminating or not self._stdin_open or req_id in self._claimed_permission_ids:
                 return False
             self._claimed_permission_ids.add(req_id)
             self._owners[req_id] = threading.get_ident()
@@ -230,7 +310,7 @@ class AcpClient:
         second call both return False and do not touch stdin.
         """
         with self._lock:
-            if req_id in self._responded or not self._stdin_open:
+            if req_id in self._responded or self._terminating or not self._stdin_open:
                 return False
             owner = self._owners.get(req_id)
             me = threading.get_ident()
@@ -261,7 +341,7 @@ class AcpClient:
                     continue
                 self._claimed_permission_ids.add(req_id)
                 self._responded.add(req_id)
-                if self._stdin_open:
+                if self._stdin_open and not self._terminating:
                     messages.append({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -295,10 +375,63 @@ class AcpClient:
         # NDJSON only: one JSON object and a newline. No Content-Length framing.
         line = json.dumps(message, separators=_JSON_SEPARATORS) + "\n"
         data = line.encode("utf-8")
-        with self._write_lock:
-            if not self._stdin_open:
+        with self._frame_lock:
+            with self._lock:
+                if self._terminating or not self._stdin_open or self._stdin_closed:
+                    return False
+                stdin_fd = self._stdin_fd
+            if stdin_fd >= 0:
+                return self._write_selectable(data)
+            return self._write_stream(data, line)
+
+    def _write_selectable(self, data: bytes) -> bool:
+        view = memoryview(data)
+        offset = 0
+        while offset < len(view):
+            with self._lock:
+                if self._terminating or not self._stdin_open or self._stdin_closed:
+                    return False
+                wake_r = self._write_wake_r
+                stdin_fd = self._stdin_fd
+            if stdin_fd < 0 or wake_r < 0:
                 return False
-            stdin = self._stdin
+            try:
+                ready_r, ready_w, _ = select.select([wake_r], [stdin_fd], [])
+            except (OSError, ValueError):
+                return False
+            if wake_r in ready_r:
+                return False
+            if stdin_fd not in ready_w:
+                continue
+            with self._write_lock:
+                with self._lock:
+                    if self._terminating or not self._stdin_open or self._stdin_closed:
+                        return False
+                    fd = self._stdin_fd
+                if fd < 0:
+                    return False
+                try:
+                    written = os.write(fd, view[offset:])
+                except BlockingIOError:
+                    continue
+                except (OSError, ValueError, BrokenPipeError):
+                    return False
+            if written <= 0:
+                return False
+            offset += written
+        return True
+
+    def _write_stream(self, data: bytes, line: str) -> bool:
+        """Fallback writer strictly for non-OS/in-memory streams without ``fileno()``.
+
+        All real OS pipes have a valid file descriptor and use the non-blocking
+        selectable path ``_write_selectable()`` instead.
+        """
+        with self._write_lock:
+            with self._lock:
+                if self._terminating or not self._stdin_open or self._stdin_closed:
+                    return False
+                stdin = self._stdin
             try:
                 try:
                     stdin.write(data)
@@ -335,9 +468,11 @@ class AcpClient:
                 buf.extend(chunk)
                 self._consume(buf)
         except Exception as exc:
+            buf.clear()
             self._finish(exc if isinstance(exc, EOFError) else EOFError("agy stdout closed"))
 
     def _read_chunk(self) -> bytes:
+        read_size = min(65536, self._max_frame_bytes + 1)
         stdout = self._stdout
         fileno = getattr(stdout, "fileno", None)
         if fileno is not None:
@@ -346,16 +481,16 @@ class AcpClient:
             except (OSError, ValueError, AttributeError):
                 stdout_fd = -1
             if stdout_fd >= 0:
-                return self._read_selectable(stdout_fd)
+                return self._read_selectable(stdout_fd, read_size)
         read = getattr(stdout, "read", None)
         if read is None:
             return b""
-        chunk = read(65536)
+        chunk = read(read_size)
         if isinstance(chunk, str):
             return chunk.encode("utf-8")
         return chunk or b""
 
-    def _read_selectable(self, stdout_fd: int) -> bytes:
+    def _read_selectable(self, stdout_fd: int, read_size: int) -> bytes:
         wake_r = self._wake_r
         while True:
             watch = [stdout_fd] if wake_r < 0 else [stdout_fd, wake_r]
@@ -365,16 +500,26 @@ class AcpClient:
                 return b""
             if stdout_fd in ready:
                 try:
-                    return os.read(stdout_fd, 65536)
+                    return os.read(stdout_fd, read_size)
                 except (OSError, ValueError):
                     return b""
             if wake_r >= 0 and wake_r in ready:
                 return b""
 
     def _consume(self, buf: bytearray) -> None:
-        while b"\n" in buf:
-            line, _, rest = buf.partition(b"\n")
-            del buf[: len(line) + 1]
+        limit = self._max_frame_bytes
+        while True:
+            nl = buf.find(b"\n")
+            if nl == -1:
+                if len(buf) > limit:
+                    buf.clear()
+                    raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
+                return
+            if nl > limit:
+                buf.clear()
+                raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
+            line = bytes(buf[:nl])
+            del buf[: nl + 1]
             stripped = line.strip()
             if not stripped:
                 continue
@@ -441,16 +586,25 @@ class AcpClient:
             self._emit(event)
 
     def _finish(self, exc: BaseException) -> None:
+        eof = exc if isinstance(exc, BaseException) else EOFError("agy stdout closed")
         with self._lock:
-            if self._finished:
+            if self._terminating:
                 return
-            self._finished = True
+            self._terminating = True
+            self._terminal_exc = eof
+            self._stdin_open = False
             waiters = list(self._pending.values())
             self._pending.clear()
             self._turn_ids.clear()
             self._methods.clear()
-        eof = exc if isinstance(exc, BaseException) else EOFError("agy stdout closed")
+        self._signal_writer()
+        self._close_stdin_synced()
+        with self._lock:
+            self._eof_published = True
+            self._finished = True
+            turn_queue = self._turn_queue
         for waiter in waiters:
             waiter.put(("eof", eof))
-        self._emit(("eof", eof))
+        if turn_queue is not None:
+            turn_queue.put(("eof", eof))
         self._server_q.put(None)

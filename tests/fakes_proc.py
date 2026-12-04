@@ -294,6 +294,7 @@ def serve(argv: list[str]) -> None:
             "HERMES_DELEGATED_MCP_SOCKET": os.environ.get("HERMES_DELEGATED_MCP_SOCKET"),
             "HERMES_DELEGATED_MCP_BOOTSTRAP": os.environ.get("HERMES_DELEGATED_MCP_BOOTSTRAP"),
         },
+        "env_keys": sorted(os.environ.keys()),
         "methods": [],
         "notifications": [],
         "permission_results": [],

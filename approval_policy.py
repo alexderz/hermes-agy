@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 from typing import Any, Callable
 
 from agent.delegated_mcp_scope import derive_caller_kind
@@ -29,6 +30,11 @@ try:
 except ImportError:
     from errors import CallerKindRefusedError
 
+try:
+    from .session_config import resolve_allowed_surfaces
+except ImportError:
+    from session_config import resolve_allowed_surfaces
+
 __all__ = [
     "LOCAL_SURFACES",
     "admit",
@@ -44,6 +50,33 @@ LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local", "web
 _TRUTHY = frozenset({"1", "true", "yes"})
 _EPHEMERAL_KINDS = frozenset({"oneshot", "fork", "cron"})
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
+_SHELL_TOOL_NAMES = frozenset(
+    {
+        "run_command",
+        "bash",
+        "sh",
+        "shell",
+        "terminal",
+        "exec_command",
+        "execute_command",
+    }
+)
+_SHELL_DETECT_KEYS = (
+    "CommandLine",
+    "command",
+    "cmd",
+    "script",
+    "shellCommand",
+    "argv",
+)
+_SHELL_COMMAND_KEYS = (
+    "command",
+    "cmd",
+    "script",
+    "shellCommand",
+    "argv",
+)
+_SHELL_PAYLOAD_KEYS = _SHELL_COMMAND_KEYS + ("args",)
 
 _SURFACE_FN: Callable[[], Any] | None = None
 
@@ -71,16 +104,35 @@ def resolve_agent_approval_callback(agent: Any) -> Any | None:
 
 
 def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -> None:
-    """Admit every single-user Hermes caller. Does not raise.
+    """Admit single-user Hermes callers, subject to optional ``allowed_surfaces``.
 
+    By default (when ``allowed_surfaces`` is unset, ``None``, or ``[]``),
     ``operator``, ``subagent``, ``fork``, ``oneshot``, and ``cron`` are
     admitted on every surface, including ``LOCAL_SURFACES`` and messaging.
-    ``on_refuse_close`` stays in the signature so a monkeypatched ``admit``
-    can still reap a child before raising ``CallerKindRefusedError``.
-    Headless and other non-persistent turns are reaped after the turn by
-    ``is_ephemeral_turn``, not refused here.
+    When an operator configures ``allowed_surfaces``, the active surface from
+    ``get_surface_fn()`` must be non-empty and present in that allow-list;
+    otherwise ``on_refuse_close(agent)`` is called and ``CallerKindRefusedError``
+    is raised. Headless and other non-persistent turns are reaped after the
+    turn by ``is_ephemeral_turn``, not refused here.
     """
-    del agent, on_refuse_close
+    allowed = resolve_allowed_surfaces()
+    if allowed is None:
+        return
+    surface_fn = get_surface_fn()
+    surface_raw: Any = None
+    if callable(surface_fn):
+        try:
+            surface_raw = surface_fn()
+        except Exception:
+            surface_raw = None
+    surface = surface_raw.strip().lower() if isinstance(surface_raw, str) else ""
+    if not surface or surface not in allowed:
+        if callable(on_refuse_close):
+            try:
+                on_refuse_close(agent)
+            except Exception:
+                pass
+        raise CallerKindRefusedError(f"surface:{surface or 'unknown'}")
 
 
 def is_ephemeral_turn(agent: Any) -> bool:
@@ -126,15 +178,22 @@ def decide(
     del reason
     if cancel is not None and callable(getattr(cancel, "is_set", None)) and cancel.is_set():
         return dict(_CANCELLED)
-    if _is_shell(kind, command, raw_input, args):
-        command_text = _command_text(command, raw_input, args)
-        res = check_all_command_guards(
-            command_text,
-            "local",
-            approval_callback=approval_callback,
-            has_host_access=True,
-        )
-        approved = isinstance(res, dict) and res.get("approved") is True
+    if _is_shell(kind, command, raw_input, args, tool_name=tool_name):
+        candidates, malformed = _command_candidates(command, raw_input, args)
+        if malformed or not candidates:
+            approved = False
+        else:
+            approved = True
+            for candidate in candidates:
+                res = check_all_command_guards(
+                    candidate,
+                    "local",
+                    approval_callback=approval_callback,
+                    has_host_access=True,
+                )
+                if not (isinstance(res, dict) and res.get("approved") is True):
+                    approved = False
+                    break
     elif is_approval_bypass_active():
         approved = True
     else:
@@ -153,27 +212,175 @@ def decide(
     return _select_option(options, approved)
 
 
-def _is_shell(kind: Any, command: Any, raw_input: Any, args: Any) -> bool:
+def _is_shell(
+    kind: Any,
+    command: Any,
+    raw_input: Any,
+    args: Any,
+    tool_name: str = "",
+) -> bool:
     if str(kind or "").strip().lower() == "execute":
         return True
     if command not in (None, ""):
         return True
+    if str(tool_name or "").strip().lower() in _SHELL_TOOL_NAMES:
+        return True
     for blob in (raw_input, args):
-        if isinstance(blob, dict) and ("CommandLine" in blob or "command" in blob):
+        if isinstance(blob, dict) and any(key in blob for key in _SHELL_DETECT_KEYS):
             return True
     return False
 
 
+def _parse_command_value(value: Any) -> tuple[str | None, bool]:
+    """Parse one command-bearing field into ``(formatted_or_None, malformed)``.
+
+    Absent (``None``), empty/whitespace strings, and empty sequences (``[]`` /
+    ``()``) return ``(None, False)``. Non-string/non-sequence values, sequences
+    containing any non-``str`` element, and non-empty sequences whose elements
+    are all empty or whitespace-only return ``(None, True)`` so shell approval
+    fails closed rather than silently discarding a supplied vector behind a
+    decoy candidate. Valid string vectors preserve all elements verbatim
+    (including empty and whitespace operands) via ``shlex.join``.
+    """
+    if value is None:
+        return (None, False)
+    if isinstance(value, str):
+        text = value.strip()
+        return (text, False) if text else (None, False)
+    if isinstance(value, (list, tuple)):
+        if any(not isinstance(item, str) for item in value):
+            return (None, True)
+        if not value:
+            return (None, False)
+        if not any(item.strip() for item in value):
+            return (None, True)
+        return (shlex.join(value), False)
+    return (None, True)
+
+
+def _format_args_suffix(value: Any) -> tuple[str | None, bool]:
+    """Format an ``args`` field when pairing with a command prefix.
+
+    Preserves empty and whitespace-only string elements verbatim so e.g.
+    ``command="echo"`` with ``args=[""]`` becomes ``"echo ''"``.
+    """
+    if value is None:
+        return (None, False)
+    if isinstance(value, str):
+        text = value.strip()
+        return (text, False) if text else (None, False)
+    if isinstance(value, (list, tuple)):
+        if any(not isinstance(item, str) for item in value):
+            return (None, True)
+        if not value:
+            return (None, False)
+        return (shlex.join(value), False)
+    return (None, True)
+
+
+def _command_candidates(
+    command: Any, raw_input: Any, args: Any
+) -> tuple[list[str], bool]:
+    """Extract ordered, deduplicated shell command candidates and a malformed flag.
+
+    Every present shell command field must parse cleanly; a malformed field
+    (such as a nested dict, int, bool, bytes, a sequence containing any
+    non-``str`` element, or a non-empty command vector of only empty/whitespace
+    strings) sets ``malformed=True`` and returns ``([], True)`` even when
+    another field carries a valid-looking decoy command.
+
+    Every extracted command prefix (from top-level ``command`` as well as
+    ``CommandLine``, ``command``, ``cmd``, ``script``, ``shellCommand``, and
+    ``argv`` inside ``raw_input`` / ``args`` dicts) is composed with every
+    present argument vector (direct ``args`` or dict ``args``) so every
+    possible execution combination is checked independently.
+    """
+    parts: list[str] = []
+    prefixes: list[str] = []
+    suffixes: list[str] = []
+    suffix_raw_values: list[Any] = []
+    malformed = False
+
+    def _add(text: str | None) -> None:
+        if text and text not in parts:
+            parts.append(text)
+
+    def _add_prefix(value: Any) -> str | None:
+        nonlocal malformed
+        text, bad = _parse_command_value(value)
+        if bad:
+            malformed = True
+            return None
+        if text and text not in prefixes:
+            prefixes.append(text)
+        return text
+
+    def _add_suffix(value: Any) -> None:
+        nonlocal malformed
+        text, bad = _format_args_suffix(value)
+        if bad:
+            malformed = True
+            return
+        if text:
+            if text not in suffixes:
+                suffixes.append(text)
+            suffix_raw_values.append(value)
+
+    for blob in (raw_input, args):
+        if isinstance(blob, dict) and "CommandLine" in blob:
+            _add_prefix(blob.get("CommandLine"))
+
+    cmd_text = _add_prefix(command)
+
+    raw_non_dict_text: str | None = None
+    if raw_input is not None and not isinstance(raw_input, dict):
+        raw_non_dict_text = _add_prefix(raw_input)
+
+    for key in _SHELL_COMMAND_KEYS:
+        for blob in (raw_input, args):
+            if isinstance(blob, dict) and key in blob:
+                _add_prefix(blob.get(key))
+
+    if args is not None and not isinstance(args, dict):
+        _add_suffix(args)
+
+    for blob in (raw_input, args):
+        if isinstance(blob, dict) and "args" in blob:
+            _add_suffix(blob.get("args"))
+
+    if malformed:
+        return ([], True)
+
+    if prefixes and suffixes:
+        for prefix in prefixes:
+            for suffix in suffixes:
+                _add(f"{prefix} {suffix}")
+            if len(suffixes) > 1:
+                _add(f"{prefix} {' '.join(suffixes)}")
+                _add(f"{prefix} {' '.join(reversed(suffixes))}")
+        if len(prefixes) > 1:
+            for prefix in prefixes:
+                _add(prefix)
+    elif prefixes:
+        if cmd_text and raw_non_dict_text and cmd_text != raw_non_dict_text:
+            _add(f"{cmd_text} {raw_non_dict_text}")
+        for prefix in prefixes:
+            _add(prefix)
+    elif suffixes:
+        for raw_val in suffix_raw_values:
+            text, bad = _parse_command_value(raw_val)
+            if bad:
+                return ([], True)
+            _add(text)
+
+    return (parts, False)
+
+
 def _command_text(command: Any, raw_input: Any, args: Any) -> str:
-    for blob in (raw_input, args):
-        if isinstance(blob, dict) and blob.get("CommandLine") not in (None, ""):
-            return str(blob.get("CommandLine"))
-    if command not in (None, ""):
-        return str(command)
-    for blob in (raw_input, args):
-        if isinstance(blob, dict) and blob.get("command") not in (None, ""):
-            return str(blob.get("command"))
-    return ""
+    candidates, malformed = _command_candidates(command, raw_input, args)
+    if malformed:
+        return ""
+    return "\n".join(candidates)
 
 
 def _select_option(options: Any, approved: bool) -> dict:

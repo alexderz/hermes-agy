@@ -55,6 +55,8 @@ __all__ = [
     "resolve_thought_level",
     "resolve_acp_mode",
     "plugin_config_flag",
+    "resolve_allowed_surfaces",
+    "resolve_env_passthrough",
     "resolve_prompt_timeout",
     "resolve_prompt_max_timeout",
     "should_forward_mcp_servers",
@@ -1025,6 +1027,135 @@ def resolve_prompt_max_timeout(
 ) -> float:
     """Resolve the prompt hard ceiling from plugin config, defaulting to ``default``."""
     return _plugin_config_positive_float("prompt_max_timeout", default=default, config=config)
+
+
+def _plugin_config_lookup(
+    key: str, *, config: dict[str, Any] | None = None
+) -> tuple[str, Any]:
+    """Look up ``key`` in plugin config locations, returning ``(status, value)``.
+
+    ``status`` is one of:
+    - ``"present"``: config loaded and the key was explicitly found.
+    - ``"absent"``: config loaded cleanly and the key is not set.
+    - ``"error"``: config loading raised, returned a non-dict non-None root, or
+      a container along the lookup path (``plugins``, ``entries``,
+      ``hermes-agy``, ``config``, ``settings``) is present and non-None but not
+      a ``dict``.
+
+    Checks ``plugins.entries.hermes-agy.config.<key>``,
+    ``plugins.entries.hermes-agy.<key>``,
+    ``plugins.entries.hermes-agy.settings.<key>``,
+    ``plugins.hermes-agy.config.<key>``, and
+    ``plugins.hermes-agy.<key>`` in that order.
+    """
+    if config is None:
+        try:
+            config = load_config_readonly()
+        except (Exception, SystemExit):
+            return ("error", None)
+        if config is None:
+            return ("absent", None)
+    if not isinstance(config, dict):
+        return ("error", None)
+    plugins = config.get("plugins")
+    if plugins is None:
+        return ("absent", None)
+    if not isinstance(plugins, dict):
+        return ("error", None)
+    entries = plugins.get("entries")
+    if entries is not None and not isinstance(entries, dict):
+        return ("error", None)
+    if isinstance(entries, dict):
+        entry = entries.get(_PLUGIN_NAME)
+        if entry is not None and not isinstance(entry, dict):
+            return ("error", None)
+        if isinstance(entry, dict):
+            nested_cfg = entry.get("config")
+            if nested_cfg is not None and not isinstance(nested_cfg, dict):
+                return ("error", None)
+            if isinstance(nested_cfg, dict) and key in nested_cfg:
+                return ("present", nested_cfg.get(key))
+            if key in entry:
+                return ("present", entry.get(key))
+            nested_settings = entry.get("settings")
+            if nested_settings is not None and not isinstance(nested_settings, dict):
+                return ("error", None)
+            if isinstance(nested_settings, dict) and key in nested_settings:
+                return ("present", nested_settings.get(key))
+    direct = plugins.get(_PLUGIN_NAME)
+    if direct is not None and not isinstance(direct, dict):
+        return ("error", None)
+    if isinstance(direct, dict):
+        direct_cfg = direct.get("config")
+        if direct_cfg is not None and not isinstance(direct_cfg, dict):
+            return ("error", None)
+        if isinstance(direct_cfg, dict) and key in direct_cfg:
+            return ("present", direct_cfg.get(key))
+        if key in direct:
+            return ("present", direct.get(key))
+    return ("absent", None)
+
+
+def _plugin_config_raw(
+    key: str, *, config: dict[str, Any] | None = None
+) -> tuple[bool, Any]:
+    """Compatibility wrapper returning ``(found, value)`` from ``_plugin_config_lookup``."""
+    status, value = _plugin_config_lookup(key, config=config)
+    return (status == "present", value)
+
+
+def resolve_env_passthrough(
+    config: dict[str, Any] | None = None,
+) -> tuple[str, ...]:
+    """Explicit operator opt-in env variable names to pass through to ``agy``.
+
+    Reads ``plugins.entries.hermes-agy.{config.,}env_passthrough`` or
+    ``plugins.hermes-agy.env_passthrough``. Missing, unreadable, or non-list
+    values fail closed to ``()``.
+    """
+    status, value = _plugin_config_lookup("env_passthrough", config=config)
+    if status != "present" or not isinstance(value, (list, tuple, set, frozenset)):
+        return ()
+    names: list[str] = []
+    for item in value:
+        if isinstance(item, str):
+            name = item.strip()
+            if name and name not in names:
+                names.append(name)
+    return tuple(names)
+
+
+def resolve_allowed_surfaces(
+    config: dict[str, Any] | None = None,
+) -> frozenset[str] | None:
+    """Optional surface allow-list from plugin config.
+
+    Returns ``None`` when config loads cleanly and ``allowed_surfaces`` is
+    unset, ``None``, or ``[]`` (preserving universal single-user admission
+    across all surfaces). Returns a normalized ``frozenset[str]`` when
+    configured with a non-empty list of valid non-empty string surface names.
+    Fails closed to an empty ``frozenset()`` on config-load or structure
+    errors, non-``list`` values (including strings, ints, dicts, tuples, and
+    sets), or any list containing an empty, whitespace-only, or non-string item.
+    """
+    status, value = _plugin_config_lookup("allowed_surfaces", config=config)
+    if status == "error":
+        return frozenset()
+    if status == "absent" or value is None:
+        return None
+    if not isinstance(value, list):
+        return frozenset()
+    if len(value) == 0:
+        return None
+    normalized: set[str] = set()
+    for item in value:
+        if not isinstance(item, str):
+            return frozenset()
+        cleaned = item.strip().lower()
+        if not cleaned:
+            return frozenset()
+        normalized.add(cleaned)
+    return frozenset(normalized)
 
 
 def _plugin_config_mode() -> str:

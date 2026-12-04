@@ -1254,6 +1254,116 @@ def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -
     assert resolve_prompt_max_timeout(config=cfg_short) == 600.0
 
 
+def test_resolve_env_passthrough_and_allowed_surfaces(monkeypatch) -> None:
+    monkeypatch.setattr(session_config, "load_config_readonly", lambda: {})
+    assert session_config.resolve_env_passthrough() == ()
+    assert session_config.resolve_allowed_surfaces() is None
+
+    # Config loader raising -> env_passthrough fails closed to (), allowed_surfaces fails closed to frozenset().
+    def _boom():
+        raise RuntimeError("unreadable")
+
+    monkeypatch.setattr(session_config, "load_config_readonly", _boom)
+    assert session_config.resolve_env_passthrough() == ()
+    failed_surfaces = session_config.resolve_allowed_surfaces()
+    assert failed_surfaces == frozenset()
+    assert failed_surfaces is not None
+
+    # Non-dict non-None root from loader also fails closed for allowed_surfaces.
+    monkeypatch.setattr(session_config, "load_config_readonly", lambda: ["not", "a", "dict"])
+    assert session_config.resolve_env_passthrough() == ()
+    assert session_config.resolve_allowed_surfaces() == frozenset()
+
+    # Malformed non-None containers along lookup path fail closed.
+    for bad_cfg in (
+        {"plugins": "bad"},
+        {"plugins": ["bad"]},
+        {"plugins": {"entries": "bad"}},
+        {"plugins": {"entries": {"hermes-agy": "bad"}}},
+        {"plugins": {"entries": {"hermes-agy": {"config": "bad"}}}},
+        {"plugins": {"entries": {"hermes-agy": {"settings": "bad"}}}},
+        {"plugins": {"hermes-agy": "bad"}},
+        {"plugins": {"hermes-agy": {"config": "bad"}}},
+    ):
+        assert session_config.resolve_env_passthrough(config=bad_cfg) == ()
+        resolved = session_config.resolve_allowed_surfaces(config=bad_cfg)
+        assert resolved == frozenset(), bad_cfg
+        assert resolved is not None
+
+    # env_passthrough under entries.config and plugins.hermes-agy
+    cfg_env_nested = {
+        "plugins": {
+            "entries": {
+                "hermes-agy": {
+                    "config": {"env_passthrough": [" FOO ", "", "BAR", "FOO", 123]},
+                }
+            }
+        }
+    }
+    assert session_config.resolve_env_passthrough(config=cfg_env_nested) == ("FOO", "BAR")
+    cfg_env_direct = {"plugins": {"hermes-agy": {"env_passthrough": ["BAZ"]}}}
+    assert session_config.resolve_env_passthrough(config=cfg_env_direct) == ("BAZ",)
+    assert session_config.resolve_env_passthrough(
+        config={"plugins": {"hermes-agy": {"env_passthrough": "NOT_A_LIST"}}}
+    ) == ()
+
+    # allowed_surfaces unset / None / empty list [] -> None (universal single-user admission)
+    for open_val in (None, []):
+        assert (
+            session_config.resolve_allowed_surfaces(
+                config={"plugins": {"hermes-agy": {"allowed_surfaces": open_val}}}
+            )
+            is None
+        )
+
+    # allowed_surfaces valid list -> normalized frozenset
+    cfg_surfaces = {
+        "plugins": {
+            "entries": {
+                "hermes-agy": {
+                    "config": {"allowed_surfaces": [" CLI ", "TUI", "web", "local"]},
+                }
+            }
+        }
+    }
+    assert session_config.resolve_allowed_surfaces(config=cfg_surfaces) == frozenset(
+        {"cli", "tui", "web", "local"}
+    )
+    cfg_surfaces_direct = {
+        "plugins": {"hermes-agy": {"allowed_surfaces": ["Desktop", "cli"]}}
+    }
+    assert session_config.resolve_allowed_surfaces(config=cfg_surfaces_direct) == frozenset(
+        {"desktop", "cli"}
+    )
+
+    # Malformed non-None allowed_surfaces (including non-list containers and mixed
+    # valid/invalid lists) fail closed to empty frozenset() (never None!).
+    for malformed in (
+        "cli",
+        42,
+        True,
+        False,
+        {"cli": True},
+        (),
+        ("cli",),
+        set(),
+        {"cli"},
+        frozenset({"cli"}),
+        [""],
+        ["   "],
+        [123, None],
+        ["cli", ""],
+        ["cli", "   "],
+        ["cli", None],
+        ["cli", 123],
+    ):
+        resolved = session_config.resolve_allowed_surfaces(
+            config={"plugins": {"hermes-agy": {"allowed_surfaces": malformed}}}
+        )
+        assert resolved == frozenset(), malformed
+        assert resolved is not None
+
+
 def test_session_config_exports_its_contract() -> None:
     assert set(session_config.__all__) == {
         "ACP_THOUGHT_LEVELS",
@@ -1268,6 +1378,8 @@ def test_session_config_exports_its_contract() -> None:
         "resolve_thought_level",
         "resolve_acp_mode",
         "plugin_config_flag",
+        "resolve_allowed_surfaces",
+        "resolve_env_passthrough",
         "resolve_prompt_timeout",
         "resolve_prompt_max_timeout",
         "should_forward_mcp_servers",
