@@ -121,7 +121,7 @@ def test_reader_delivers_permission_update_and_done_without_approval(pair) -> No
     assert events[0][0] == "permission"
     assert events[0][1] == 7
     assert events[1] == ("update", {"text": "partial"})
-    assert events[2] == ("done", {"stopReason": "end_turn"})
+    assert events[2] == ("done", {"stopReason": "end_turn"}, prompt_id)
     time.sleep(0.05)
     written = [json.loads(line) for line in peer.snapshot()]
     assert [message.get("method") for message in written] == ["session/prompt"]
@@ -163,9 +163,10 @@ def test_turn_queue_receives_error_and_eof(pair) -> None:
     client.register_queue(turn)
     prompt_id = client.send_request("session/prompt", {})
     peer.send({"jsonrpc": "2.0", "id": prompt_id, "error": {"code": 1, "message": "bad"}})
-    kind, exc = turn.get(timeout=2)
+    kind, exc, err_id = turn.get(timeout=2)
     assert kind == "error"
     assert isinstance(exc, AcpRpcError)
+    assert err_id == prompt_id
     peer.close_stdout()
     kind, exc = turn.get(timeout=2)
     assert kind == "eof"
@@ -782,3 +783,896 @@ def test_register_queue_during_in_flight_write_receives_eof_only_after_write_and
         release_write.set()
         client.close()
         peer.close()
+
+
+def test_concurrent_send_request_tags_done_and_error_with_msg_id(pair) -> None:
+    peer, client = pair
+    turn: queue.Queue = queue.Queue()
+    client.register_queue(turn)
+
+    id1 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "one"}]})
+    id2 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "two"}]})
+    id3 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "three"}]})
+    assert id1 != id2 != id3
+
+    # Resolve out of order with both done and error frames; each carries its own msg_id.
+    peer.send({"jsonrpc": "2.0", "id": id1, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10}}})
+    peer.send({"jsonrpc": "2.0", "id": id2, "error": {"code": -32000, "message": "superseded"}})
+    peer.send({"jsonrpc": "2.0", "id": id3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 20}}})
+
+    ev1 = turn.get(timeout=2)
+    ev2 = turn.get(timeout=2)
+    ev3 = turn.get(timeout=2)
+    assert ev1 == ("done", {"stopReason": "end_turn", "usage": {"inputTokens": 10}}, id1)
+    assert ev2[0] == "error"
+    assert isinstance(ev2[1], AcpRpcError)
+    assert ev2[1].method == "session/prompt"
+    assert ev2[2] == id2
+    assert ev3 == ("done", {"stopReason": "end_turn", "usage": {"inputTokens": 20}}, id3)
+
+    # Synchronous request() still uses its 2-tuple waiter cleanly alongside send_request.
+    def _reply_sync() -> None:
+        while True:
+            raw = peer.queue.get(timeout=2)
+            assert raw is not None
+            msg = json.loads(raw)
+            if msg.get("method") == "session/set_model":
+                peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
+                return
+
+    threading.Thread(target=_reply_sync, daemon=True).start()
+    assert client.request("session/set_model", {"sessionId": "s1", "modelId": "m"}, timeout=2) == {"ok": True}
+
+
+def test_discard_turn_ids_drops_late_responses_without_emitting(pair) -> None:
+    peer, client = pair
+    turn: queue.Queue = queue.Queue()
+    client.register_queue(turn)
+
+    id1 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "one"}]})
+    id2 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "two"}]})
+    id3 = client.send_request("session/prompt", {"sessionId": "s1", "prompt": [{"type": "text", "text": "three"}]})
+
+    client.discard_turn_ids([id1, id3, None])
+    assert id1 not in client._turn_ids
+    assert id3 not in client._turn_ids
+    assert id1 not in client._methods
+    assert id3 not in client._methods
+    assert id2 in client._turn_ids
+
+    # Late done and error frames for discarded ids must be silently dropped.
+    peer.send({"jsonrpc": "2.0", "id": id1, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 99}}})
+    peer.send({"jsonrpc": "2.0", "id": id3, "error": {"code": -32000, "message": "late error"}})
+    peer.send({"jsonrpc": "2.0", "id": id2, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 7}}})
+
+    ev = turn.get(timeout=2)
+    assert ev == ("done", {"stopReason": "end_turn", "usage": {"inputTokens": 7}}, id2)
+    with pytest.raises(queue.Empty):
+        turn.get(timeout=0.1)
+
+
+def test_send_request_enqueues_pre_write_event_before_writing_bytes(pair, monkeypatch) -> None:
+    """R4-3: pre_write_event lands on turn_queue strictly before any bytes hit stdin."""
+    peer, client = pair
+    turn: queue.Queue = queue.Queue()
+    client.register_queue(turn)
+
+    real_write = client._write_message
+
+    def _racing_write(message: dict) -> bool:
+        # Before even writing a single byte to stdin, the pre_write_event MUST already be queued.
+        assert not turn.empty()
+        ok = real_write(message)
+        # Simulate an instant post-write update + done arriving BEFORE send_request returns.
+        peer.send({"jsonrpc": "2.0", "method": "session/update", "params": {"chunk": "fast"}})
+        peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+        # Wait until the reader thread has enqueued both peer frames behind the boundary.
+        deadline = time.monotonic() + 2.0
+        while turn.qsize() < 3 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        return ok
+
+    monkeypatch.setattr(client, "_write_message", _racing_write)
+    msg_id = client.send_request(
+        "session/prompt",
+        {"sessionId": "s1", "prompt": [{"type": "text", "text": "steer"}]},
+        pre_write_event=("steer_boundary",),
+    )
+    events = [turn.get(timeout=2.0) for _ in range(3)]
+    assert events[0] == ("steer_boundary", msg_id)
+    assert events[1] == ("update", {"chunk": "fast"})
+    assert events[2] == ("done", {"stopReason": "end_turn"}, msg_id)
+
+
+def test_write_certainty_distinguishes_pre_write_from_partial_and_flush_failures(
+    monkeypatch,
+) -> None:
+    """R4-4: offset==0 / pre-write failures raise ConnectionError; partial write or post-write flush raises AcpWriteUncertainError."""
+    from acp_client import AcpWriteUncertainError
+
+    # Subcase 1: selectable fd fails at offset == 0 -> plain ConnectionError (not uncertain).
+    peer1 = StdioPeer()
+    client1 = AcpClient(peer1.stdin, peer1.stdout)
+    try:
+        real_os_write = acp_client.os.write
+
+        def _fail_at_zero(fd: int, data: bytes) -> int:
+            if fd == client1._stdin_fd:
+                raise BrokenPipeError("broken before first byte")
+            return real_os_write(fd, data)
+
+        monkeypatch.setattr(acp_client.os, "write", _fail_at_zero)
+        with pytest.raises(ConnectionError) as exc1:
+            client1.send_request("session/prompt", {"sessionId": "s1", "prompt": []})
+        assert not isinstance(exc1.value, AcpWriteUncertainError)
+    finally:
+        monkeypatch.undo()
+        client1.close()
+        peer1.close()
+
+    # Subcase 2: selectable fd fails at offset > 0 (partial write) -> AcpWriteUncertainError.
+    peer2 = StdioPeer()
+    client2 = AcpClient(peer2.stdin, peer2.stdout)
+    try:
+        real_os_write = acp_client.os.write
+        calls = {"n": 0}
+
+        def _partial_then_fail(fd: int, data: bytes) -> int:
+            if fd == client2._stdin_fd:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return real_os_write(fd, bytes(data[:4]))
+                raise BrokenPipeError("broken mid-frame")
+            return real_os_write(fd, data)
+
+        monkeypatch.setattr(acp_client.os, "write", _partial_then_fail)
+        with pytest.raises(AcpWriteUncertainError):
+            client2.send_request("session/prompt", {"sessionId": "s2", "prompt": []})
+        assert calls["n"] == 2
+    finally:
+        monkeypatch.undo()
+        client2.close()
+        peer2.close()
+
+    # Subcase 3: non-fd stream where write() succeeds then flush() fails -> AcpWriteUncertainError.
+    class _FlushFailStream:
+        def __init__(self) -> None:
+            self.written: list[Any] = []
+
+        def write(self, data: Any) -> int:
+            self.written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            raise BrokenPipeError("flush failed after write")
+
+        def close(self) -> None:
+            pass
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    out3 = _BlockingEmptyStdout()
+    client3 = AcpClient(_FlushFailStream(), out3)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            client3.send_request("session/prompt", {"sessionId": "s3", "prompt": []})
+    finally:
+        out3.close()
+        client3.close()
+
+    # Subcase 4: non-fd stream where write() itself fails -> AcpWriteUncertainError
+    # (R5-1: once stdin.write() is invoked, a buffered/file-like writer may have
+    # delivered a prefix before raising). Pre-write refusal (stdin already closed)
+    # remains plain ConnectionError.
+    class _WriteFailStream:
+        def write(self, _data: Any) -> int:
+            raise BrokenPipeError("pipe closed mid-write")
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    out4 = _BlockingEmptyStdout()
+    client4 = AcpClient(_WriteFailStream(), out4)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            client4.send_request("session/prompt", {"sessionId": "s4", "prompt": []})
+        client4.close_stdin()
+        with pytest.raises(ConnectionError) as exc4_closed:
+            client4.send_request("session/prompt", {"sessionId": "s4", "prompt": []})
+        assert not isinstance(exc4_closed.value, AcpWriteUncertainError)
+    finally:
+        out4.close()
+        client4.close()
+
+
+def test_r5_1_write_stream_certainty_short_writes_and_zero_progress() -> None:
+    """R5-1: fallback _write_stream loops on short writes, treats any post-invoke error or zero write as AcpWriteUncertainError, and keeps pre-write refusal as plain ConnectionError."""
+    from acp_client import AcpWriteUncertainError
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    # 1. Partial prefix delivered then OSError/BrokenPipeError -> AcpWriteUncertainError.
+    class _PrefixThenFailStream:
+        def __init__(self) -> None:
+            self.delivered = bytearray()
+            self.calls = 0
+
+        def write(self, data: bytes) -> int:
+            self.calls += 1
+            self.delivered.extend(data[:6])
+            raise OSError("broken after prefix")
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    s1 = _PrefixThenFailStream()
+    out1 = _BlockingEmptyStdout()
+    c1 = AcpClient(s1, out1)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            c1.send_request("session/prompt", {"sessionId": "s1", "prompt": []})
+        assert len(s1.delivered) == 6
+    finally:
+        out1.close()
+        c1.close()
+
+    # 2. Short integer writes (bytes mode) loop until entire frame is delivered.
+    class _ShortBytesStream:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+            self.write_calls = 0
+            self.flushed = 0
+
+        def write(self, data: bytes) -> int:
+            self.write_calls += 1
+            chunk = data[:5]
+            self.buf.extend(chunk)
+            return len(chunk)
+
+        def flush(self) -> None:
+            self.flushed += 1
+
+        def close(self) -> None:
+            pass
+
+    s2 = _ShortBytesStream()
+    out2 = _BlockingEmptyStdout()
+    c2 = AcpClient(s2, out2)
+    try:
+        msg_id = c2.send_request("session/prompt", {"sessionId": "s2", "prompt": [{"type": "text", "text": "hello"}]})
+        assert s2.write_calls > 1
+        assert s2.flushed == 1
+        decoded = json.loads(s2.buf.decode("utf-8"))
+        assert decoded["id"] == msg_id
+        assert decoded["method"] == "session/prompt"
+    finally:
+        out2.close()
+        c2.close()
+
+    # 3. Short integer writes in text mode (detected via .encoding before write) loop cleanly.
+    class _ShortTextStream:
+        encoding = "utf-8"
+
+        def __init__(self) -> None:
+            self.parts: list[str] = []
+            self.write_calls = 0
+
+        def write(self, data: Any) -> int:
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                raise AssertionError("text stream should receive str on first write without TypeError retry")
+            self.write_calls += 1
+            chunk = data[:7]
+            self.parts.append(chunk)
+            return len(chunk)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    s3 = _ShortTextStream()
+    out3 = _BlockingEmptyStdout()
+    c3 = AcpClient(s3, out3)
+    try:
+        msg_id3 = c3.send_request("session/prompt", {"sessionId": "s3", "prompt": []})
+        assert s3.write_calls > 1
+        assert json.loads("".join(s3.parts))["id"] == msg_id3
+    finally:
+        out3.close()
+        c3.close()
+
+    # 4. Zero-progress write (returns 0) -> AcpWriteUncertainError.
+    class _ZeroWriteStream:
+        def write(self, _data: Any) -> int:
+            return 0
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    out4 = _BlockingEmptyStdout()
+    c4 = AcpClient(_ZeroWriteStream(), out4)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            c4.send_request("session/prompt", {"sessionId": "s4", "prompt": []})
+    finally:
+        out4.close()
+        c4.close()
+
+    # 5. Stream returning None from write() -> AcpWriteUncertainError (never treated as success).
+    class _NoneReturnStream:
+        def write(self, _data: bytes) -> None:
+            return None
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    s5 = _NoneReturnStream()
+    out5 = _BlockingEmptyStdout()
+    c5 = AcpClient(s5, out5)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            c5.send_request("session/prompt", {"sessionId": "s5", "prompt": []})
+    finally:
+        out5.close()
+        c5.close()
+
+
+def test_r5_3_selectable_write_wakes_on_cancel_event_and_respects_write_timeout() -> None:
+    """R5-3: _write_selectable wakes immediately on cancel_event + wake_writer(), honors write_timeout, and runs on_allocated outside _lock."""
+    import os
+    from acp_client import AcpWriteUncertainError
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    stdin = os.fdopen(in_w, "wb", buffering=0)
+    stdout = os.fdopen(out_r, "rb", buffering=0)
+    peer_out = os.fdopen(out_w, "wb", buffering=0)
+    os.set_blocking(in_r, False)
+    os.set_blocking(in_w, False)
+
+    # Fill the kernel pipe buffer so stdin_fd is genuinely non-writable.
+    filler = b"X" * 65536
+    while True:
+        try:
+            os.write(in_w, filler)
+        except BlockingIOError:
+            break
+
+    client = AcpClient(stdin, stdout)
+    turn: queue.Queue = queue.Queue()
+    client.register_queue(turn)
+    try:
+        # Subcase A: on_allocated runs outside client._lock, before pre_write_event,
+        # and raising inside on_allocated cleans up msg_id without writing.
+        seen_lock_state: list[bool] = []
+        allocated_ids: list[Any] = []
+
+        class _AbortAlloc(RuntimeError):
+            pass
+
+        def _aborting_alloc(mid: Any) -> None:
+            seen_lock_state.append(client._lock.locked())
+            allocated_ids.append(mid)
+            raise _AbortAlloc("refused before write")
+
+        with pytest.raises(_AbortAlloc):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-abort", "prompt": []},
+                pre_write_event=("steer_boundary",),
+                on_allocated=_aborting_alloc,
+            )
+        assert seen_lock_state == [False]
+        assert allocated_ids
+        assert allocated_ids[0] not in client._turn_ids
+        assert allocated_ids[0] not in client._methods
+        assert turn.empty()
+
+        # Subcase B: blocked selectable write wakes immediately on cancel_event + wake_writer().
+        cancel_ev = threading.Event()
+        entered_alloc = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _blocked_send() -> None:
+            try:
+                box["id"] = client.send_request(
+                    "session/prompt",
+                    {"sessionId": "s-cancel", "prompt": [{"type": "text", "text": "blocked"}]},
+                    pre_write_event=("steer_boundary",),
+                    on_allocated=lambda _mid: entered_alloc.set(),
+                    cancel_event=cancel_ev,
+                    write_timeout=10.0,
+                )
+            except BaseException as exc:
+                box["exc"] = exc
+
+        worker = threading.Thread(target=_blocked_send, daemon=True)
+        worker.start()
+        assert entered_alloc.wait(timeout=2.0)
+        time.sleep(0.05)
+        assert worker.is_alive()
+
+        t0 = time.monotonic()
+        cancel_ev.set()
+        client.wake_writer()
+        worker.join(timeout=2.0)
+        elapsed = time.monotonic() - t0
+        assert not worker.is_alive()
+        assert elapsed < 0.5, f"wake_writer took {elapsed:.2f}s"
+        assert isinstance(box.get("exc"), ConnectionError)
+        assert not isinstance(box.get("exc"), AcpWriteUncertainError)
+        assert not client._turn_ids
+
+        # Subcase C: write_timeout bounds a full-pipe write even without cancel_event.
+        t1 = time.monotonic()
+        with pytest.raises(ConnectionError) as timeout_exc:
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-timeout", "prompt": []},
+                write_timeout=0.15,
+            )
+        timeout_elapsed = time.monotonic() - t1
+        assert not isinstance(timeout_exc.value, AcpWriteUncertainError)
+        assert 0.1 <= timeout_elapsed < 1.0
+        assert not client._turn_ids
+
+        # Subcase D: draining the pipe afterwards allows a fresh request to succeed
+        # (proving stale wake bytes on _write_wake_r were drained cleanly).
+        while True:
+            try:
+                if not os.read(in_r, 65536):
+                    break
+            except BlockingIOError:
+                break
+        ok_id = client.send_request(
+            "session/prompt",
+            {"sessionId": "s-after-drain", "prompt": []},
+            write_timeout=2.0,
+        )
+        assert ok_id in client._turn_ids
+        raw = os.read(in_r, 65536)
+        assert json.loads(raw.decode("utf-8"))["id"] == ok_id
+    finally:
+        client.close()
+        for handle in (peer_out, stdin, stdout):
+            try:
+                handle.close()
+            except OSError:
+                pass
+        try:
+            os.close(in_r)
+        except OSError:
+            pass
+
+
+def test_r6_1_frame_lock_bounded_and_permission_write_cancellable() -> None:
+    """R6-1: _frame_lock acquisition shares the single write deadline, and send_permission_result is bounded and wakes on turn cancel_event."""
+    import os
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    stdin = os.fdopen(in_w, "wb", buffering=0)
+    stdout = os.fdopen(out_r, "rb", buffering=0)
+    peer_out = os.fdopen(out_w, "wb", buffering=0)
+    os.set_blocking(in_r, False)
+    os.set_blocking(in_w, False)
+
+    filler = b"P" * 65536
+    while True:
+        try:
+            os.write(in_w, filler)
+        except BlockingIOError:
+            break
+
+    client = AcpClient(stdin, stdout)
+    turn_cancel = threading.Event()
+    client.set_turn_cancel_event(turn_cancel)
+    try:
+        perm_result: dict[str, Any] = {}
+
+        def _perm_worker() -> None:
+            perm_result["ok"] = client.send_permission_result(
+                77, {"outcome": {"outcome": "selected", "optionId": "allow"}}
+            )
+
+        t_perm = threading.Thread(target=_perm_worker, daemon=True)
+        t_perm.start()
+        # Wait until _frame_lock is actually held by the blocked permission worker.
+        wait_deadline = time.monotonic() + 2.0
+        while not client._frame_lock.locked():
+            assert time.monotonic() < wait_deadline
+            time.sleep(0.01)
+
+        # A concurrent bounded notify() must respect its write_timeout even while
+        # another thread holds _frame_lock (never hanging indefinitely on _frame_lock).
+        t0 = time.monotonic()
+        with pytest.raises(ConnectionError):
+            client.notify(
+                "session/cancel",
+                {"sessionId": "s-r6-1"},
+                write_timeout=0.15,
+            )
+        notify_elapsed = time.monotonic() - t0
+        assert 0.1 <= notify_elapsed < 0.8, f"bounded notify took {notify_elapsed:.2f}s"
+
+        # Now fire the turn cancel_event + wake_writer(): the blocked permission
+        # worker must abort immediately and release _frame_lock.
+        t1 = time.monotonic()
+        turn_cancel.set()
+        client.wake_writer()
+        t_perm.join(timeout=2.0)
+        cancel_elapsed = time.monotonic() - t1
+        assert not t_perm.is_alive()
+        assert cancel_elapsed < 0.5, f"permission cancel wake took {cancel_elapsed:.2f}s"
+        assert perm_result.get("ok") is False
+        assert not client._frame_lock.locked()
+
+        # Clearing turn cancel event and calling send_permission_result with a short
+        # explicit write_timeout must still finish within its bound even without cancel.
+        client.set_turn_cancel_event(None)
+        t2 = time.monotonic()
+        ok_bounded = client.send_permission_result(
+            78,
+            {"outcome": {"outcome": "cancelled"}},
+            write_timeout=0.15,
+        )
+        perm_timeout_elapsed = time.monotonic() - t2
+        assert ok_bounded is False
+        assert 0.1 <= perm_timeout_elapsed < 0.8
+    finally:
+        client.set_turn_cancel_event(None)
+        client.close()
+        for handle in (peer_out, stdin, stdout):
+            try:
+                handle.close()
+            except OSError:
+                pass
+        try:
+            os.close(in_r)
+        except OSError:
+            pass
+
+
+def test_r6_4_write_stream_strict_certainty_contract() -> None:
+    """R6-4: fallback _write_stream rejects None/bool/non-int/out-of-range counts, does not retry TypeError, and classifies all post-write/flush errors as AcpWriteUncertainError."""
+    import io
+    from acp_client import AcpWriteUncertainError
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    # 1. None without consuming data -> AcpWriteUncertainError (NOT success).
+    class _DropNoneStream:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def write(self, _data: Any) -> None:
+            self.calls += 1
+            return None
+
+    s_none = _DropNoneStream()
+    out1 = _BlockingEmptyStdout()
+    c1 = AcpClient(s_none, out1)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            c1.send_request("session/prompt", {"sessionId": "s1", "prompt": []})
+        assert s_none.calls == 1
+    finally:
+        out1.close()
+        c1.close()
+
+    # 2. Invalid return counts (True, False, over-length, negative, string) -> AcpWriteUncertainError.
+    for bad_ret in (True, False, 999999, -1, "ok"):
+        class _BadRetStream:
+            def __init__(self, ret: Any) -> None:
+                self._ret = ret
+
+            def write(self, _data: Any) -> Any:
+                return self._ret
+
+        out_bad = _BlockingEmptyStdout()
+        c_bad = AcpClient(_BadRetStream(bad_ret), out_bad)
+        try:
+            with pytest.raises(AcpWriteUncertainError):
+                c_bad.send_request("session/prompt", {"sessionId": "s-bad", "prompt": []})
+        finally:
+            out_bad.close()
+            c_bad.close()
+
+    # 3. Prefix accepted then RuntimeError or TypeError -> AcpWriteUncertainError, single call (no TypeError retry!).
+    for exc_cls in (RuntimeError, TypeError):
+        class _PrefixThenExcStream:
+            def __init__(self, err_type: type[Exception]) -> None:
+                self._err_type = err_type
+                self.calls = 0
+                self.delivered = bytearray()
+
+            def write(self, data: bytes) -> int:
+                self.calls += 1
+                self.delivered.extend(data[:4])
+                raise self._err_type("boom after prefix")
+
+        s_err = _PrefixThenExcStream(exc_cls)
+        out_err = _BlockingEmptyStdout()
+        c_err = AcpClient(s_err, out_err)
+        try:
+            with pytest.raises(AcpWriteUncertainError):
+                c_err.send_request("session/prompt", {"sessionId": "s-err", "prompt": []})
+            assert s_err.calls == 1
+            assert len(s_err.delivered) == 4
+        finally:
+            out_err.close()
+            c_err.close()
+
+    # 4. flush() raising unexpected RuntimeError after full write -> AcpWriteUncertainError.
+    class _FlushRuntimeErrorStream:
+        def __init__(self) -> None:
+            self.buf = bytearray()
+
+        def write(self, data: bytes) -> int:
+            self.buf.extend(data)
+            return len(data)
+
+        def flush(self) -> None:
+            raise RuntimeError("flush boom after full delivery")
+
+    s_flush = _FlushRuntimeErrorStream()
+    out_fl = _BlockingEmptyStdout()
+    c_fl = AcpClient(s_flush, out_fl)
+    try:
+        with pytest.raises(AcpWriteUncertainError):
+            c_fl.send_request("session/prompt", {"sessionId": "s-fl", "prompt": []})
+        assert s_flush.buf.endswith(b"\n")
+    finally:
+        out_fl.close()
+        c_fl.close()
+
+    # 5. Standard io.StringIO (TextIOBase) receives text directly on first call and succeeds.
+    s_txt = io.StringIO()
+    out_txt = _BlockingEmptyStdout()
+    c_txt = AcpClient(s_txt, out_txt)
+    try:
+        mid = c_txt.send_request("session/prompt", {"sessionId": "s-txt", "prompt": []})
+        assert json.loads(s_txt.getvalue())["id"] == mid
+    finally:
+        out_txt.close()
+        c_txt.close()
+
+
+def test_r7_1_fallback_repeated_short_writes_respect_deadline_and_cancel() -> None:
+    """R7-1: fallback _write_stream checks deadline and cancel_event between short writes, raises AcpWriteUncertainError, and retires transport."""
+    from acp_client import AcpWriteUncertainError
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    # Subcase A: 1-byte short writes with a per-write delay hit write_timeout mid-frame.
+    class _SlowShortWriteStream:
+        def __init__(self, delay: float = 0.025) -> None:
+            self._delay = delay
+            self.written = bytearray()
+            self.calls = 0
+            self.flushed = 0
+
+        def write(self, data: bytes) -> int:
+            self.calls += 1
+            self.written.extend(data[:1])
+            time.sleep(self._delay)
+            return 1
+
+        def flush(self) -> None:
+            self.flushed += 1
+
+    s_deadline = _SlowShortWriteStream(delay=0.025)
+    out_d = _BlockingEmptyStdout()
+    c_d = AcpClient(s_deadline, out_d)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(AcpWriteUncertainError):
+            c_d.send_request(
+                "session/prompt",
+                {"sessionId": "s-r7-short-deadline", "prompt": [{"type": "text", "text": "slow short write payload"}]},
+                write_timeout=0.12,
+            )
+        elapsed = time.monotonic() - t0
+        assert 0.08 <= elapsed < 0.7, f"short-write deadline took {elapsed:.2f}s"
+        assert s_deadline.calls >= 1
+        assert s_deadline.flushed == 0
+        assert c_d.transport_retired is True
+        assert c_d._fallback_abandoned is True
+        assert not c_d._frame_lock.locked()
+        assert not c_d._write_lock.locked()
+
+        # Permanently retired: subsequent writes fail fast without touching stdin.
+        calls_after_abort = s_deadline.calls
+        assert c_d._write_message({"jsonrpc": "2.0", "method": "noop"}) is False
+        with pytest.raises(ConnectionError) as post_exc:
+            c_d.send_request("session/prompt", {"sessionId": "s-r7-short-deadline", "prompt": []})
+        assert not isinstance(post_exc.value, AcpWriteUncertainError)
+        # Allow any in-flight 25ms sleep to settle, then verify no further frame writes occur.
+        time.sleep(0.05)
+        assert s_deadline.calls <= calls_after_abort + 1
+    finally:
+        out_d.close()
+        t_close = time.monotonic()
+        c_d.close()
+        assert time.monotonic() - t_close < 0.5
+
+    # Subcase B: 1-byte short writes abort promptly when cancel_event fires mid-frame.
+    class _CancelShortWriteStream:
+        def __init__(self) -> None:
+            self.first_byte = threading.Event()
+            self.calls = 0
+            self.flushed = 0
+
+        def write(self, data: bytes) -> int:
+            self.calls += 1
+            if self.calls == 1:
+                self.first_byte.set()
+            time.sleep(0.02)
+            return 1
+
+        def flush(self) -> None:
+            self.flushed += 1
+
+    s_cancel = _CancelShortWriteStream()
+    out_c = _BlockingEmptyStdout()
+    c_c = AcpClient(s_cancel, out_c)
+    cancel_ev = threading.Event()
+    box: dict[str, Any] = {}
+    try:
+        def _send() -> None:
+            try:
+                c_c.send_request(
+                    "session/prompt",
+                    {"sessionId": "s-r7-short-cancel", "prompt": [{"type": "text", "text": "cancel short write payload"}]},
+                    cancel_event=cancel_ev,
+                    write_timeout=5.0,
+                )
+            except BaseException as exc:
+                box["exc"] = exc
+
+        worker = threading.Thread(target=_send, daemon=True)
+        worker.start()
+        assert s_cancel.first_byte.wait(timeout=2.0)
+        t1 = time.monotonic()
+        cancel_ev.set()
+        c_c.wake_writer()
+        worker.join(timeout=2.0)
+        cancel_elapsed = time.monotonic() - t1
+        assert not worker.is_alive()
+        assert cancel_elapsed < 0.5, f"short-write cancel took {cancel_elapsed:.2f}s"
+        assert isinstance(box.get("exc"), AcpWriteUncertainError)
+        assert s_cancel.flushed == 0
+        assert c_c.transport_retired is True
+        assert c_c._fallback_abandoned is True
+        assert c_c._write_message({"jsonrpc": "2.0", "method": "noop"}) is False
+    finally:
+        out_c.close()
+        t_close = time.monotonic()
+        c_c.close()
+        assert time.monotonic() - t_close < 0.5
+
+
+def test_r7_1_fallback_blocked_flush_aborts_within_deadline_and_retires_transport() -> None:
+    """R7-1: fallback stream blocking indefinitely inside flush() aborts within write_timeout, retires transport, and lets close() complete without hanging."""
+    from acp_client import AcpWriteUncertainError
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    class _IndefiniteFlushStream:
+        def __init__(self) -> None:
+            self.write_calls = 0
+            self.flush_entered = threading.Event()
+            self.release_flush = threading.Event()
+            self.close_calls = 0
+
+        def write(self, data: bytes) -> int:
+            self.write_calls += 1
+            return len(data)
+
+        def flush(self) -> None:
+            self.flush_entered.set()
+            self.release_flush.wait(timeout=30.0)
+
+        def close(self) -> None:
+            self.close_calls += 1
+
+    stream = _IndefiniteFlushStream()
+    out = _BlockingEmptyStdout()
+    client = AcpClient(stream, out)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(AcpWriteUncertainError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-r7-flush", "prompt": [{"type": "text", "text": "blocked flush"}]},
+                write_timeout=0.15,
+            )
+        elapsed = time.monotonic() - t0
+        assert 0.10 <= elapsed < 0.8, f"blocked flush abort took {elapsed:.2f}s"
+        assert stream.flush_entered.is_set()
+        assert client.transport_retired is True
+        assert client._fallback_abandoned is True
+        assert not client._frame_lock.locked()
+        assert not client._write_lock.locked()
+
+        # Future writes fail fast immediately without acquiring locks or invoking write().
+        assert client._write_message({"jsonrpc": "2.0", "method": "noop"}) is False
+        with pytest.raises(ConnectionError) as post_notify:
+            client.notify("session/cancel", {"sessionId": "s-r7-flush"}, write_timeout=0.5)
+        assert not isinstance(post_notify.value, AcpWriteUncertainError)
+        assert stream.write_calls == 1
+
+        # client.close() completes promptly while flush() is still blocked on the abandoned worker.
+        out.close()
+        t_close = time.monotonic()
+        client.close()
+        close_elapsed = time.monotonic() - t_close
+        assert close_elapsed < 0.5, f"client.close() took {close_elapsed:.2f}s"
+        assert stream.close_calls == 0
+    finally:
+        stream.release_flush.set()
+        out.close()
+        client.close()
+
+
+
+
+

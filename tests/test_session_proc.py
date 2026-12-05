@@ -1635,7 +1635,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.7"
+    assert session_proc._CLIENT_VERSION == "0.2.8"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -3057,3 +3057,3348 @@ def test_attach_partial_messages_retains_earlier_pairs_if_later_row_redaction_ra
     assert partial[1]["tool_call_id"] == "tc-1"
     assert partial[2] == {"role": "assistant", "content": "<REDACTED>"}
     assert secret not in str(partial)
+
+
+def _wire_mapped_proc(agent: Any, session_id: str = "acp-steer-1"):
+    """Create a real AcpClient backed by StdioPeer and map its Proc under agent's key."""
+    from acp_client import AcpClient
+    from fakes import StdioPeer
+
+    peer = StdioPeer()
+    client = AcpClient(peer.stdin, peer.stdout, version=session_proc._CLIENT_VERSION)
+    proc = session_proc.Proc(
+        popen=type("_AlivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=client,
+        cwd="/tmp",
+        dirs_fingerprint="fp-steer",
+        acp_session_id=session_id,
+        hermes_session_id=str(getattr(agent, "session_id", "")),
+        agent_ref=agent,
+    )
+    key = session_proc._map_key(agent)
+    session_proc._procs_put(key, proc)
+    return peer, client, proc, key
+
+
+def test_mid_turn_steer_supersedes_prompt_and_sums_usage() -> None:
+    agent = Agent(session_id="sess-steer-single")
+    initial_chunk_seen = threading.Event()
+    agent.stream_delta_callback = lambda text: initial_chunk_seen.set() if "Starting initial task..." in text else None
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-steer-single")
+    result_box: dict[str, Any] = {}
+    prompt_ids: list[int] = []
+
+    def _run_prompt() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "initial task", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run_prompt, daemon=True)
+        worker.start()
+
+        # Receive initial session/prompt (id1) and emit interim text.
+        msg1 = json.loads(peer.queue.get(timeout=2.0))
+        assert msg1["method"] == "session/prompt"
+        id1 = msg1["id"]
+        prompt_ids.append(id1)
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Starting initial task..."},
+                    }
+                },
+            }
+        )
+        assert initial_chunk_seen.wait(timeout=2.0)
+
+        # Steer mid-turn: sends a second session/prompt (id2) on the same sessionId.
+        assert session_proc.steer(agent, "  pivot to plan B  ") is True
+        msg2 = json.loads(peer.queue.get(timeout=2.0))
+        assert msg2["method"] == "session/prompt"
+        assert msg2["params"]["sessionId"] == "acp-steer-single"
+        assert msg2["params"]["prompt"] == [{"type": "text", "text": "pivot to plan B"}]
+        id2 = msg2["id"]
+        prompt_ids.append(id2)
+        assert id2 != id1
+
+        # agy immediately resolves superseded id1 with incremental usage so far.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 100,
+                        "outputTokens": 20,
+                        "cachedReadTokens": 50,
+                        "cachedWriteTokens": 10,
+                        "thoughtTokens": 5,
+                        "totalTokens": 185,
+                    },
+                },
+            }
+        )
+        time.sleep(0.05)
+        assert worker.is_alive()
+
+        # agy streams the steered reply and resolves id2 with remaining usage.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Completed plan B."},
+                    }
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": 40,
+                        "outputTokens": 30,
+                        "cachedReadTokens": 80,
+                        "cachedWriteTokens": 5,
+                        "thoughtTokens": 12,
+                        "totalTokens": 167,
+                    },
+                },
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        outcome = result_box["outcome"]
+        assert outcome["final_response"] == "Completed plan B."
+        assert outcome["stop_reason"] == "end_turn"
+        assert outcome["usage"] == {
+            "inputTokens": 140,
+            "outputTokens": 50,
+            "cachedReadTokens": 130,
+            "cachedWriteTokens": 15,
+            "thoughtTokens": 17,
+            "totalTokens": 352,
+        }
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Starting initial task..."},
+            {"role": "user", "content": "pivot to plan B"},
+            {"role": "assistant", "content": "Completed plan B."},
+        ]
+        assert proc.active_prompt is None
+        # No further steers accepted after turn completes.
+        assert session_proc.steer(agent, "too late") is False
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_rapid_double_steer_waits_for_third_prompt_and_sums_all_usage() -> None:
+    agent = Agent(session_id="sess-steer-double")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-steer-double")
+    result_box: dict[str, Any] = {}
+
+    def _run_prompt() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "task 1", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run_prompt, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "steer one") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "steer two") is True
+        id3 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert len({id1, id2, id3}) == 3
+
+        peer.send({"jsonrpc": "2.0", "id": id1, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 1}}})
+        peer.send({"jsonrpc": "2.0", "id": id2, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 20, "outputTokens": 2}}})
+        time.sleep(0.05)
+        assert worker.is_alive()
+
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Third wins."},
+                    }
+                },
+            }
+        )
+        peer.send({"jsonrpc": "2.0", "id": id3, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 30, "outputTokens": 3}}})
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        outcome = result_box["outcome"]
+        assert outcome["final_response"] == "Third wins."
+        assert outcome["usage"] == {"inputTokens": 60, "outputTokens": 6}
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_steer_refused_during_startup_after_cancel_after_closing_and_for_bad_text() -> None:
+    import queue
+
+    agent = Agent(session_id="sess-steer-refuse")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-steer-refuse")
+    try:
+        # Bad text inputs always return False.
+        assert session_proc.steer(agent, "") is False
+        assert session_proc.steer(agent, "   \n\t  ") is False
+        assert session_proc.steer(agent, None) is False  # type: ignore[arg-type]
+
+        # During startup (active_prompt is None) -> False.
+        proc.starting = True
+        assert proc.active_prompt is None
+        assert session_proc.steer(agent, "during startup") is False
+        proc.starting = False
+
+        # Active prompt exists, then cancel(agent) marks cancelled=True -> subsequent steer returns False.
+        state = session_proc._ActivePromptState(
+            turn_queue=queue.Queue(),
+            client=client,
+            acp_session_id="acp-steer-refuse",
+            active_prompt_id=10,
+            in_flight_ids={10},
+        )
+        proc.active_prompt = state
+        session_proc.cancel(agent)
+        assert state.cancelled is True
+        assert session_proc.steer(agent, "after cancel") is False
+
+        # Closing state also refuses steer cleanly.
+        state.cancelled = False
+        state.closing = True
+        assert session_proc.steer(agent, "after closing") is False
+        proc.active_prompt = None
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_drain_pending_steer_delivers_mid_turn_within_poll_tick() -> None:
+    buffered: list[str] = []
+    lock = threading.Lock()
+
+    class _SteerableAgent(Agent):
+        def _drain_pending_steer(self) -> str | None:
+            with lock:
+                if not buffered:
+                    return None
+                text = "\n".join(buffered)
+                buffered.clear()
+                return text
+
+    agent = _SteerableAgent(session_id="sess-steer-poll")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-steer-poll")
+    result_box: dict[str, Any] = {}
+
+    def _run_prompt() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "start slow", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run_prompt, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        # Queue steer via the agent._drain_pending_steer path (Webapp /steer / agent.steer).
+        with lock:
+            buffered.append("redirect via pending steer")
+
+        # Must be polled and forwarded as a concurrent session/prompt within ~250ms.
+        started = time.monotonic()
+        msg2 = json.loads(peer.queue.get(timeout=2.0))
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5
+        assert msg2["method"] == "session/prompt"
+        assert msg2["params"]["prompt"] == [{"type": "text", "text": "redirect via pending steer"}]
+        id2 = msg2["id"]
+
+        peer.send({"jsonrpc": "2.0", "id": id1, "result": {"stopReason": "end_turn"}})
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Polled steer handled."},
+                    }
+                },
+            }
+        )
+        peer.send({"jsonrpc": "2.0", "id": id2, "result": {"stopReason": "end_turn"}})
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        assert result_box["outcome"]["final_response"] == "Polled steer handled."
+        assert "pending_steer" not in result_box["outcome"]
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_leftover_and_undelivered_steer_returned_in_pending_steer() -> None:
+    import queue
+
+    # Case 1: leftover steer drained at turn exit via _drain_leftover_steer.
+    class _LeftoverAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(session_id="sess-leftover")
+            self.leftover: str | None = "late followup"
+
+        def _drain_pending_steer(self) -> str | None:
+            return None
+
+        def _drain_leftover_steer(self) -> str | None:
+            out = self.leftover
+            self.leftover = None
+            return out
+
+    q1: queue.Queue = queue.Queue()
+    q1.put(("done", {"stopReason": "end_turn"}))
+    out1 = session_proc._drain_turn(_LeftoverAgent(), _turn_proc(), None, q1, 1.0)
+    assert out1["pending_steer"] == "late followup"
+
+    # Case 2: _drain_pending_steer returns text when steer() refuses (no active prompt mapped) -> preserved.
+    class _UndeliveredAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(session_id="sess-undelivered")
+            self.pending: str | None = "do not lose me"
+
+        def _drain_pending_steer(self) -> str | None:
+            out = self.pending
+            self.pending = None
+            return out
+
+    q2: queue.Queue = queue.Queue()
+    q2.put(("done", {"stopReason": "end_turn"}))
+    out2 = session_proc._drain_turn(_UndeliveredAgent(), _turn_proc(), None, q2, 1.0)
+    assert out2["pending_steer"] == "do not lose me"
+
+
+def test_superseded_prompt_error_is_ignored_while_active_steer_succeeds() -> None:
+    agent = Agent(session_id="sess-steer-err")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-steer-err")
+    result_box: dict[str, Any] = {}
+
+    def _run_prompt() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "first", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run_prompt, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "second") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # Superseded id1 returns a JSON-RPC error -> must be ignored while id2 runs.
+        peer.send({"jsonrpc": "2.0", "id": id1, "error": {"code": -32000, "message": "superseded"}})
+        time.sleep(0.05)
+        assert worker.is_alive()
+
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Recovered on steered prompt."},
+                    }
+                },
+            }
+        )
+        peer.send({"jsonrpc": "2.0", "id": id2, "result": {"stopReason": "end_turn"}})
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        assert result_box["outcome"]["final_response"] == "Recovered on steered prompt."
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_superseded_done_already_queued_before_steer_event_still_drains_active_prompt() -> None:
+    import queue
+
+    agent = Agent(session_id="sess-steer-order")
+    proc = _turn_proc()
+    q: queue.Queue = queue.Queue()
+    state = session_proc._ActivePromptState(
+        turn_queue=q,
+        client=None,
+        acp_session_id="acp-steer-order",
+        active_prompt_id=2,
+        in_flight_ids={1, 2},
+    )
+    proc.active_prompt = state
+
+    # id=1 finished and landed in turn_queue BEFORE ("steer", 2, ...), while state.active_prompt_id is already 2.
+    q.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Part 1"},
+                }
+            },
+        )
+    )
+    q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 15, "outputTokens": 4}}, 1))
+    q.put(("steer", 2, "change direction"))
+    q.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Part 2"},
+                }
+            },
+        )
+    )
+    q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 25, "outputTokens": 6}}, 2))
+
+    outcome = session_proc._drain_turn(agent, proc, None, q, 2.0)
+    assert outcome["final_response"] == "Part 2"
+    assert outcome["usage"] == {"inputTokens": 40, "outputTokens": 10}
+    assert outcome["projected_messages"] == [
+        {"role": "assistant", "content": "Part 1"},
+        {"role": "user", "content": "change direction"},
+        {"role": "assistant", "content": "Part 2"},
+    ]
+    assert state.closing is True
+
+
+def test_cross_turn_stale_superseded_response_cannot_contaminate_turn_2() -> None:
+    agent = Agent(session_id="sess-cross-turn-stale")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-cross-turn-stale")
+    t1_box: dict[str, Any] = {}
+    t2_box: dict[str, Any] = {}
+
+    def _run_t1() -> None:
+        try:
+            t1_box["outcome"] = session_proc.prompt(agent, proc, "turn 1 initial", timeout=0.3)
+        except BaseException as exc:
+            t1_box["exc"] = exc
+
+    def _run_t2() -> None:
+        try:
+            t2_box["outcome"] = session_proc.prompt(agent, proc, "turn 2 fresh", timeout=5.0)
+        except BaseException as exc:
+            t2_box["exc"] = exc
+
+    try:
+        w1 = threading.Thread(target=_run_t1, daemon=True)
+        w1.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "turn 1 steer") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # Resolve id2 BEFORE id1 ever finishes; Turn 1 exits and must discard id1.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Turn 1 steered answer"},
+                    }
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15},
+                },
+            }
+        )
+        w1.join(timeout=3.0)
+        assert not w1.is_alive()
+        assert "exc" not in t1_box
+        assert t1_box["outcome"]["usage"] == {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}
+        assert proc.stale is True
+
+        # Start Turn 2; send delayed Turn 1 id1 response right in the middle of Turn 2.
+        w2 = threading.Thread(target=_run_t2, daemon=True)
+        w2.start()
+        id3 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert id3 not in (id1, id2)
+
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 999, "outputTokens": 888, "totalTokens": 1887},
+                },
+            }
+        )
+        time.sleep(0.05)
+        assert w2.is_alive()
+
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Turn 2 clean answer"},
+                    }
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id3,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 20, "outputTokens": 4, "totalTokens": 24},
+                },
+            }
+        )
+        w2.join(timeout=3.0)
+        assert not w2.is_alive()
+        assert "exc" not in t2_box
+        assert t2_box["outcome"]["final_response"] == "Turn 2 clean answer"
+        assert t2_box["outcome"]["usage"] == {"inputTokens": 20, "outputTokens": 4, "totalTokens": 24}
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_drain_turn_ignores_stale_done_and_error_not_in_in_flight_ids() -> None:
+    import queue
+
+    from acp_client import AcpRpcError
+
+    agent = Agent(session_id="sess-stale-queue")
+    proc = _turn_proc()
+    q: queue.Queue = queue.Queue()
+    state = session_proc._ActivePromptState(
+        turn_queue=q,
+        client=None,
+        acp_session_id="acp-stale-queue",
+        active_prompt_id=10,
+        in_flight_ids={10},
+    )
+    proc.active_prompt = state
+
+    # Stale done + stale error for ids not in state.in_flight_ids must be completely ignored.
+    q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 500, "outputTokens": 50}}, 1))
+    q.put(("error", AcpRpcError("session/prompt", -32000, "stale boom"), 2))
+    q.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Active reply"},
+                }
+            },
+        )
+    )
+    q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15}}, 10))
+
+    outcome = session_proc._drain_turn(agent, proc, None, q, 2.0)
+    assert outcome["final_response"] == "Active reply"
+    assert outcome["usage"] == {"inputTokens": 12, "outputTokens": 3, "totalTokens": 15}
+
+
+def test_usage_accumulation_hardening_aliases_invalid_values_and_partial_totals() -> None:
+    import queue
+
+    from turn_accounting import normalize_acp_usage
+
+    def _run_usage_sequence(usages: list[Any]) -> dict[str, Any] | None:
+        agent = Agent(session_id="sess-usage-hardening")
+        proc = _turn_proc()
+        q: queue.Queue = queue.Queue()
+        ids = list(range(1, len(usages) + 1))
+        proc.active_prompt = session_proc._ActivePromptState(
+            turn_queue=q,
+            client=None,
+            acp_session_id="acp-usage-hardening",
+            active_prompt_id=ids[-1],
+            in_flight_ids=set(ids),
+        )
+        for msg_id, usage in zip(ids, usages):
+            payload: dict[str, Any] = {"stopReason": "end_turn"}
+            if usage is not None:
+                payload["usage"] = usage
+            q.put(("done", payload, msg_id))
+        return session_proc._drain_turn(agent, proc, None, q, 2.0)["usage"]
+
+    # 1. Mixed camelCase + snake_case aliases & duplicate aliases in one response never double-count.
+    merged = _run_usage_sequence(
+        [
+            {"inputTokens": 10, "input_tokens": 999, "outputTokens": 5, "totalTokens": 15},
+            {"input_tokens": 20, "output_tokens": 7, "cached_read_tokens": 30, "total_tokens": 57},
+        ]
+    )
+    assert merged == {
+        "inputTokens": 30,
+        "outputTokens": 12,
+        "cachedReadTokens": 30,
+        "totalTokens": 72,
+    }
+
+    # 2. Rejects bool, float, str, and negative ints so -10 never cancels a valid 20.
+    sanitized = _run_usage_sequence(
+        [
+            {"inputTokens": 20, "outputTokens": 5},
+            {
+                "inputTokens": -10,
+                "outputTokens": True,
+                "cachedReadTokens": 3.5,
+                "thoughtTokens": "4",
+                "totalTokens": -1,
+            },
+        ]
+    )
+    assert sanitized == {"inputTokens": 20, "outputTokens": 5}
+
+    # 3. Missing totalTokens on final omits partial totalTokens so normalize_acp_usage computes exact sum.
+    partial_total = _run_usage_sequence(
+        [
+            {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+            {"inputTokens": 40, "outputTokens": 10},
+        ]
+    )
+    assert partial_total == {"inputTokens": 140, "outputTokens": 30}
+    assert "totalTokens" not in partial_total
+    normalized = normalize_acp_usage(partial_total)
+    assert normalized is not None
+    assert normalized.total_tokens == 170
+
+    # 4. All usage dicts None or containing no valid non-negative integers -> None.
+    assert _run_usage_sequence([None, None]) is None
+    assert (
+        _run_usage_sequence(
+            [
+                {"inputTokens": -5, "outputTokens": False},
+                {"inputTokens": "10", "totalTokens": 1.5},
+            ]
+        )
+        is None
+    )
+
+
+def test_drain_turn_requeues_undelivered_steer_on_error_timeout_and_eof() -> None:
+    import queue
+
+    from acp_client import AcpRpcError
+    from errors import AgyExitedError, AgyPromptTimeoutError
+
+    class _RequeueAgent(Agent):
+        def __init__(self, pending: str) -> None:
+            super().__init__(session_id="sess-requeue-on-fail")
+            self._pending: str | None = pending
+            self.requeued: list[str] = []
+
+        def _drain_pending_steer(self) -> str | None:
+            out = self._pending
+            self._pending = None
+            return out
+
+        def steer(self, text: str) -> bool:
+            self.requeued.append(text)
+            return True
+
+    # 1. RPC error after draining undelivered steer -> re-queued via agent.steer.
+    a_err = _RequeueAgent("keep on rpc error")
+    q_err: queue.Queue = queue.Queue()
+    q_err.put(("error", AcpRpcError("session/prompt", -32000, "boom")))
+    with pytest.raises(Exception):
+        session_proc._drain_turn(a_err, _turn_proc(), None, q_err, 1.0)
+    assert a_err.requeued == ["keep on rpc error"]
+
+    # 2. Timeout after draining undelivered steer -> re-queued via agent.steer.
+    a_timeout = _RequeueAgent("keep on timeout")
+    q_timeout: queue.Queue = queue.Queue()
+    with pytest.raises(AgyPromptTimeoutError):
+        session_proc._drain_turn(a_timeout, _turn_proc(), None, q_timeout, 0.05)
+    assert a_timeout.requeued == ["keep on timeout"]
+
+    # 3. EOF after draining undelivered steer -> re-queued via agent.steer.
+    a_eof = _RequeueAgent("keep on eof")
+    q_eof: queue.Queue = queue.Queue()
+    q_eof.put(("eof", EOFError("closed")))
+
+    class _NoopClient:
+        def fail_unclaimed(self, _outcome: str) -> None:
+            pass
+
+    proc_eof = _turn_proc()
+    proc_eof.popen = type("_DeadPopen", (), {"poll": lambda self: 1, "returncode": 1})()
+    with pytest.raises(AgyExitedError):
+        session_proc._drain_turn(a_eof, proc_eof, _NoopClient(), q_eof, 1.0)
+    assert a_eof.requeued == ["keep on eof"]
+
+    # 4. Agent whose steer() raises still propagates failure and preserves pending_steer on exc.
+    class _BrokenSteerAgent(_RequeueAgent):
+        def steer(self, text: str) -> bool:
+            raise RuntimeError("steer broken")
+
+    a_broken = _BrokenSteerAgent("keep via exc fallback")
+    q_broken: queue.Queue = queue.Queue()
+    q_broken.put(("error", RuntimeError("turn failed")))
+    with pytest.raises(RuntimeError, match="turn failed") as exc_info:
+        session_proc._drain_turn(a_broken, _turn_proc(), None, q_broken, 1.0)
+    assert getattr(exc_info.value, "pending_steer", None) == "keep via exc fallback"
+
+
+def test_steer_fast_terminal_response_before_send_request_returns_preserves_order() -> None:
+    """Finding 1: fast update/done enqueued inside send_request never overtakes its steer row."""
+    import queue
+
+    agent = Agent(session_id="sess-fast-steer-race")
+    q: queue.Queue = queue.Queue()
+    sent_calls: list[tuple[str, dict[str, Any]]] = []
+    next_id = {"val": 100}
+
+    class _FastResponderClient:
+        def __init__(self) -> None:
+            self.turn_q: queue.Queue | None = None
+
+        def register_queue(self, turn_q: queue.Queue | None) -> None:
+            self.turn_q = turn_q
+
+        def send_request(
+            self,
+            method: str,
+            params: dict[str, Any],
+            *,
+            pre_write_event: tuple[Any, ...] | None = None,
+        ) -> int:
+            sent_calls.append((method, params))
+            req_id = next_id["val"]
+            next_id["val"] += 1
+            if pre_write_event is not None and self.turn_q is not None:
+                self.turn_q.put((*pre_write_event, req_id))
+            if len(sent_calls) == 2 and self.turn_q is not None:
+                # Simulate child answering immediately BEFORE send_request even returns!
+                # Both the superseded id=100 done, the steered update, and the steered terminal
+                # done land in turn_queue while steer() still holds state.lock.
+                self.turn_q.put(("done", {"stopReason": "end_turn"}, 100))
+                self.turn_q.put(
+                    (
+                        "update",
+                        {
+                            "update": {
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": {"type": "text", "text": "Fast steered answer."},
+                            }
+                        },
+                    )
+                )
+                self.turn_q.put(("done", {"stopReason": "end_turn"}, req_id))
+            return req_id
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    client = _FastResponderClient()
+    proc = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=client,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-fast-race",
+        warn_queue=queue.Queue(),
+    )
+    key = session_proc._map_key(agent)
+    session_proc._procs_put(key, proc)
+    result_box: dict[str, Any] = {}
+    initial_sent = threading.Event()
+    orig_send = client.send_request
+
+    def _wrapped_send(
+        method: str,
+        params: dict[str, Any],
+        *,
+        pre_write_event: tuple[Any, ...] | None = None,
+    ) -> int:
+        res = orig_send(method, params, pre_write_event=pre_write_event)
+        if len(sent_calls) == 1:
+            initial_sent.set()
+        return res
+
+    client.send_request = _wrapped_send  # type: ignore[method-assign]
+
+    def _run() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "initial", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+        assert initial_sent.wait(timeout=2.0)
+        assert client.turn_q is not None
+        # Emit initial assistant text so the steer lands cleanly as a mid-turn user row.
+        client.turn_q.put(
+            (
+                "update",
+                {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Initial progress."},
+                    }
+                },
+            )
+        )
+        time.sleep(0.05)
+
+        assert session_proc.steer(agent, "fast steer pivot") is True
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        outcome = result_box["outcome"]
+        assert outcome["final_response"] == "Fast steered answer."
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Initial progress."},
+            {"role": "user", "content": "fast steer pivot"},
+            {"role": "assistant", "content": "Fast steered answer."},
+        ]
+    finally:
+        session_proc._procs_discard(key, proc)
+
+
+def test_cancel_between_active_prompt_publish_and_initial_send_suppresses_prompt(
+    monkeypatch,
+) -> None:
+    """Finding 3: cancel() racing before initial send_request suppresses session/prompt."""
+    import queue
+
+    class _LeftoverAgent(Agent):
+        def __init__(self) -> None:
+            super().__init__(session_id="sess-cancel-race")
+            self._leftover: str | None = "queued before cancel"
+
+        def _drain_leftover_steer(self) -> str | None:
+            out = self._leftover
+            self._leftover = None
+            return out
+
+    agent = _LeftoverAgent()
+    sent: list[tuple[str, dict[str, Any]]] = []
+    notifications: list[tuple[str, dict[str, Any]]] = []
+    fail_unclaimed_calls: list[str] = []
+
+    class _RecordingClient:
+        def register_queue(self, _q: Any) -> None:
+            pass
+
+        def send_request(self, method: str, params: dict[str, Any]) -> int:
+            sent.append((method, params))
+            return 1
+
+        def notify(self, method: str, params: dict[str, Any]) -> None:
+            notifications.append((method, params))
+
+        def fail_unclaimed(self, outcome: str) -> None:
+            fail_unclaimed_calls.append(outcome)
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    proc = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=_RecordingClient(),  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-cancel-race",
+        warn_queue=queue.Queue(),
+    )
+    key = session_proc._map_key(agent)
+    session_proc._procs_put(key, proc)
+
+    orig_state_cls = session_proc._ActivePromptState
+    fired = {"done": False}
+
+    class _CancelBeforeLock:
+        def __init__(self) -> None:
+            self._real = threading.Lock()
+
+        def __enter__(self) -> bool:
+            if not fired["done"]:
+                fired["done"] = True
+                # Runs right after proc.active_prompt = state (and _GUARD released)
+                # and right before prompt() checks state.cancelled under state.lock.
+                session_proc.cancel(agent)
+            return self._real.__enter__()
+
+        def __exit__(self, *args: Any) -> None:
+            self._real.__exit__(*args)
+
+    def _state_factory(*args: Any, **kwargs: Any) -> Any:
+        st = orig_state_cls(*args, **kwargs)
+        st.lock = _CancelBeforeLock()  # type: ignore[assignment]
+        return st
+
+    monkeypatch.setattr(session_proc, "_ActivePromptState", _state_factory)
+    try:
+        outcome = session_proc.prompt(agent, proc, "must not be sent", timeout=5.0)
+        assert sent == []
+        assert notifications == [("session/cancel", {"sessionId": "acp-cancel-race"})]
+        assert fail_unclaimed_calls == ["cancelled"]
+        assert outcome["final_response"] == ""
+        assert outcome["projected_messages"] == []
+        assert outcome["tool_iterations"] == 0
+        assert outcome["stop_reason"] == "cancelled"
+        assert outcome["usage"] is None
+        assert outcome["interrupted"] is True
+        assert outcome["pending_steer"] == "queued before cancel"
+        assert proc.active_prompt is None
+    finally:
+        session_proc._procs_discard(key, proc)
+
+
+def test_rejected_steer_rpc_error_preserves_steer_and_keeps_earlier_prompt_alive() -> None:
+    """Finding 4a: steer RPC error preserves text in pending_steer and keeps earlier prompt running."""
+    agent = Agent(session_id="sess-rejected-steer-live")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-rejected-steer-live")
+    result_box: dict[str, Any] = {}
+
+    def _run_prompt() -> None:
+        try:
+            result_box["outcome"] = session_proc.prompt(agent, proc, "initial task", timeout=5.0)
+        except BaseException as exc:
+            result_box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run_prompt, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "rejected mid-turn steer") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # Server definitively rejects steer id2 while id1 is still running.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "concurrent prompt rejected"},
+            }
+        )
+        time.sleep(0.05)
+        assert worker.is_alive()
+
+        # Earlier prompt id1 finishes cleanly.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Initial prompt succeeded."},
+                    }
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 30, "outputTokens": 10, "totalTokens": 40},
+                },
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in result_box
+        outcome = result_box["outcome"]
+        assert outcome["final_response"] == "Initial prompt succeeded."
+        assert outcome["pending_steer"] == "rejected mid-turn steer"
+        assert outcome["usage"] == {"inputTokens": 30, "outputTokens": 10, "totalTokens": 40}
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+    # Deterministic check: when the steer RPC error arrives before pending_steer_projections
+    # is flushed, the rejected steer is pruned from pending_steer_projections and never projected.
+    import queue
+    from acp_client import AcpRpcError
+
+    det_agent = Agent(session_id="sess-rejected-steer-pruned")
+    det_proc = _turn_proc()
+    det_q: queue.Queue = queue.Queue()
+    det_proc.active_prompt = session_proc._ActivePromptState(
+        turn_queue=det_q,
+        client=None,
+        acp_session_id="acp-rejected-steer-pruned",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "never project rejected steer", 0)},
+        pending_steer_projections=[(2, "never project rejected steer")],
+    )
+    det_q.put(("error", AcpRpcError("session/prompt", -32602, "rejected"), 2))
+    det_q.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Only initial reply."},
+                }
+            },
+        )
+    )
+    det_q.put(("done", {"stopReason": "end_turn"}, 1))
+    det_out = session_proc._drain_turn(det_agent, det_proc, None, det_q, 2.0)
+    assert det_out["final_response"] == "Only initial reply."
+    assert det_out["projected_messages"] == [{"role": "assistant", "content": "Only initial reply."}]
+    assert det_out["leading_steers"] == ()
+    assert det_out["pending_steer"] == "never project rejected steer"
+
+
+def test_rejected_steer_rpc_error_after_earlier_prompt_finished_requeues_or_attaches_pending() -> None:
+    """Finding 4b: steer RPC error with no remaining live prompt re-queues or attaches pending_steer."""
+    from errors import AcpRejectedError
+
+    # Case 1: agent.steer accepts re-queue.
+    class _RequeueAgent(Agent):
+        def __init__(self, sid: str) -> None:
+            super().__init__(session_id=sid)
+            self.requeued: list[str] = []
+
+        def steer(self, text: str) -> bool:
+            self.requeued.append(text)
+            return True
+
+    agent1 = _RequeueAgent("sess-rejected-steer-requeue")
+    peer1, client1, proc1, key1 = _wire_mapped_proc(agent1, "acp-rejected-steer-requeue")
+    box1: dict[str, Any] = {}
+
+    def _run1() -> None:
+        try:
+            box1["outcome"] = session_proc.prompt(agent1, proc1, "initial", timeout=5.0)
+        except BaseException as exc:
+            box1["exc"] = exc
+
+    try:
+        w1 = threading.Thread(target=_run1, daemon=True)
+        w1.start()
+        id1 = json.loads(peer1.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent1, "retry rejected steer") is True
+        id2 = json.loads(peer1.queue.get(timeout=2.0))["id"]
+
+        # id1 errors first (no completed predecessor), then id2 rejects with -32602 -> raises and re-queues.
+        peer1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "error": {"code": -32000, "message": "superseded failed"},
+            }
+        )
+        peer1.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "invalid steer"},
+            }
+        )
+        w1.join(timeout=3.0)
+        assert not w1.is_alive()
+        assert isinstance(box1.get("exc"), AcpRejectedError)
+        assert agent1.requeued == ["retry rejected steer"]
+    finally:
+        session_proc._procs_discard(key1, proc1)
+        client1.close()
+        peer1.close()
+
+    # Case 2: agent has no steer() -> falls back to exc.pending_steer.
+    agent2 = Agent(session_id="sess-rejected-steer-exc-fallback")
+    peer2, client2, proc2, key2 = _wire_mapped_proc(agent2, "acp-rejected-steer-exc-fallback")
+    box2: dict[str, Any] = {}
+
+    def _run2() -> None:
+        try:
+            box2["outcome"] = session_proc.prompt(agent2, proc2, "initial", timeout=5.0)
+        except BaseException as exc:
+            box2["exc"] = exc
+
+    try:
+        w2 = threading.Thread(target=_run2, daemon=True)
+        w2.start()
+        id1 = json.loads(peer2.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent2, "preserve on exc") is True
+        id2 = json.loads(peer2.queue.get(timeout=2.0))["id"]
+
+        peer2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "error": {"code": -32000, "message": "superseded failed"},
+            }
+        )
+        peer2.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "invalid steer"},
+            }
+        )
+        w2.join(timeout=3.0)
+        assert not w2.is_alive()
+        assert isinstance(box2.get("exc"), AcpRejectedError)
+        assert getattr(box2["exc"], "pending_steer", None) == "preserve on exc"
+    finally:
+        session_proc._procs_discard(key2, proc2)
+        client2.close()
+        peer2.close()
+
+
+def test_usage_accumulator_omits_total_tokens_when_any_segment_has_none_empty_or_invalid_usage() -> None:
+    """Finding 5: every completed response counts as a segment even with None/{}/invalid usage."""
+    import queue
+
+    def _run_usage_sequence(usages: list[Any]) -> dict[str, Any] | None:
+        agent = Agent(session_id="sess-usage-segments")
+        proc = _turn_proc()
+        q: queue.Queue = queue.Queue()
+        ids = list(range(1, len(usages) + 1))
+        proc.active_prompt = session_proc._ActivePromptState(
+            turn_queue=q,
+            client=None,
+            acp_session_id="acp-usage-segments",
+            active_prompt_id=ids[-1],
+            in_flight_ids=set(ids),
+            prompt_order=list(ids),
+        )
+        for msg_id, usage in zip(ids, usages):
+            payload: dict[str, Any] = {"stopReason": "end_turn"}
+            if usage is not None:
+                payload["usage"] = usage
+            q.put(("done", payload, msg_id))
+        return session_proc._drain_turn(agent, proc, None, q, 2.0)["usage"]
+
+    # Segment 1 has totalTokens, segment 2 has None -> omit totalTokens.
+    out_none = _run_usage_sequence(
+        [{"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}, None]
+    )
+    assert out_none == {"inputTokens": 100, "outputTokens": 20}
+    assert "totalTokens" not in out_none
+
+    # Segment 1 has totalTokens, segment 2 has {} -> omit totalTokens.
+    out_empty = _run_usage_sequence(
+        [{"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}, {}]
+    )
+    assert out_empty == {"inputTokens": 100, "outputTokens": 20}
+    assert "totalTokens" not in out_empty
+
+    # Segment 1 has totalTokens, segment 2 has only invalid counters -> omit totalTokens.
+    out_invalid = _run_usage_sequence(
+        [
+            {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+            {"inputTokens": -1, "totalTokens": True},
+        ]
+    )
+    assert out_invalid == {"inputTokens": 100, "outputTokens": 20}
+    assert "totalTokens" not in out_invalid
+
+    # Only totalTokens on segment 1 and None on segment 2 -> None (do not return partial totalTokens).
+    assert _run_usage_sequence([{"totalTokens": 120}, None]) is None
+
+
+def test_r3_1_cancel_before_register_queue_and_via_cancel_event_suppresses_initial_send(
+    monkeypatch,
+) -> None:
+    """R3-1: cancel() during register_queue or via cancel_event suppresses initial send_request."""
+    import queue
+
+    class _LeftoverAgent(Agent):
+        def __init__(self, sid: str) -> None:
+            super().__init__(session_id=sid)
+            self._leftover: str | None = "queued before early cancel"
+
+        def _drain_leftover_steer(self) -> str | None:
+            out = self._leftover
+            self._leftover = None
+            return out
+
+    # Subcase A: cancel() arrives during client.register_queue() (active_prompt already published).
+    agent_a = _LeftoverAgent("sess-r3-1-register-queue")
+    sent_a: list[tuple[str, dict[str, Any]]] = []
+    notifications_a: list[tuple[str, dict[str, Any]]] = []
+
+    class _CancelOnRegisterClient:
+        def __init__(self) -> None:
+            self.fired = False
+
+        def register_queue(self, q: Any) -> None:
+            if q is not None and not self.fired:
+                self.fired = True
+                assert proc_a.active_prompt is not None
+                session_proc.cancel(agent_a)
+
+        def send_request(self, method: str, params: dict[str, Any]) -> int:
+            sent_a.append((method, params))
+            return 1
+
+        def notify(self, method: str, params: dict[str, Any]) -> None:
+            notifications_a.append((method, params))
+
+        def fail_unclaimed(self, _outcome: str) -> None:
+            pass
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    proc_a = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=_CancelOnRegisterClient(),  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r3-1-a",
+        warn_queue=queue.Queue(),
+    )
+    key_a = session_proc._map_key(agent_a)
+    session_proc._procs_put(key_a, proc_a)
+    try:
+        assert proc_a.cancel_epoch == 0
+        outcome_a = session_proc.prompt(agent_a, proc_a, "must not send", timeout=5.0)
+        assert proc_a.cancel_epoch == 1
+        assert sent_a == []
+        assert notifications_a == [("session/cancel", {"sessionId": "acp-r3-1-a"})]
+        assert outcome_a["stop_reason"] == "cancelled"
+        assert outcome_a["interrupted"] is True
+        assert outcome_a["pending_steer"] == "queued before early cancel"
+        assert proc_a.active_prompt is None
+    finally:
+        session_proc._procs_discard(key_a, proc_a)
+
+    # Subcase B: cancel() sets cancel_event under _GUARD while prompt() wins state.lock before
+    # cancel() acquires active.lock -> cancel_event still suppresses initial send_request.
+    agent_b = Agent(session_id="sess-r3-1-cancel-event")
+    sent_b: list[tuple[str, dict[str, Any]]] = []
+
+    class _PassiveClient:
+        def register_queue(self, _q: Any) -> None:
+            pass
+
+        def send_request(self, method: str, params: dict[str, Any]) -> int:
+            sent_b.append((method, params))
+            return 1
+
+        def notify(self, _method: str, _params: dict[str, Any]) -> None:
+            pass
+
+        def fail_unclaimed(self, _outcome: str) -> None:
+            pass
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    proc_b = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=_PassiveClient(),  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r3-1-b",
+        warn_queue=queue.Queue(),
+    )
+    key_b = session_proc._map_key(agent_b)
+    session_proc._procs_put(key_b, proc_b)
+
+    orig_state_cls = session_proc._ActivePromptState
+    cancel_thread_box: list[threading.Thread] = []
+
+    class _LockRacedByCancel:
+        def __init__(self, state_ref: Any) -> None:
+            self._real = threading.Lock()
+            self._state_ref = state_ref
+            self._first = True
+
+        def __enter__(self) -> bool:
+            self._real.__enter__()
+            if self._first:
+                self._first = False
+                # Spawn cancel() while prompt() already holds state.lock!
+                # cancel() must NOT deadlock on _GUARD, must set cancel_event under _GUARD,
+                # and then block on state.lock until prompt() exits state.lock.
+                t = threading.Thread(target=session_proc.cancel, args=(agent_b,), daemon=True)
+                t.start()
+                cancel_thread_box.append(t)
+                assert self._state_ref.cancel_event.wait(timeout=2.0)
+                # Verify cancel() has NOT yet set active.cancelled because we hold state.lock.
+                assert self._state_ref.cancelled is False
+            return True
+
+        def __exit__(self, *args: Any) -> None:
+            self._real.__exit__(*args)
+
+    def _state_factory(*args: Any, **kwargs: Any) -> Any:
+        st = orig_state_cls(*args, **kwargs)
+        st.lock = _LockRacedByCancel(st)  # type: ignore[assignment]
+        return st
+
+    monkeypatch.setattr(session_proc, "_ActivePromptState", _state_factory)
+    try:
+        outcome_b = session_proc.prompt(agent_b, proc_b, "blocked by cancel_event", timeout=5.0)
+        assert cancel_thread_box
+        cancel_thread_box[0].join(timeout=2.0)
+        assert not cancel_thread_box[0].is_alive()
+        assert sent_b == []
+        assert outcome_b["stop_reason"] == "cancelled"
+        assert outcome_b["interrupted"] is True
+        assert proc_b.cancel_epoch == 1
+    finally:
+        session_proc._procs_discard(key_b, proc_b)
+
+
+def test_r3_2_completed_predecessor_retained_when_later_steer_rejected() -> None:
+    """R3-2: P finishes with done before S rejects with -32602 -> clean turn with pending_steer."""
+    agent = Agent(session_id="sess-r3-2-completed-pred")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r3-2-completed-pred")
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["outcome"] = session_proc.prompt(agent, proc, "initial task", timeout=5.0)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Predecessor completed work."},
+                    }
+                },
+            }
+        )
+        time.sleep(0.05)
+
+        assert session_proc.steer(agent, "late steer rejected") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # Predecessor P finishes BEFORE steer S returns -32602.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 45, "outputTokens": 12, "totalTokens": 57},
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "steer rejected after completion"},
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in box
+        outcome = box["outcome"]
+        assert outcome["final_response"] == "Predecessor completed work."
+        assert outcome["stop_reason"] == "end_turn"
+        assert outcome["usage"] == {"inputTokens": 45, "outputTokens": 12, "totalTokens": 57}
+        assert outcome["pending_steer"] == "late steer rejected"
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Predecessor completed work."}
+        ]
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+    # Multi-predecessor check: P and S1 both complete, S2 rejects -> highest submission order S1 wins.
+    import queue
+    from acp_client import AcpRpcError
+
+    m_agent = Agent(session_id="sess-r3-2-multi-pred")
+    m_proc = _turn_proc()
+    m_q: queue.Queue = queue.Queue()
+    m_proc.active_prompt = session_proc._ActivePromptState(
+        turn_queue=m_q,
+        client=None,
+        acp_session_id="acp-r3-2-multi-pred",
+        active_prompt_id=3,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2, 3},
+        prompt_order=[1, 2, 3],
+        steer_records={2: (0, "steer one", 0), 3: (1, "steer two rejected", 0)},
+        pending_steer_projections=[(2, "steer one"), (3, "steer two rejected")],
+    )
+    m_q.put(
+        (
+            "done",
+            {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}},
+            1,
+        )
+    )
+    m_q.put(
+        (
+            "done",
+            {"stopReason": "max_tokens", "usage": {"inputTokens": 20, "outputTokens": 8, "totalTokens": 28}},
+            2,
+        )
+    )
+    m_q.put(("error", AcpRpcError("session/prompt", -32602, "rejected"), 3))
+    m_out = session_proc._drain_turn(m_agent, m_proc, None, m_q, 2.0)
+    assert m_out["stop_reason"] == "max_tokens"
+    assert m_out["usage"] == {"inputTokens": 30, "outputTokens": 13, "totalTokens": 43}
+    assert m_out["pending_steer"] == "steer two rejected"
+
+
+def test_r3_3_rejected_steers_preserve_submission_order_under_out_of_order_errors() -> None:
+    """R3-3: S1 ('Use Python') then S2 ('Use Rust') reject out of order -> submission order kept."""
+    agent = Agent(session_id="sess-r3-3-order")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r3-3-order")
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["outcome"] = session_proc.prompt(agent, proc, "build script", timeout=5.0)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "Use Python") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "Use Rust") is True
+        id3 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # S2 (id3) rejects BEFORE S1 (id2)!
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id3,
+                "error": {"code": -32602, "message": "S2 rejected first"},
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "S1 rejected second"},
+            }
+        )
+        # Initial prompt P finishes cleanly.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Finished original."},
+                    }
+                },
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {"stopReason": "end_turn"},
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in box
+        outcome = box["outcome"]
+        assert outcome["final_response"] == "Finished original."
+        assert outcome["pending_steer"] == "Use Python\n\nUse Rust"
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Finished original."}
+        ]
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_r3_4_out_of_order_completion_settles_predecessor_usage_and_marks_stale_on_timeout() -> None:
+    """R3-4: S finishing before P settles P's usage; unsettled P after deadline marks proc.stale."""
+    # Subcase A: S returns done BEFORE P returns done -> both usages are summed.
+    agent_a = Agent(session_id="sess-r3-4-settle-usage")
+    peer_a, client_a, proc_a, key_a = _wire_mapped_proc(agent_a, "acp-r3-4-settle-usage")
+    box_a: dict[str, Any] = {}
+
+    def _run_a() -> None:
+        try:
+            box_a["outcome"] = session_proc.prompt(agent_a, proc_a, "initial", timeout=5.0)
+        except BaseException as exc:
+            box_a["exc"] = exc
+
+    try:
+        worker_a = threading.Thread(target=_run_a, daemon=True)
+        worker_a.start()
+
+        id1 = json.loads(peer_a.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent_a, "steer fast") is True
+        id2 = json.loads(peer_a.queue.get(timeout=2.0))["id"]
+
+        # S (id2) completes FIRST, then P (id1) completes shortly after.
+        peer_a.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Steered answer."},
+                    }
+                },
+            }
+        )
+        peer_a.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 40, "outputTokens": 10, "totalTokens": 50},
+                },
+            }
+        )
+        time.sleep(0.05)
+        peer_a.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+                },
+            }
+        )
+
+        worker_a.join(timeout=3.0)
+        assert not worker_a.is_alive()
+        assert "exc" not in box_a
+        outcome_a = box_a["outcome"]
+        assert outcome_a["final_response"] == "Steered answer."
+        assert outcome_a["usage"] == {"inputTokens": 140, "outputTokens": 30, "totalTokens": 170}
+        assert proc_a.stale is False
+    finally:
+        session_proc._procs_discard(key_a, proc_a)
+        client_a.close()
+        peer_a.close()
+
+    # Subcase B: S returns done while P never responds -> settle expires and marks proc.stale = True.
+    agent_b = Agent(session_id="sess-r3-4-settle-timeout")
+    peer_b, client_b, proc_b, key_b = _wire_mapped_proc(agent_b, "acp-r3-4-settle-timeout")
+    box_b: dict[str, Any] = {}
+
+    def _run_b() -> None:
+        try:
+            box_b["outcome"] = session_proc.prompt(agent_b, proc_b, "initial", timeout=0.15)
+        except BaseException as exc:
+            box_b["exc"] = exc
+
+    try:
+        worker_b = threading.Thread(target=_run_b, daemon=True)
+        worker_b.start()
+
+        _id1 = json.loads(peer_b.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent_b, "steer only") is True
+        id2 = json.loads(peer_b.queue.get(timeout=2.0))["id"]
+
+        peer_b.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 25, "outputTokens": 5, "totalTokens": 30},
+                },
+            }
+        )
+
+        worker_b.join(timeout=3.0)
+        assert not worker_b.is_alive()
+        assert "exc" not in box_b
+        assert box_b["outcome"]["usage"] == {"inputTokens": 25, "outputTokens": 5, "totalTokens": 30}
+        assert proc_b.stale is True
+    finally:
+        session_proc._procs_discard(key_b, proc_b)
+        client_b.close()
+        peer_b.close()
+
+
+def test_r3_5_only_definitive_pre_execution_admission_rejections_auto_replay() -> None:
+    """R3-5: -32603 or post-activity errors never auto-replay; pre-activity -32602 does."""
+    import queue
+
+    from acp_client import AcpRpcError
+    from errors import AcpRejectedError
+
+    class _RequeueAgent(Agent):
+        def __init__(self, sid: str) -> None:
+            super().__init__(session_id=sid)
+            self.requeued: list[str] = []
+
+        def steer(self, text: str) -> bool:
+            self.requeued.append(text)
+            return True
+
+    # Subcase A: -32603 internal error on active steer -> NOT replayed in agent.steer or exc.pending_steer.
+    a1 = _RequeueAgent("sess-r3-5-internal")
+    p1 = _turn_proc()
+    q1: queue.Queue = queue.Queue()
+    p1.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q1,
+        client=None,
+        acp_session_id="acp-r3-5-internal",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "do side effect once", 0)},
+        pending_steer_projections=[(2, "do side effect once")],
+    )
+    q1.put(("error", AcpRpcError("session/prompt", -32603, "internal execution crash"), 2))
+    with pytest.raises(AcpRejectedError) as exc1:
+        session_proc._drain_turn(a1, p1, None, q1, 2.0)
+    assert a1.requeued == []
+    assert getattr(exc1.value, "pending_steer", None) is None
+    assert getattr(exc1.value, "leading_steers", ()) == ("do side effect once",)
+
+    # Subcase B: -32602 AFTER a post-steer session/update -> activity_epoch advanced, NOT auto-replayed.
+    a2 = _RequeueAgent("sess-r3-5-post-activity")
+    p2 = _turn_proc()
+    q2: queue.Queue = queue.Queue()
+    p2.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q2,
+        client=None,
+        acp_session_id="acp-r3-5-post-activity",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "ran tool before error", 0)},
+        pending_steer_projections=[(2, "ran tool before error")],
+    )
+    q2.put(("steer_boundary", 2))
+    q2.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Partial steered output."},
+                }
+            },
+        )
+    )
+    q2.put(("error", AcpRpcError("session/prompt", -32602, "late invalid params"), 2))
+    with pytest.raises(AcpRejectedError) as exc2:
+        session_proc._drain_turn(a2, p2, None, q2, 2.0)
+    assert a2.requeued == []
+    assert getattr(exc2.value, "pending_steer", None) is None
+    assert getattr(exc2.value, "leading_steers", ()) == ("ran tool before error",)
+
+    # Subcase C: Superseded steer S1 fails with -32603 while S2 is active -> ignored, NOT replayed.
+    a3 = _RequeueAgent("sess-r3-5-superseded-exec-err")
+    p3 = _turn_proc()
+    q3: queue.Queue = queue.Queue()
+    p3.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q3,
+        client=None,
+        acp_session_id="acp-r3-5-superseded-exec-err",
+        active_prompt_id=3,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2, 3},
+        prompt_order=[1, 2, 3],
+        steer_records={2: (0, "superseded steer", 0), 3: (1, "active steer", 0)},
+        pending_steer_projections=[(2, "superseded steer"), (3, "active steer")],
+    )
+    q3.put(("done", {"stopReason": "end_turn"}, 1))
+    q3.put(("error", AcpRpcError("session/prompt", -32603, "s1 failed"), 2))
+    q3.put(("steer_boundary", 3))
+    q3.put(
+        (
+            "update",
+            {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "S2 succeeded."},
+                }
+            },
+        )
+    )
+    q3.put(("done", {"stopReason": "end_turn"}, 3))
+    out3 = session_proc._drain_turn(a3, p3, None, q3, 2.0)
+    assert out3["final_response"] == "S2 succeeded."
+    assert "pending_steer" not in out3
+    assert a3.requeued == []
+
+    # Subcase D: -32602 with zero post-steer activity IS preserved in pending_steer.
+    a4 = _RequeueAgent("sess-r3-5-definitive")
+    p4 = _turn_proc()
+    q4: queue.Queue = queue.Queue()
+    p4.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q4,
+        client=None,
+        acp_session_id="acp-r3-5-definitive",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "clean pre-exec reject", 0)},
+        pending_steer_projections=[(2, "clean pre-exec reject")],
+    )
+    q4.put(("error", AcpRpcError("session/prompt", -32602, "invalid params"), 2))
+    q4.put(("done", {"stopReason": "end_turn"}, 1))
+    out4 = session_proc._drain_turn(a4, p4, None, q4, 2.0)
+    assert out4["pending_steer"] == "clean pre-exec reject"
+    assert a4.requeued == []
+
+
+def test_r4_1_settled_predecessor_definitive_steer_rejection_preserves_and_retracts() -> None:
+    """R4-1: P0 -> S1 -> S2; S2 completes first, then S1 returns -32602 in _settle_predecessors() -> S1 is preserved in pending_steer and retracted from projected_messages."""
+    agent = Agent(session_id="sess-r4-1-settle-reject")
+    initial_seen = threading.Event()
+    agent.stream_delta_callback = lambda text: initial_seen.set() if "Initial work." in text else None
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r4-1-settle-reject")
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["outcome"] = session_proc.prompt(agent, proc, "initial prompt", timeout=5.0)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+
+        id0 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Initial work."},
+                    }
+                },
+            }
+        )
+        assert initial_seen.wait(timeout=2.0)
+
+        assert session_proc.steer(agent, "S1 rejected steer") is True
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "S2 accepted steer") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # S2 completes FIRST with zero post-steer updates -> enters _settle_predecessors() for P0 and S1.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 30, "outputTokens": 10, "totalTokens": 40},
+                },
+            }
+        )
+        # During _settle_predecessors(), S1 returns -32602 (zero post-steer activity) and P0 returns done.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "error": {"code": -32602, "message": "S1 rejected before execution"},
+            }
+        )
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id0,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 50, "outputTokens": 20, "totalTokens": 70},
+                },
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in box
+        outcome = box["outcome"]
+        assert outcome["pending_steer"] == "S1 rejected steer"
+        assert outcome["usage"] == {"inputTokens": 80, "outputTokens": 30, "totalTokens": 110}
+        assert proc.stale is False
+        # S1 must be retracted from projected_messages while S2 remains cleanly.
+        assert "S1 rejected steer" not in str(outcome["projected_messages"])
+        assert "S1 rejected steer" not in str(outcome["leading_steers"])
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Initial work."},
+            {"role": "user", "content": "S2 accepted steer"},
+            {"role": "assistant", "content": ""},
+        ]
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_r4_2_steer_rejection_picks_newer_completed_predecessor_and_settles_older_live() -> None:
+    """R4-2: P0 -> S1 -> S2; S1 completes, S2 rejects with -32602 while P0 is still live -> S1 wins, P0 is settled, S2 in pending_steer."""
+    agent = Agent(session_id="sess-r4-2-newer-done")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r4-2-newer-done")
+    box: dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["outcome"] = session_proc.prompt(agent, proc, "P0 prompt", timeout=5.0)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+
+        id0 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "S1 steer") is True
+        id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
+        assert session_proc.steer(agent, "S2 rejected steer") is True
+        id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
+
+        # S1 completes first with its own stopReason and usage while P0 is still outstanding.
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id1,
+                "result": {
+                    "stopReason": "max_tokens",
+                    "usage": {"inputTokens": 40, "outputTokens": 15, "totalTokens": 55},
+                },
+            }
+        )
+        # S2 then definitively rejects with -32602 while P0 is STILL in-flight!
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id2,
+                "error": {"code": -32602, "message": "S2 admission rejected"},
+            }
+        )
+        # P0 finally settles shortly after.
+        time.sleep(0.05)
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "id": id0,
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": 25, "totalTokens": 125},
+                },
+            }
+        )
+
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in box
+        outcome = box["outcome"]
+        # S1's result (max_tokens) is selected because S1 (idx 1) > P0 (idx 0)!
+        assert outcome["stop_reason"] == "max_tokens"
+        assert outcome["usage"] == {"inputTokens": 140, "outputTokens": 40, "totalTokens": 180}
+        assert outcome["pending_steer"] == "S2 rejected steer"
+        assert outcome["leading_steers"] == ("S1 steer",)
+        assert "S2 rejected steer" not in str(outcome["projected_messages"])
+        assert proc.stale is False
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+    # Complementary check: P0 (idx 0) completed, S1 (idx 1) still live, S2 (idx 2) rejects ->
+    # newest_live_idx (1) > newest_done (0), so turn keeps draining S1 rather than closing on P0!
+    import queue
+    from acp_client import AcpRpcError
+
+    c_agent = Agent(session_id="sess-r4-2-keep-live")
+    c_proc = _turn_proc()
+    c_q: queue.Queue = queue.Queue()
+    c_proc.active_prompt = session_proc._ActivePromptState(
+        turn_queue=c_q,
+        client=None,
+        acp_session_id="acp-r4-2-keep-live",
+        active_prompt_id=3,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2, 3},
+        prompt_order=[1, 2, 3],
+        steer_records={2: (0, "S1 live", 0), 3: (1, "S2 rejected", 0)},
+        pending_steer_projections=[(2, "S1 live"), (3, "S2 rejected")],
+    )
+    c_q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 5, "totalTokens": 15}}, 1))
+    c_q.put(("error", AcpRpcError("session/prompt", -32602, "rejected"), 3))
+    c_q.put(("done", {"stopReason": "max_tokens", "usage": {"inputTokens": 20, "outputTokens": 8, "totalTokens": 28}}, 2))
+    c_out = session_proc._drain_turn(c_agent, c_proc, None, c_q, 2.0)
+    assert c_out["stop_reason"] == "max_tokens"
+    assert c_out["usage"] == {"inputTokens": 30, "outputTokens": 13, "totalTokens": 43}
+    assert c_out["pending_steer"] == "S2 rejected"
+
+
+def test_r4_3_steer_boundary_precedes_fast_post_steer_update_over_real_acp_client(
+    monkeypatch,
+) -> None:
+    """R4-3: fast post-steer update emitted immediately after stdin bytes are written lands AFTER steer_boundary."""
+    agent = Agent(session_id="sess-r4-3-boundary")
+    initial_seen = threading.Event()
+    agent.stream_delta_callback = lambda text: initial_seen.set() if "Before steer." in text else None
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r4-3-boundary")
+    box: dict[str, Any] = {}
+
+    real_write = client._write_message
+    write_count = {"n": 0}
+    first_id: dict[str, int] = {}
+
+    def _fast_post_write(message: dict[str, Any]) -> bool:
+        write_count["n"] += 1
+        ok = real_write(message)
+        if write_count["n"] == 1:
+            first_id["id"] = message["id"]
+        elif write_count["n"] == 2:
+            # Immediately after bytes hit stdin (and BEFORE send_request returns!),
+            # peer emits a fast post-steer assistant chunk + completions for both prompts.
+            peer.send({"jsonrpc": "2.0", "id": first_id["id"], "result": {"stopReason": "end_turn"}})
+            peer.send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Post-steer fast chunk."},
+                        }
+                    },
+                }
+            )
+            peer.send({"jsonrpc": "2.0", "id": message["id"], "result": {"stopReason": "end_turn"}})
+            # Wait briefly so the reader thread puts all 3 frames on turn_queue before send_request returns.
+            time.sleep(0.05)
+        return ok
+
+    monkeypatch.setattr(client, "_write_message", _fast_post_write)
+
+    def _run() -> None:
+        try:
+            box["outcome"] = session_proc.prompt(agent, proc, "initial", timeout=5.0)
+        except BaseException as exc:
+            box["exc"] = exc
+
+    try:
+        worker = threading.Thread(target=_run, daemon=True)
+        worker.start()
+
+        assert json.loads(peer.queue.get(timeout=2.0))["method"] == "session/prompt"
+        peer.send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Before steer."},
+                    }
+                },
+            }
+        )
+        assert initial_seen.wait(timeout=2.0)
+
+        assert session_proc.steer(agent, "Fast boundary steer") is True
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+        assert "exc" not in box
+        outcome = box["outcome"]
+        assert outcome["final_response"] == "Post-steer fast chunk."
+        assert outcome["projected_messages"] == [
+            {"role": "assistant", "content": "Before steer."},
+            {"role": "user", "content": "Fast boundary steer"},
+            {"role": "assistant", "content": "Post-steer fast chunk."},
+        ]
+    finally:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_r4_4_uncertain_write_does_not_requeue_while_pre_write_failure_preserves() -> None:
+    """R4-4: AcpWriteUncertainError returns 'uncertain', marks stale, and never auto-replays; pre-write ConnectionError returns 'not_attempted' and preserves for retry."""
+    import queue
+    from acp_client import AcpWriteUncertainError
+
+    class _PollAndRequeueAgent(Agent):
+        def __init__(self, sid: str, queued: str | None = None) -> None:
+            super().__init__(session_id=sid)
+            self._queued = queued
+            self.requeued: list[str] = []
+
+        def _drain_pending_steer(self) -> str | None:
+            out = self._queued
+            self._queued = None
+            return out
+
+        def steer(self, text: str) -> bool:
+            self.requeued.append(text)
+            return True
+
+    # Subcase 1: Direct _submit_steer() / steer() hitting AcpWriteUncertainError.
+    class _UncertainClient:
+        def __init__(self) -> None:
+            self.turn_q: queue.Queue | None = None
+
+        def register_queue(self, q: queue.Queue | None) -> None:
+            self.turn_q = q
+
+        def send_request(
+            self,
+            _method: str,
+            _params: dict[str, Any],
+            *,
+            pre_write_event: tuple[Any, ...] | None = None,
+        ) -> int:
+            del pre_write_event
+            raise AcpWriteUncertainError("partial write to agy stdin; delivery uncertain")
+
+        def fail_unclaimed(self, _outcome: str) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    a1 = _PollAndRequeueAgent("sess-r4-4-uncertain-direct")
+    q1: queue.Queue = queue.Queue()
+    c1 = _UncertainClient()
+    p1 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c1,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r4-4-uncertain-direct",
+    )
+    p1.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q1,
+        client=c1,
+        acp_session_id="acp-r4-4-uncertain-direct",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key1 = session_proc._map_key(a1)
+    session_proc._procs_put(key1, p1)
+    try:
+        assert session_proc._submit_steer(a1, "do not duplicate") == "uncertain"
+        assert p1.stale is True
+        assert p1.active_prompt.closing is True
+        ev = q1.get_nowait()
+        assert ev[0] == "eof"
+        assert isinstance(ev[1], AcpWriteUncertainError)
+    finally:
+        session_proc._procs_discard(key1, p1)
+
+    # Subcase 2: _poll_agent_steer() encountering AcpWriteUncertainError must NOT preserve or requeue.
+    a2 = _PollAndRequeueAgent("sess-r4-4-uncertain-poll", queued="side effect steer")
+    q2: queue.Queue = queue.Queue()
+    c2 = _UncertainClient()
+    p2 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c2,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r4-4-uncertain-poll",
+    )
+    p2.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q2,
+        client=c2,
+        acp_session_id="acp-r4-4-uncertain-poll",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key2 = session_proc._map_key(a2)
+    session_proc._procs_put(key2, p2)
+    try:
+        with pytest.raises(AcpWriteUncertainError) as caught_uncertain:
+            session_proc._drain_turn(a2, p2, c2, q2, 2.0)  # type: ignore[arg-type]
+        assert p2.stale is True
+        assert a2.requeued == []
+        assert getattr(caught_uncertain.value, "pending_steer", None) is None
+    finally:
+        session_proc._procs_discard(key2, p2)
+
+    # Subcase 3: Public steer() returns True on AcpWriteUncertainError (prevents Hermes redirect requeue).
+    a3 = _PollAndRequeueAgent("sess-r4-4-uncertain-bool")
+    q3: queue.Queue = queue.Queue()
+    c3 = _UncertainClient()
+    p3 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c3,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r4-4-uncertain-bool",
+    )
+    p3.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q3,
+        client=c3,
+        acp_session_id="acp-r4-4-uncertain-bool",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key3 = session_proc._map_key(a3)
+    session_proc._procs_put(key3, p3)
+    try:
+        assert session_proc.steer(a3, "redirect uncertain") is True
+        assert p3.stale is True
+    finally:
+        session_proc._procs_discard(key3, p3)
+
+    # Subcase 4: Definite pre-write ConnectionError returns 'not_attempted' / False and preserves for retry!
+    class _PreWriteFailClient(_UncertainClient):
+        def send_request(
+            self,
+            _method: str,
+            _params: dict[str, Any],
+            *,
+            pre_write_event: tuple[Any, ...] | None = None,
+        ) -> int:
+            del pre_write_event
+            raise ConnectionError("stdin closed before write")
+
+    a4 = _PollAndRequeueAgent("sess-r4-4-prewrite", queued="retry safe steer")
+    q4: queue.Queue = queue.Queue()
+    c4 = _PreWriteFailClient()
+    p4 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c4,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r4-4-prewrite",
+    )
+    p4.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q4,
+        client=c4,
+        acp_session_id="acp-r4-4-prewrite",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key4 = session_proc._map_key(a4)
+    session_proc._procs_put(key4, p4)
+    try:
+        assert session_proc._submit_steer(a4, "check not_attempted") == "not_attempted"
+        assert session_proc.steer(a4, "check false") is False
+        assert p4.stale is False
+        q4.put(("done", {"stopReason": "end_turn"}, 1))
+        out4 = session_proc._drain_turn(a4, p4, c4, q4, 2.0)  # type: ignore[arg-type]
+        assert out4["pending_steer"] == "retry safe steer"
+    finally:
+        session_proc._procs_discard(key4, p4)
+
+
+def test_r4_5_settle_predecessors_enforces_deadline_under_update_flood() -> None:
+    """R4-5: nonstop session/update flood on turn_queue cannot extend _settle_predecessors() past settle_deadline."""
+    import queue
+
+    agent = Agent(session_id="sess-r4-5-settle-flood")
+    proc = _turn_proc()
+    q: queue.Queue = queue.Queue()
+    proc.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q,
+        client=None,
+        acp_session_id="acp-r4-5-settle-flood",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "active steer", 0)},
+    )
+    # Active prompt 2 completes immediately while predecessor 1 stays unresolved forever.
+    q.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}}, 2))
+
+    stop_flood = threading.Event()
+    flood_event = (
+        "update",
+        {
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 100000,
+            }
+        },
+    )
+
+    def _flood() -> None:
+        while not stop_flood.is_set():
+            if q.qsize() < 200:
+                for _ in range(50):
+                    q.put(flood_event)
+            time.sleep(0.002)
+
+    flooder = threading.Thread(target=_flood, daemon=True)
+    flooder.start()
+    try:
+        t0 = time.monotonic()
+        outcome = session_proc._drain_turn(agent, proc, None, q, 0.15)
+        elapsed = time.monotonic() - t0
+    finally:
+        stop_flood.set()
+        flooder.join(timeout=2.0)
+
+    assert proc.stale is True
+    assert elapsed < 1.0, f"_settle_predecessors ran for {elapsed:.2f}s despite 0.15s deadline"
+    assert outcome["usage"] == {"inputTokens": 12, "outputTokens": 4, "totalTokens": 16}
+
+
+def test_r5_2_queued_done_cannot_swallow_uncertain_steer_error() -> None:
+    """R5-2: queued current-prompt done ahead of AcpWriteUncertainError raises AcpWriteUncertainError both without predecessors and during _settle_predecessors()."""
+    import queue
+
+    from acp_client import AcpWriteUncertainError
+
+    class _RequeueAgent(Agent):
+        def __init__(self, sid: str) -> None:
+            super().__init__(session_id=sid)
+            self.requeued: list[str] = []
+
+        def steer(self, text: str) -> bool:
+            self.requeued.append(text)
+            return True
+
+    class _UncertainSteerClient:
+        def send_request(
+            self,
+            _method: str,
+            _params: dict[str, Any],
+            *,
+            pre_write_event: tuple[Any, ...] | None = None,
+            on_allocated: Any = None,
+            cancel_event: Any = None,
+            write_timeout: Any = None,
+        ) -> int:
+            del pre_write_event, cancel_event, write_timeout
+            if on_allocated is not None:
+                on_allocated(99)
+            raise AcpWriteUncertainError("partial write during steer; delivery uncertain")
+
+        def fail_unclaimed(self, _outcome: str, **_kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def discard_turn_ids(self, _ids: Any) -> None:
+            pass
+
+    # Subcase A: NO outstanding predecessors — ("done", ..., 1) is already queued
+    # BEFORE _submit_steer() fails with AcpWriteUncertainError.
+    a1 = _RequeueAgent("sess-r5-2-no-pred")
+    q1: queue.Queue = queue.Queue()
+    c1 = _UncertainSteerClient()
+    p1 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c1,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r5-2-no-pred",
+    )
+    p1.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q1,
+        client=c1,
+        acp_session_id="acp-r5-2-no-pred",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key1 = session_proc._map_key(a1)
+    session_proc._procs_put(key1, p1)
+    try:
+        # Queue current prompt's done FIRST, then record uncertain steer write.
+        q1.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 2}}, 1))
+        assert session_proc._submit_steer(a1, "uncertain steer no pred") == "uncertain"
+        assert isinstance(p1.active_prompt.uncertain_error, AcpWriteUncertainError)
+        with pytest.raises(AcpWriteUncertainError) as exc1:
+            session_proc._drain_turn(a1, p1, c1, q1, 2.0)  # type: ignore[arg-type]
+        assert p1.stale is True
+        assert a1.requeued == []
+        assert getattr(exc1.value, "pending_steer", None) is None
+    finally:
+        session_proc._procs_discard(key1, p1)
+
+    # Subcase B: WITH outstanding predecessor 1 while active prompt 2's done is
+    # queued first and ("eof", AcpWriteUncertainError) arrives inside _settle_predecessors().
+    a2 = _RequeueAgent("sess-r5-2-with-pred")
+    q2: queue.Queue = queue.Queue()
+    c2 = _UncertainSteerClient()
+    p2 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c2,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r5-2-with-pred",
+    )
+    p2.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q2,
+        client=c2,
+        acp_session_id="acp-r5-2-with-pred",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "active steer", 0)},
+    )
+    # Prompt 2 completes first -> enters _settle_predecessors() waiting on prompt 1.
+    # During settle, ("eof", AcpWriteUncertainError) arrives (without pre-setting uncertain_error).
+    q2.put(("done", {"stopReason": "end_turn", "usage": {"inputTokens": 20, "outputTokens": 5}}, 2))
+    q2.put(("eof", AcpWriteUncertainError("uncertain mid-settle write")))
+    with pytest.raises(AcpWriteUncertainError) as exc2:
+        session_proc._drain_turn(a2, p2, c2, q2, 2.0)  # type: ignore[arg-type]
+    assert p2.stale is True
+    assert a2.requeued == []
+    assert getattr(exc2.value, "pending_steer", None) is None
+
+    # Subcase C: WITH outstanding predecessor 1 AND state.uncertain_error already set
+    # via _submit_steer() before _drain_turn pops prompt 2's queued done.
+    a3 = _RequeueAgent("sess-r5-2-with-pred-state")
+    q3: queue.Queue = queue.Queue()
+    c3 = _UncertainSteerClient()
+    p3 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c3,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r5-2-with-pred-state",
+    )
+    p3.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q3,
+        client=c3,
+        acp_session_id="acp-r5-2-with-pred-state",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+        steer_records={2: (0, "active steer", 0)},
+    )
+    key3 = session_proc._map_key(a3)
+    session_proc._procs_put(key3, p3)
+    try:
+        q3.put(("done", {"stopReason": "end_turn"}, 2))
+        q3.put(("done", {"stopReason": "end_turn"}, 1))
+        assert session_proc._submit_steer(a3, "uncertain steer with pred") == "uncertain"
+        with pytest.raises(AcpWriteUncertainError) as exc3:
+            session_proc._drain_turn(a3, p3, c3, q3, 2.0)  # type: ignore[arg-type]
+        assert p3.stale is True
+        assert a3.requeued == []
+        assert getattr(exc3.value, "pending_steer", None) is None
+    finally:
+        session_proc._procs_discard(key3, p3)
+
+
+def test_r5_3_backpressured_steer_write_is_cancellable_and_respects_prompt_deadline() -> None:
+    """R5-3: backpressured full stdin pipe blocking steer() never holds state.lock; both cancel(agent) and prompt timeout fire promptly."""
+    import os
+    import queue
+
+    from acp_client import AcpClient
+    from errors import AgyPromptTimeoutError
+
+    def _make_backpressured_proc(agent: Agent, acp_sid: str):
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        stdin = os.fdopen(in_w, "wb", buffering=0)
+        stdout = os.fdopen(out_r, "rb", buffering=0)
+        peer_out = os.fdopen(out_w, "wb", buffering=0)
+        os.set_blocking(in_r, False)
+        client = AcpClient(stdin, stdout)
+        proc = session_proc.Proc(
+            popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+            client=client,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+            acp_session_id=acp_sid,
+            warn_queue=queue.Queue(),
+        )
+        key = session_proc._map_key(agent)
+        session_proc._procs_put(key, proc)
+        return in_r, in_w, stdin, stdout, peer_out, client, proc, key
+
+    def _read_initial_frame(in_r: int, deadline_s: float = 2.0) -> dict[str, Any]:
+        buf = bytearray()
+        deadline = time.monotonic() + deadline_s
+        while time.monotonic() < deadline:
+            try:
+                chunk = os.read(in_r, 65536)
+                if chunk:
+                    buf.extend(chunk)
+                    nl = buf.find(b"\n")
+                    if nl != -1:
+                        return json.loads(buf[:nl].decode("utf-8"))
+            except BlockingIOError:
+                time.sleep(0.005)
+        raise AssertionError("timed out waiting for initial session/prompt frame")
+
+    def _fill_pipe(in_w: int) -> None:
+        filler = b"B" * 65536
+        while True:
+            try:
+                os.write(in_w, filler)
+            except BlockingIOError:
+                break
+
+    def _cleanup(key, proc, client, handles, raw_fd) -> None:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        for handle in handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        try:
+            os.close(raw_fd)
+        except OSError:
+            pass
+
+    # Subcase A: cancel(agent) wakes blocked steer write and terminates turn without hanging.
+    a1 = Agent(session_id="sess-r5-3-cancel")
+    in_r1, in_w1, stdin1, stdout1, peer_out1, client1, proc1, key1 = _make_backpressured_proc(
+        a1, "acp-r5-3-cancel"
+    )
+    prompt_box1: dict[str, Any] = {}
+    steer_box1: dict[str, Any] = {}
+    try:
+        def _run_prompt1() -> None:
+            try:
+                prompt_box1["outcome"] = session_proc.prompt(a1, proc1, "initial task", timeout=10.0)
+            except BaseException as exc:
+                prompt_box1["exc"] = exc
+
+        p_thread1 = threading.Thread(target=_run_prompt1, daemon=True)
+        p_thread1.start()
+        init_msg1 = _read_initial_frame(in_r1)
+        assert init_msg1["method"] == "session/prompt"
+
+        # Fill stdin pipe while keeping stdout open.
+        _fill_pipe(in_w1)
+
+        def _run_steer1() -> None:
+            steer_box1["ok"] = session_proc.steer(a1, "blocked steer on cancel")
+
+        s_thread1 = threading.Thread(target=_run_steer1, daemon=True)
+        s_thread1.start()
+        time.sleep(0.06)
+        assert s_thread1.is_alive()
+
+        # Verify state.lock is NOT held while steer() is blocked on the full pipe!
+        active1 = proc1.active_prompt
+        assert active1 is not None
+        acquired1 = active1.lock.acquire(blocking=False)
+        assert acquired1 is True, "state.lock must NOT be held across blocking steer write"
+        active1.lock.release()
+
+        t0 = time.monotonic()
+        session_proc.cancel(a1)
+        s_thread1.join(timeout=2.0)
+        p_thread1.join(timeout=2.0)
+        elapsed1 = time.monotonic() - t0
+
+        assert not s_thread1.is_alive()
+        assert not p_thread1.is_alive()
+        assert elapsed1 < 1.5, f"cancel on backpressured steer took {elapsed1:.2f}s"
+        assert steer_box1.get("ok") is False
+        assert "exc" not in prompt_box1
+        assert prompt_box1["outcome"]["stop_reason"] == "cancelled"
+        assert prompt_box1["outcome"]["interrupted"] is True
+        assert "blocked steer on cancel" not in str(prompt_box1["outcome"]["projected_messages"])
+        assert proc1.stale is True
+    finally:
+        _cleanup(key1, proc1, client1, (peer_out1, stdin1, stdout1), in_r1)
+
+    # Subcase B: prompt idle/hard deadline fires on time while steer() is blocked on a full pipe.
+    a2 = Agent(session_id="sess-r5-3-timeout")
+    in_r2, in_w2, stdin2, stdout2, peer_out2, client2, proc2, key2 = _make_backpressured_proc(
+        a2, "acp-r5-3-timeout"
+    )
+    prompt_box2: dict[str, Any] = {}
+    steer_box2: dict[str, Any] = {}
+    try:
+        t_start2 = time.monotonic()
+
+        def _run_prompt2() -> None:
+            try:
+                prompt_box2["outcome"] = session_proc.prompt(
+                    a2, proc2, "initial timeout task", timeout=0.25, max_timeout=0.25
+                )
+            except BaseException as exc:
+                prompt_box2["exc"] = exc
+
+        p_thread2 = threading.Thread(target=_run_prompt2, daemon=True)
+        p_thread2.start()
+        init_msg2 = _read_initial_frame(in_r2)
+        assert init_msg2["method"] == "session/prompt"
+
+        # Fill stdin pipe while keeping stdout open.
+        _fill_pipe(in_w2)
+
+        def _run_steer2() -> None:
+            steer_box2["ok"] = session_proc.steer(a2, "blocked steer on timeout")
+
+        s_thread2 = threading.Thread(target=_run_steer2, daemon=True)
+        s_thread2.start()
+        time.sleep(0.05)
+        assert s_thread2.is_alive()
+
+        active2 = proc2.active_prompt
+        assert active2 is not None
+        acquired2 = active2.lock.acquire(blocking=False)
+        assert acquired2 is True, "state.lock must NOT be held across blocking steer write"
+        active2.lock.release()
+
+        p_thread2.join(timeout=2.5)
+        s_thread2.join(timeout=2.5)
+        elapsed2 = time.monotonic() - t_start2
+
+        assert not p_thread2.is_alive()
+        assert not s_thread2.is_alive()
+        assert elapsed2 < 2.0, f"prompt deadline took {elapsed2:.2f}s despite 0.25s timeout"
+        assert isinstance(prompt_box2.get("exc"), AgyPromptTimeoutError)
+        assert steer_box2.get("ok") is False
+        assert proc2.stale is True
+    finally:
+        _cleanup(key2, proc2, client2, (peer_out2, stdin2, stdout2), in_r2)
+
+
+def test_r6_1_permission_holding_frame_lock_bounded_on_cancel_timeout_and_settle() -> None:
+    """R6-1: blocked send_permission_result holding _frame_lock never hangs cancel(), prompt timeout, _settle_predecessors(), or _submit_steer()."""
+    import json
+    import os
+    import queue
+
+    from acp_client import AcpClient
+
+    def _make_pipe_proc(agent: Any, acp_sid: str):
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        stdin = os.fdopen(in_w, "wb", buffering=0)
+        stdout = os.fdopen(out_r, "rb", buffering=0)
+        peer_out = os.fdopen(out_w, "wb", buffering=0)
+        os.set_blocking(in_r, False)
+        os.set_blocking(in_w, False)
+        client = AcpClient(stdin, stdout)
+        proc = session_proc.Proc(
+            popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+            client=client,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+            acp_session_id=acp_sid,
+            warn_queue=queue.Queue(),
+        )
+        key = session_proc._map_key(agent)
+        session_proc._procs_put(key, proc)
+        return in_r, in_w, stdin, stdout, peer_out, client, proc, key
+
+    def _fill_pipe(fd: int) -> None:
+        filler = b"F" * 65536
+        while True:
+            try:
+                os.write(fd, filler)
+            except BlockingIOError:
+                break
+
+    def _read_initial(in_r: int) -> dict[str, Any]:
+        buf = bytearray()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            try:
+                chunk = os.read(in_r, 4096)
+                if chunk:
+                    buf.extend(chunk)
+                    if b"\n" in buf:
+                        line, _ = buf.split(b"\n", 1)
+                        return json.loads(line.decode("utf-8"))
+            except BlockingIOError:
+                time.sleep(0.01)
+        raise AssertionError("initial prompt frame was not written")
+
+    def _cleanup(key, proc, client, handles, in_r) -> None:
+        session_proc._procs_discard(key, proc)
+        client.close()
+        for h in handles:
+            try:
+                h.close()
+            except OSError:
+                pass
+        try:
+            os.close(in_r)
+        except OSError:
+            pass
+
+    def _send_perm(peer_out, req_id: int) -> None:
+        msg = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "session/request_permission",
+            "params": {
+                "sessionId": "s",
+                "toolCall": {"name": "read_file", "kind": "read"},
+                "options": [{"optionId": "allow_once", "kind": "allow_once"}],
+            },
+        }
+        peer_out.write((json.dumps(msg) + "\n").encode("utf-8"))
+        peer_out.flush()
+
+    # Subcase A: cancel() aborts blocked permission writer holding _frame_lock promptly.
+    a1 = Agent(session_id="sess-r6-1-cancel")
+    in_r1, in_w1, stdin1, stdout1, peer_out1, client1, proc1, key1 = _make_pipe_proc(
+        a1, "acp-r6-1-cancel"
+    )
+    box1: dict[str, Any] = {}
+    try:
+        def _run1() -> None:
+            try:
+                box1["outcome"] = session_proc.prompt(a1, proc1, "perm cancel", timeout=5.0)
+            except BaseException as exc:
+                box1["exc"] = exc
+
+        t1 = threading.Thread(target=_run1, daemon=True)
+        t1.start()
+        _read_initial(in_r1)
+        _fill_pipe(in_w1)
+        _send_perm(peer_out1, 101)
+
+        wait_dl = time.monotonic() + 2.0
+        while not client1._frame_lock.locked():
+            assert time.monotonic() < wait_dl
+            time.sleep(0.01)
+
+        t0 = time.monotonic()
+        session_proc.cancel(a1)
+        t1.join(timeout=2.0)
+        elapsed1 = time.monotonic() - t0
+        assert not t1.is_alive()
+        assert elapsed1 < 1.5, f"cancel while permission held _frame_lock took {elapsed1:.2f}s"
+        assert "exc" not in box1
+        assert box1["outcome"]["stop_reason"] == "cancelled"
+        assert not client1._frame_lock.locked()
+    finally:
+        _cleanup(key1, proc1, client1, (peer_out1, stdin1, stdout1), in_r1)
+
+    # Subcase B: prompt timeout fires on time while permission worker holds _frame_lock.
+    a2 = Agent(session_id="sess-r6-1-timeout")
+    in_r2, in_w2, stdin2, stdout2, peer_out2, client2, proc2, key2 = _make_pipe_proc(
+        a2, "acp-r6-1-timeout"
+    )
+    box2: dict[str, Any] = {}
+    try:
+        t_start2 = time.monotonic()
+
+        def _run2() -> None:
+            try:
+                box2["outcome"] = session_proc.prompt(
+                    a2, proc2, "perm timeout", timeout=0.25, max_timeout=0.25
+                )
+            except BaseException as exc:
+                box2["exc"] = exc
+
+        t2 = threading.Thread(target=_run2, daemon=True)
+        t2.start()
+        _read_initial(in_r2)
+        _fill_pipe(in_w2)
+        _send_perm(peer_out2, 102)
+
+        wait_dl2 = time.monotonic() + 2.0
+        while not client2._frame_lock.locked():
+            assert time.monotonic() < wait_dl2
+            time.sleep(0.01)
+
+        t2.join(timeout=2.5)
+        elapsed2 = time.monotonic() - t_start2
+        assert not t2.is_alive()
+        assert elapsed2 < 2.0, f"timeout while permission held _frame_lock took {elapsed2:.2f}s"
+        assert isinstance(box2.get("exc"), AgyPromptTimeoutError)
+        assert proc2.stale is True
+        # Give woken permission worker a brief moment to unwind and release _frame_lock.
+        unwind_dl = time.monotonic() + 1.0
+        while client2._frame_lock.locked() and time.monotonic() < unwind_dl:
+            time.sleep(0.01)
+        assert not client2._frame_lock.locked()
+    finally:
+        _cleanup(key2, proc2, client2, (peer_out2, stdin2, stdout2), in_r2)
+
+    # Subcase C: permission event during _settle_predecessors() stays within settle_deadline
+    # even while another permission worker already owns _frame_lock on a full pipe.
+    a3 = Agent(session_id="sess-r6-1-settle")
+    in_r3, in_w3, stdin3, stdout3, peer_out3, client3, proc3, key3 = _make_pipe_proc(
+        a3, "acp-r6-1-settle"
+    )
+    try:
+        _fill_pipe(in_w3)
+        blocker = threading.Thread(
+            target=lambda: client3.send_permission_result(
+                201, {"outcome": {"outcome": "cancelled"}}, write_timeout=5.0
+            ),
+            daemon=True,
+        )
+        blocker.start()
+        wait_dl3 = time.monotonic() + 2.0
+        while not client3._frame_lock.locked():
+            assert time.monotonic() < wait_dl3
+            time.sleep(0.01)
+
+        q3: queue.Queue = queue.Queue()
+        proc3.active_prompt = session_proc._ActivePromptState(
+            turn_queue=q3,
+            client=client3,
+            acp_session_id="acp-r6-1-settle",
+            active_prompt_id=2,
+            initial_prompt_id=1,
+            initial_written=True,
+            in_flight_ids={1, 2},
+            prompt_order=[1, 2],
+            steer_records={2: (0, "active steer", 0)},
+        )
+        # Active prompt 2 finishes -> enters _settle_predecessors() waiting on predecessor 1;
+        # a permission event arrives during settling while _frame_lock is held by blocker.
+        q3.put(("done", {"stopReason": "end_turn"}, 2))
+        q3.put(("permission", 202, {"toolCall": {"name": "bash"}}))
+
+        t3 = time.monotonic()
+        out3 = session_proc._drain_turn(a3, proc3, client3, q3, 0.35, max_timeout=0.35)
+        elapsed3 = time.monotonic() - t3
+        assert out3["stop_reason"] == "end_turn"
+        assert proc3.stale is True
+        assert elapsed3 < 1.2, f"settle with blocked permission took {elapsed3:.2f}s"
+    finally:
+        client3.close_stdin()
+        _cleanup(key3, proc3, client3, (peer_out3, stdin3, stdout3), in_r3)
+
+    # Subcase D: _submit_steer() enforces ONE end-to-end deadline across write_serialize_lock + _frame_lock.
+    a4 = Agent(session_id="sess-r6-1-e2e")
+    in_r4, in_w4, stdin4, stdout4, peer_out4, client4, proc4, key4 = _make_pipe_proc(
+        a4, "acp-r6-1-e2e"
+    )
+    try:
+        _fill_pipe(in_w4)
+        q4: queue.Queue = queue.Queue()
+        st4 = session_proc._ActivePromptState(
+            turn_queue=q4,
+            client=client4,
+            acp_session_id="acp-r6-1-e2e",
+            active_prompt_id=1,
+            initial_prompt_id=1,
+            initial_written=True,
+            in_flight_ids={1},
+            prompt_order=[1],
+        )
+        proc4.active_prompt = st4
+        st4.write_serialize_lock.acquire()
+
+        def _release_soon() -> None:
+            time.sleep(0.12)
+            st4.write_serialize_lock.release()
+
+        threading.Thread(target=_release_soon, daemon=True).start()
+        t4 = time.monotonic()
+        status4 = session_proc._submit_steer(a4, "bounded e2e", write_timeout=0.25)
+        elapsed4 = time.monotonic() - t4
+        assert status4 == "not_attempted"
+        assert 0.2 <= elapsed4 < 0.45, f"end-to-end steer budget drifted to {elapsed4:.2f}s"
+    finally:
+        _cleanup(key4, proc4, client4, (peer_out4, stdin4, stdout4), in_r4)
+
+
+def test_r6_2_steer_cannot_overtake_initial_prompt_after_on_allocated() -> None:
+    """R6-2: pausing initial prompt immediately after on_allocated never lets steer() write B before A on the wire."""
+    agent = Agent(session_id="sess-r6-2-order")
+    peer, client, proc, key = _wire_mapped_proc(agent, "acp-r6-2-order")
+    prompt_box: dict[str, Any] = {}
+    entered_initial_write = threading.Event()
+    release_initial_write = threading.Event()
+    wire_frames: list[dict[str, Any]] = []
+    real_write = client._write_message
+
+    def _wrapped_write(message: dict[str, Any], **kwargs: Any) -> bool:
+        if message.get("method") == "session/prompt" and not entered_initial_write.is_set():
+            entered_initial_write.set()
+            assert release_initial_write.wait(timeout=3.0)
+        return real_write(message, **kwargs)
+
+    client._write_message = _wrapped_write  # type: ignore[method-assign]
+    try:
+        def _run_prompt() -> None:
+            try:
+                prompt_box["outcome"] = session_proc.prompt(agent, proc, "prompt A", timeout=5.0)
+            except BaseException as exc:
+                prompt_box["exc"] = exc
+
+        p_thread = threading.Thread(target=_run_prompt, daemon=True)
+        p_thread.start()
+        assert entered_initial_write.wait(timeout=2.0)
+
+        # Initial prompt A has ALREADY run on_allocated (active_prompt_id is set),
+        # but has NOT yet finished writing bytes to stdin (initial_written is False).
+        assert proc.active_prompt is not None
+        assert proc.active_prompt.active_prompt_id is not None
+        assert proc.active_prompt.initial_written is False
+
+        # Concurrent steer() from another thread MUST be refused before writing B!
+        steer_before_a: dict[str, Any] = {}
+
+        def _try_early_steer() -> None:
+            steer_before_a["status"] = session_proc._submit_steer(agent, "steer B too early")
+            steer_before_a["bool"] = session_proc.steer(agent, "steer B2 too early")
+
+        s_early = threading.Thread(target=_try_early_steer, daemon=True)
+        s_early.start()
+        s_early.join(timeout=2.0)
+        assert not s_early.is_alive()
+        assert steer_before_a["status"] == "not_attempted"
+        assert steer_before_a["bool"] is False
+
+        # Release initial prompt A; confirm A lands FIRST on the wire, then steer B lands SECOND.
+        import json
+
+        release_initial_write.set()
+        first_line = peer.queue.get(timeout=2.0)
+        assert first_line is not None
+        first_msg = json.loads(first_line)
+        wire_frames.append(first_msg)
+        assert first_msg["method"] == "session/prompt"
+        assert first_msg["params"]["prompt"][0]["text"] == "prompt A"
+
+        # Wait briefly for prompt() to flip initial_written=True after _write_message returns.
+        wait_dl = time.monotonic() + 2.0
+        while proc.active_prompt is not None and not proc.active_prompt.initial_written:
+            assert time.monotonic() < wait_dl
+            time.sleep(0.005)
+
+        assert session_proc.steer(agent, "steer B after A") is True
+        second_line = peer.queue.get(timeout=2.0)
+        assert second_line is not None
+        second_msg = json.loads(second_line)
+        wire_frames.append(second_msg)
+        assert second_msg["method"] == "session/prompt"
+        assert second_msg["params"]["prompt"][0]["text"] == "steer B after A"
+        assert len(wire_frames) == 2
+
+        peer.send({"jsonrpc": "2.0", "id": first_msg["id"], "result": {"stopReason": "cancelled"}})
+        peer.send({"jsonrpc": "2.0", "id": second_msg["id"], "result": {"stopReason": "end_turn"}})
+        p_thread.join(timeout=2.0)
+        assert not p_thread.is_alive()
+        assert "exc" not in prompt_box
+        assert prompt_box["outcome"]["stop_reason"] == "end_turn"
+    finally:
+        release_initial_write.set()
+        session_proc._procs_discard(key, proc)
+        client.close()
+        peer.close()
+
+
+def test_r6_3_turn_completion_waits_for_active_steer_writer_flush_failure() -> None:
+    """R6-3: a queued 'done' response cannot commit success while an active steer writer is blocked in flush() before raising."""
+    import json
+    import os
+    import queue
+
+    from acp_client import AcpClient, AcpWriteUncertainError
+
+    class _BlockingFlushStdin:
+        def __init__(self) -> None:
+            self.frames: list[dict[str, Any]] = []
+            self.steer_delivered = threading.Event()
+            self.release_flush = threading.Event()
+            self.flush_error: Exception | None = OSError("flush failed after delivery")
+
+        def write(self, data: bytes) -> int:
+            decoded = json.loads(data.decode("utf-8"))
+            self.frames.append(decoded)
+            if len(self.frames) == 2:
+                self.steer_delivered.set()
+            return len(data)
+
+        def flush(self) -> None:
+            if len(self.frames) == 2:
+                self.release_flush.wait(timeout=5.0)
+                if self.flush_error is not None:
+                    raise self.flush_error
+
+        def close(self) -> None:
+            self.release_flush.set()
+
+    # Subcase A: done arrives while steer flush() is blocked -> turn waits, then raises AcpWriteUncertainError.
+    agent = Agent(session_id="sess-r6-3-flush")
+    requeued: list[str] = []
+    agent.steer = lambda text: requeued.append(text)  # type: ignore[attr-defined]
+    stdin = _BlockingFlushStdin()
+    out_r, out_w = os.pipe()
+    stdout = os.fdopen(out_r, "rb", buffering=0)
+    peer_out = os.fdopen(out_w, "wb", buffering=0)
+    client = AcpClient(stdin, stdout)
+    proc = session_proc.Proc(
+        popen=_Live(),
+        client=client,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r6-3-flush",
+        warn_queue=queue.Queue(),
+    )
+    key = session_proc._map_key(agent)
+    session_proc._procs_put(key, proc)
+    prompt_box: dict[str, Any] = {}
+    steer_box: dict[str, Any] = {}
+    try:
+        def _run_prompt() -> None:
+            try:
+                prompt_box["outcome"] = session_proc.prompt(agent, proc, "init task", timeout=3.0)
+            except BaseException as exc:
+                prompt_box["exc"] = exc
+
+        p_thread = threading.Thread(target=_run_prompt, daemon=True)
+        p_thread.start()
+
+        wait_init = time.monotonic() + 2.0
+        while proc.active_prompt is None or not proc.active_prompt.initial_written:
+            assert time.monotonic() < wait_init
+            time.sleep(0.005)
+        init_id = stdin.frames[0]["id"]
+
+        def _run_steer() -> None:
+            steer_box["status"] = session_proc._submit_steer(agent, "steer flush crash")
+
+        s_thread = threading.Thread(target=_run_steer, daemon=True)
+        s_thread.start()
+        assert stdin.steer_delivered.wait(timeout=2.0)
+        steer_id = stdin.frames[1]["id"]
+        assert proc.active_prompt is not None
+        assert proc.active_prompt.active_writers == 1
+
+        # Deliver BOTH prompt responses BEFORE releasing flush()!
+        peer_out.write((json.dumps({"jsonrpc": "2.0", "id": init_id, "result": {"stopReason": "cancelled"}}) + "\n").encode("utf-8"))
+        peer_out.write((json.dumps({"jsonrpc": "2.0", "id": steer_id, "result": {"stopReason": "end_turn"}}) + "\n").encode("utf-8"))
+        peer_out.flush()
+        time.sleep(0.08)
+
+        # Turn MUST still be waiting for the active steer writer (must NOT commit success early!).
+        assert p_thread.is_alive(), "turn committed success before active steer writer finished flush()"
+
+        # Release flush() so it raises OSError -> AcpWriteUncertainError.
+        stdin.release_flush.set()
+        s_thread.join(timeout=2.0)
+        p_thread.join(timeout=2.0)
+        assert not s_thread.is_alive()
+        assert not p_thread.is_alive()
+        assert steer_box.get("status") == "uncertain"
+        assert isinstance(prompt_box.get("exc"), AcpWriteUncertainError)
+        assert "outcome" not in prompt_box
+        assert proc.stale is True
+        assert requeued == []
+        assert getattr(prompt_box["exc"], "pending_steer", None) is None
+    finally:
+        stdin.release_flush.set()
+        session_proc._procs_discard(key, proc)
+        for handle in (peer_out, stdout):
+            try:
+                handle.close()
+            except OSError:
+                pass
+        client.close()
+
+    # Subcase B: active_writers never clears before settle_deadline -> marks stale & raises AcpWriteUncertainError.
+    a2 = Agent(session_id="sess-r6-3-timeout")
+    q2: queue.Queue = queue.Queue()
+    p2 = _turn_proc()
+    st2 = session_proc._ActivePromptState(
+        turn_queue=q2,
+        client=None,
+        acp_session_id="acp-r6-3-timeout",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        active_writers=1,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    p2.active_prompt = st2
+    q2.put(("done", {"stopReason": "end_turn"}, 1))
+    t0 = time.monotonic()
+    with pytest.raises(AcpWriteUncertainError, match="did not finish before turn completion"):
+        session_proc._drain_turn(a2, p2, None, q2, 0.25, max_timeout=0.25)  # type: ignore[arg-type]
+    elapsed = time.monotonic() - t0
+    assert p2.stale is True
+    assert 0.15 <= elapsed < 1.0
+
+
+def test_r6_4_submit_steer_fallback_stream_and_post_alloc_errors_never_replay() -> None:
+    """R6-4: _write_stream None/RuntimeError/TypeError/flush failures and post-allocation unexpected errors classify as 'uncertain' (never 'not_attempted' replay)."""
+    import queue
+
+    from acp_client import AcpClient, AcpWriteUncertainError
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    def _run_stream_case(tag: str, stream: Any) -> None:
+        agent = Agent(session_id=f"sess-r6-4-{tag}")
+        out = _BlockingEmptyStdout()
+        client = AcpClient(stream, out)
+        q: queue.Queue = queue.Queue()
+        client.register_queue(q)
+        proc = session_proc.Proc(
+            popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+            client=client,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+            acp_session_id=f"acp-r6-4-{tag}",
+        )
+        proc.active_prompt = session_proc._ActivePromptState(
+            turn_queue=q,
+            client=client,
+            acp_session_id=f"acp-r6-4-{tag}",
+            active_prompt_id=1,
+            initial_prompt_id=1,
+            initial_written=True,
+            in_flight_ids={1},
+            prompt_order=[1],
+        )
+        key = session_proc._map_key(agent)
+        session_proc._procs_put(key, proc)
+        try:
+            assert session_proc._submit_steer(agent, f"steer {tag}") == "uncertain"
+            assert proc.stale is True
+            assert isinstance(proc.active_prompt.uncertain_error, AcpWriteUncertainError)
+            # Drain sees the uncertain error instead of silently succeeding.
+            q.put(("done", {"stopReason": "end_turn"}, 1))
+            with pytest.raises(AcpWriteUncertainError):
+                session_proc._drain_turn(agent, proc, client, q, 2.0)
+        finally:
+            session_proc._procs_discard(key, proc)
+            out.close()
+            client.close()
+
+    # 1. None returned without consuming data.
+    class _NoneWriter:
+        def write(self, _data: bytes) -> None:
+            return None
+
+    _run_stream_case("none", _NoneWriter())
+
+    # 2. Prefix accepted then RuntimeError.
+    class _PrefixRuntimeWriter:
+        def __init__(self) -> None:
+            self.prefix = bytearray()
+
+        def write(self, data: bytes) -> int:
+            self.prefix.extend(data[:5])
+            raise RuntimeError("runtime failure mid-write")
+
+    _run_stream_case("prefix-runtime", _PrefixRuntimeWriter())
+
+    # 3. Prefix accepted then TypeError.
+    class _PrefixTypeWriter:
+        def __init__(self) -> None:
+            self.prefix = bytearray()
+
+        def write(self, data: bytes) -> int:
+            self.prefix.extend(data[:5])
+            raise TypeError("type failure mid-write")
+
+    _run_stream_case("prefix-type", _PrefixTypeWriter())
+
+    # 4. Full write then flush() raises OSError.
+    class _FlushFailWriter:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            raise OSError("flush boom")
+
+    _run_stream_case("flush-fail", _FlushFailWriter())
+
+    # 5. Custom client raising unexpected RuntimeError AFTER on_allocated -> 'uncertain' (never 'not_attempted').
+    class _PostAllocCrashClient:
+        def send_request(
+            self,
+            _method: str,
+            _params: dict[str, Any],
+            *,
+            pre_write_event: tuple[Any, ...] | None = None,
+            on_allocated: Any = None,
+            cancel_event: Any = None,
+            write_timeout: float | None = None,
+            deadline: float | None = None,
+        ) -> int:
+            del pre_write_event, cancel_event, write_timeout, deadline
+            if on_allocated is not None:
+                on_allocated(2)
+            raise RuntimeError("unexpected post-allocation boom")
+
+        def fail_unclaimed(self, _outcome: str, **_kwargs: Any) -> None:
+            pass
+
+    a5 = Agent(session_id="sess-r6-4-post-alloc")
+    c5 = _PostAllocCrashClient()
+    q5: queue.Queue = queue.Queue()
+    p5 = session_proc.Proc(
+        popen=type("_LivePopen", (), {"poll": lambda self: None, "returncode": None})(),
+        client=c5,  # type: ignore[arg-type]
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r6-4-post-alloc",
+    )
+    p5.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q5,
+        client=c5,
+        acp_session_id="acp-r6-4-post-alloc",
+        active_prompt_id=1,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1},
+        prompt_order=[1],
+    )
+    key5 = session_proc._map_key(a5)
+    session_proc._procs_put(key5, p5)
+    try:
+        assert session_proc._submit_steer(a5, "post alloc crash") == "uncertain"
+        assert p5.stale is True
+        assert isinstance(p5.active_prompt.uncertain_error, AcpWriteUncertainError)
+        assert p5.active_prompt.active_writers == 0
+    finally:
+        session_proc._procs_discard(key5, p5)
+
+
+def test_r7_1_fallback_stalled_permission_flush_during_predecessor_settling() -> None:
+    """R7-1: a permission arriving during _settle_predecessors() on a fallback stream whose flush() blocks indefinitely exits within settle_deadline and marks proc.stale."""
+    import queue
+
+    from acp_client import AcpClient
+
+    class _BlockingEmptyStdout:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+
+        def read(self, _n: int = 4096) -> bytes:
+            self.closed.wait(timeout=5.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+
+    class _StalledPermFlushStream:
+        def __init__(self) -> None:
+            self.write_calls = 0
+            self.flush_entered = threading.Event()
+            self.release_flush = threading.Event()
+
+        def write(self, data: bytes) -> int:
+            self.write_calls += 1
+            return len(data)
+
+        def flush(self) -> None:
+            self.flush_entered.set()
+            self.release_flush.wait(timeout=30.0)
+
+        def close(self) -> None:
+            pass
+
+    # Subcase A: predecessor settles after stalled permission times out -> drain finishes cleanly
+    # within bounded settle budget (no hang, no false steer error) and marks proc.stale = True.
+    agent_a = Agent(session_id="sess-r7-1-settle-perm-a")
+    stream_a = _StalledPermFlushStream()
+    out_a = _BlockingEmptyStdout()
+    client_a = AcpClient(stream_a, out_a)
+    q_a: queue.Queue = queue.Queue()
+    proc_a = session_proc.Proc(
+        popen=_Live(),
+        client=client_a,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r7-1-settle-perm-a",
+        warn_queue=queue.Queue(),
+    )
+    proc_a.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q_a,
+        client=client_a,
+        acp_session_id="acp-r7-1-settle-perm-a",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+    )
+    # Active steer prompt (id=2) finishes while predecessor (id=1) is still in flight;
+    # during _settle_predecessors(), a permission arrives on the stalled fallback stream,
+    # followed by predecessor id=1 completing.
+    q_a.put(("done", {"stopReason": "end_turn"}, 2))
+    q_a.put(("permission", 901, {"toolCall": {"name": "read_file"}, "options": []}))
+    q_a.put(("done", {"stopReason": "cancelled"}, 1))
+    try:
+        t0 = time.monotonic()
+        outcome_a = session_proc._drain_turn(
+            agent_a, proc_a, client_a, q_a, 0.35, max_timeout=0.35
+        )
+        elapsed_a = time.monotonic() - t0
+        assert elapsed_a < 1.0, f"settle with stalled permission flush took {elapsed_a:.2f}s"
+        assert stream_a.flush_entered.is_set()
+        assert outcome_a["stop_reason"] == "end_turn"
+        assert proc_a.stale is True
+        assert client_a.transport_retired is True
+        assert not client_a._frame_lock.locked()
+        assert not client_a._write_lock.locked()
+
+        out_a.close()
+        t_close = time.monotonic()
+        client_a.close()
+        assert time.monotonic() - t_close < 0.5
+    finally:
+        stream_a.release_flush.set()
+        out_a.close()
+        client_a.close()
+
+    # Subcase B: predecessor never completes after stalled permission -> exits at settle_deadline,
+    # marks proc.stale = True, and retires transport cleanly.
+    agent_b = Agent(session_id="sess-r7-1-settle-perm-b")
+    stream_b = _StalledPermFlushStream()
+    out_b = _BlockingEmptyStdout()
+    client_b = AcpClient(stream_b, out_b)
+    q_b: queue.Queue = queue.Queue()
+    proc_b = session_proc.Proc(
+        popen=_Live(),
+        client=client_b,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        acp_session_id="acp-r7-1-settle-perm-b",
+        warn_queue=queue.Queue(),
+    )
+    proc_b.active_prompt = session_proc._ActivePromptState(
+        turn_queue=q_b,
+        client=client_b,
+        acp_session_id="acp-r7-1-settle-perm-b",
+        active_prompt_id=2,
+        initial_prompt_id=1,
+        initial_written=True,
+        in_flight_ids={1, 2},
+        prompt_order=[1, 2],
+    )
+    q_b.put(("done", {"stopReason": "end_turn"}, 2))
+    q_b.put(("permission", 902, {"toolCall": {"name": "read_file"}, "options": []}))
+    try:
+        t0 = time.monotonic()
+        outcome_b = session_proc._drain_turn(
+            agent_b, proc_b, client_b, q_b, 0.30, max_timeout=0.30
+        )
+        elapsed_b = time.monotonic() - t0
+        assert 0.20 <= elapsed_b < 1.0, f"settle deadline exit took {elapsed_b:.2f}s"
+        assert stream_b.flush_entered.is_set()
+        assert outcome_b["stop_reason"] == "end_turn"
+        assert proc_b.stale is True
+        assert client_b.transport_retired is True
+
+        out_b.close()
+        t_close = time.monotonic()
+        client_b.close()
+        assert time.monotonic() - t_close < 0.5
+    finally:
+        stream_b.release_flush.set()
+        out_b.close()
+        client_b.close()
+
+
+
+
+
+
+

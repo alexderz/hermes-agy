@@ -1153,3 +1153,224 @@ def test_run_turn_passes_configured_sub_10s_idle_and_max_timeout(monkeypatch) ->
     assert session_proc._activity_bounds(
         captured[0][0], max_timeout=captured[0][1], allow_short_shortcut=captured[0][2]
     ) == (5.0, 600.0)
+
+
+def test_native_steer_returns_true_without_requeue_and_falls_back_on_refusal(monkeypatch) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    steered: list[tuple[object, str]] = []
+    accept = {"ok": True}
+
+    def fake_steer(agent, text):
+        steered.append((agent, text))
+        return accept["ok"]
+
+    def fake_prompt(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=2)
+        return {"final_response": "steered reply", "stop_reason": "end_turn", "interrupted": False}
+
+    _passthrough(monkeypatch, prompt=fake_prompt)
+    monkeypatch.setattr(runtime, "steer_proc", fake_steer)
+    agent = Agent()
+    box: dict = {}
+
+    worker = threading.Thread(
+        target=lambda: box.setdefault("result", runtime.run_turn(agent, user_message="hi", messages=[])),
+        daemon=True,
+    )
+    worker.start()
+    assert started.wait(timeout=2)
+
+    hooks = agent._delegated_interrupt_hooks
+    assert hooks is not None
+    assert hooks.request_steer("live steer") is True
+    assert steered == [(agent, "live steer")]
+    assert runtime.requeued_steers == []
+
+    accept["ok"] = False
+    assert hooks.request_steer("fallback steer") is False
+    assert steered == [(agent, "live steer"), (agent, "fallback steer")]
+    assert runtime.requeued_steers == ["fallback steer"]
+
+    release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert box["result"]["final_response"] == "steered reply"
+
+
+def test_run_turn_forwards_scrubbed_pending_steer(monkeypatch) -> None:
+    secret = "pending-steer-secret-99"
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def do_prompt(*_args, **_kwargs):
+        return {
+            "final_response": "done",
+            "stop_reason": "end_turn",
+            "interrupted": False,
+            "pending_steer": f"carry over {secret}",
+        }
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=do_prompt)
+    result = runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert result["pending_steer"] == "carry over <REDACTED>"
+    assert secret not in result["pending_steer"]
+
+
+def test_run_turn_failure_forwards_scrubbed_pending_steer(monkeypatch) -> None:
+    secret = "failed-steer-secret-88"
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def do_prompt(*_args, **_kwargs):
+        exc = AgyPromptTimeoutError(idle_timeout=5.0, hard_timeout=20.0)
+        setattr(exc, "pending_steer", f"survive failure {secret}")
+        raise exc
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=do_prompt)
+    result = runtime.run_turn(Agent(), user_message="hi", messages=[])
+    assert result["error"] == "agy_prompt_timeout"
+    assert result["pending_steer"] == "survive failure <REDACTED>"
+    assert secret not in result["pending_steer"]
+
+
+def test_run_turn_merges_scrubbed_leading_steers_into_string_and_content_list_user_rows(
+    monkeypatch,
+) -> None:
+    secret = "leading-steer-secret-77"
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def do_prompt(*_args, **_kwargs):
+        return {
+            "final_response": "Steered answer",
+            "projected_messages": [{"role": "assistant", "content": "Steered answer"}],
+            "leading_steers": (f"Early tweak {secret}", "Second tweak"),
+            "stop_reason": "end_turn",
+            "interrupted": False,
+        }
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=do_prompt)
+
+    # 1. Plain string user prompt content.
+    msgs_str = [{"role": "user", "content": "Original question"}]
+    res_str = runtime.run_turn(Agent(), user_message="Original question", messages=msgs_str)
+    assert [m["role"] for m in res_str["messages"]] == ["user", "assistant"]
+    assert res_str["messages"][0]["content"] == (
+        "Original question\n\nEarly tweak <REDACTED>\n\nSecond tweak"
+    )
+    assert secret not in str(res_str["messages"])
+
+    # 2. OpenAI content-part list user prompt content.
+    msgs_parts = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "text", "text": "Describe this"},
+            ],
+        }
+    ]
+    res_parts = runtime.run_turn(Agent(), user_message="Describe this", messages=msgs_parts)
+    assert [m["role"] for m in res_parts["messages"]] == ["user", "assistant"]
+    assert res_parts["messages"][0]["content"] == [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        {"type": "text", "text": "Describe this"},
+        {"type": "text", "text": "Early tweak <REDACTED>\n\nSecond tweak"},
+    ]
+    assert secret not in str(res_parts["messages"])
+
+
+def test_run_turn_failure_merges_scrubbed_leading_steers_with_partial_rows(monkeypatch) -> None:
+    secret = "fail-leading-secret-44"
+
+    def ensure(*_args, **_kwargs):
+        return _Ensured(attachment={"forwarded_secrets": [secret]})
+
+    def fail_prompt(*_args, **_kwargs):
+        exc = AgyPromptTimeoutError(idle_timeout=5.0, hard_timeout=20.0)
+        exc.partial_messages = [{"role": "assistant", "content": "Partial output"}]
+        exc.leading_steers = (f"Early steer {secret}",)
+        raise exc
+
+    _passthrough(monkeypatch, ensure=ensure, prompt=fail_prompt)
+    original_msgs = [{"role": "user", "content": "Start task"}]
+    res = runtime.run_turn(Agent(), user_message="Start task", messages=original_msgs)
+    assert res["error"] == "agy_prompt_timeout"
+    assert [m["role"] for m in res["messages"]] == ["user", "assistant"]
+    assert res["messages"][0]["content"] == "Start task\n\nEarly steer <REDACTED>"
+    assert res["messages"][1]["content"] == "Partial output"
+    assert secret not in str(res["messages"])
+    # Failure path must not mutate the caller's original user dict in place.
+    assert original_msgs[0]["content"] == "Start task"
+
+
+def test_runtime_imports_no_threading() -> None:
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "runtime.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "threading"
+        elif isinstance(node, ast.ImportFrom):
+            assert node.module != "threading"
+
+
+def test_r4_4_runtime_maps_uncertain_write_as_non_retryable_and_does_not_requeue(
+    monkeypatch,
+) -> None:
+    from acp_client import AcpWriteUncertainError
+
+    cleared: list[Any] = []
+    monkeypatch.setattr(runtime, "clear_binding", lambda agent: cleared.append(agent) or True)
+
+    def fail_prompt(*_args, **_kwargs):
+        raise AcpWriteUncertainError("partial write to agy stdin; delivery uncertain")
+
+    _passthrough(monkeypatch, prompt=fail_prompt)
+    agent = Agent()
+    res = runtime.run_turn(agent, user_message="hi", messages=[{"role": "user", "content": "hi"}])
+    assert res["error"] == "agy_write_uncertain"
+    assert res["failure_reason"] == "host_error"
+    assert res["failure_retryable"] is False
+    assert cleared == [agent]
+    assert "pending_steer" not in res
+
+    # If request_steer hits AcpWriteUncertainError, it returns True without requeuing.
+    started = threading.Event()
+    release = threading.Event()
+
+    def raising_steer(_agent, _text):
+        raise AcpWriteUncertainError("partial write")
+
+    def blocking_prompt(*_args, **_kwargs):
+        started.set()
+        assert release.wait(timeout=2.0)
+        return {"final_response": "ok", "stop_reason": "end_turn", "interrupted": False}
+
+    _passthrough(monkeypatch, prompt=blocking_prompt)
+    monkeypatch.setattr(runtime, "steer_proc", raising_steer)
+    agent2 = Agent()
+    runtime.requeued_steers.clear()
+    box: dict[str, Any] = {}
+    t = threading.Thread(
+        target=lambda: box.setdefault("res", runtime.run_turn(agent2, user_message="hi", messages=[])),
+        daemon=True,
+    )
+    t.start()
+    assert started.wait(timeout=2.0)
+    hooks = agent2._delegated_interrupt_hooks
+    assert hooks is not None
+    assert hooks.request_steer("do not double execute") is True
+    assert runtime.requeued_steers == []
+    release.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+

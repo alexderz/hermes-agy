@@ -42,7 +42,7 @@ Operators need a third-party plugin, `hermes-agy`, that coexists with `antigravi
 - Passing `--dangerously-skip-permissions`. Bypass is not a CLI flag, and it does not run before the command hardline floor.
 - A `state.db` schema migration. Upstream `NousResearch/hermes-agent` and Nous Plugin Catalog pull requests (both Later).
 - New rate limits, token budgets, or approval gates beyond the caller-kind boundary, the local-surface check, and the permission bridge confirmed above.
-- A `session/steer` RPC. Trial 1 returned `-32601`. Steer stays on Hermes's existing requeue path (`request_steer`).
+- A `session/steer` RPC. Trial 1 returned `-32601`. Mid-turn steering instead sends a concurrent `session/prompt` request on the active `sessionId`, falling back to Hermes's requeue path when no prompt is steerable.
 - An agy CLI flag to stretch the MCP preload deadline. None was verified.
 - Returning folders from `projects.db` projects that do not own `cwd`, or any ancestor of `cwd`.
 - A per-tool `rule_key` such as `hermes-agy:<tool_name>`. Allowlists bind to `rule_key=""`.
@@ -210,7 +210,7 @@ Resolved by Trial (`docs/poc/poc.md`) and locked in `docs/lld.md` and `docs/cont
 - `mcpServers` is a list. Env entries are `{name, value}` with no `type`. Bridge env is absent from Antigravity's shell.
 - Workspace uses both `--add-dir` and `additionalDirectories`, limited to the owning project's safe siblings.
 - `session/resume` kept the conversation across a new process and a fresh `mcpServers` list. `session/load` is the fallback.
-- There is no `session/steer` (`-32601`).
+- There is no `session/steer` (`-32601`); mid-turn steering uses a concurrent `session/prompt` on the active `sessionId`.
 - Auth fail-closes to `oauth-personal`. `oneshot` is refused, including probe errors, an empty session id, and `HERMES_SINGLE_QUERY_SESSION`. Unattended and non-local surfaces are refused too.
 - Cold MCP preload can hit `context deadline exceeded` at about 11.5s. The session still opens. The plugin logs a warning and does not add a deadline flag.
 

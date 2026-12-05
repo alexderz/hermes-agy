@@ -15,6 +15,7 @@ sends ``SIGTERM``, waits, then ``SIGKILL``.
 from __future__ import annotations
 
 import atexit
+import inspect
 import json
 import logging
 import os
@@ -23,9 +24,10 @@ import shutil
 import signal
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Sequence
 
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.transports.delegated_mcp_uds import unregister_child
@@ -33,9 +35,19 @@ from hermes_constants import get_hermes_home
 from tools.thread_context import propagate_context_to_thread
 
 try:
-    from .acp_client import AcpClient, AcpRpcError
+    from .acp_client import (
+        AcpClient,
+        AcpRpcError,
+        AcpWriteUncertainError,
+        _acquire_lock_bounded,
+    )
 except ImportError:
-    from acp_client import AcpClient, AcpRpcError
+    from acp_client import (
+        AcpClient,
+        AcpRpcError,
+        AcpWriteUncertainError,
+        _acquire_lock_bounded,
+    )
 
 try:
     from .approval_policy import decide, resolve_agent_approval_callback
@@ -139,9 +151,9 @@ except ImportError:
     )
 
 try:
-    from .turn_accounting import redact_projected_messages
+    from .turn_accounting import redact_projected_messages, scrub_exact_text
 except ImportError:
-    from turn_accounting import redact_projected_messages
+    from turn_accounting import redact_projected_messages, scrub_exact_text
 
 __all__ = [
     "EnsureResult",
@@ -157,6 +169,7 @@ __all__ = [
     "has_live",
     "persist_binding",
     "prompt",
+    "steer",
 ]
 
 logger = logging.getLogger(__name__)
@@ -165,6 +178,8 @@ _BINDING_KEY = "hermes_agy_acp"
 _BINDING_IDENTITY_KEYS = ("session_id", "cwd", "dirs_fingerprint", "prompt_fingerprint", "mcp_fingerprint")
 _RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
 _RPC_REJECT = frozenset({-32601, -32602})
+_ADMISSION_REJECTION_CODES = frozenset({-32600, -32601, -32602})
+_PREDECESSOR_SETTLE_MAX = 5.0
 
 INITIALIZE_TIMEOUT = 45.0
 SESSION_NEW_TIMEOUT = 45.0
@@ -176,9 +191,21 @@ PROMPT_MAX_TIMEOUT = 1800.0
 _DEFAULT_PROMPT_TIMEOUT = PROMPT_TIMEOUT
 _DEFAULT_PROMPT_MAX_TIMEOUT = PROMPT_MAX_TIMEOUT
 _MAX_QUEUE_WAIT = 60.0
+_STEER_POLL_WAIT = 0.25
+_STEER_WRITE_TIMEOUT = 10.0
+_INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
+_CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.7"
+_CLIENT_VERSION = "0.2.8"
+_USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("inputTokens", ("inputTokens", "input_tokens")),
+    ("outputTokens", ("outputTokens", "output_tokens")),
+    ("cachedReadTokens", ("cachedReadTokens", "cached_read_tokens", "cache_read_tokens")),
+    ("cachedWriteTokens", ("cachedWriteTokens", "cached_write_tokens", "cache_write_tokens")),
+    ("thoughtTokens", ("thoughtTokens", "thought_tokens", "reasoning_tokens")),
+    ("totalTokens", ("totalTokens", "total_tokens")),
+)
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
@@ -202,6 +229,89 @@ class TransportSignal(Exception):
 
 class _StartupCancelled(Exception):
     """``cancel`` won during initialize, resume, load, new, or set_model."""
+
+
+class _EarlyCancelled(Exception):
+    """``cancel`` won before the initial ``session/prompt`` bytes were written."""
+
+
+class _SteerRefusedBeforeWrite(Exception):
+    """Turn closed, cancelled, or became uncertain before steer bytes were written."""
+
+
+@dataclass
+class _ActivePromptState:
+    """Thread-safe state for one in-flight ``session/prompt`` turn that can be steered.
+
+    Lock hierarchy (strictly acyclic):
+    - ``_GUARD`` is a leaf lock (never acquires ``state.lock`` or ``AcpClient`` locks).
+    - ``state.lock`` is a leaf lock (never acquires ``_GUARD``, ``write_serialize_lock``,
+      or any ``AcpClient`` lock, and never performs I/O). ``writers_done`` shares
+      ``state.lock``.
+    - ``write_serialize_lock`` serializes the initial prompt write and concurrent
+      steer submissions without ever blocking ``cancel()``, ``_drain_turn()``
+      timeouts, or ``AcpClient._read_loop``.
+    - ``cancel_event`` may be set under ``_GUARD`` without acquiring ``lock``.
+    """
+
+    turn_queue: queue.Queue
+    client: Any
+    acp_session_id: str
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    write_serialize_lock: threading.Lock = field(default_factory=threading.Lock)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    entry_cancel_epoch: int = 0
+    active_prompt_id: Any = None
+    initial_prompt_id: Any = None
+    initial_written: bool = False
+    active_writers: int = 0
+    writers_done: threading.Condition = field(init=False, repr=False)
+    in_flight_ids: set[Any] = field(default_factory=set)
+    prompt_order: list[Any] = field(default_factory=list)
+    prompt_submit_index: dict[Any, int] = field(default_factory=dict)
+    next_prompt_index: int = 0
+    next_steer_seq: int = 0
+    activity_epoch: int = 0
+    steer_records: dict[Any, tuple[int, str, int]] = field(default_factory=dict)
+    pending_steer_projections: list[tuple[Any, str]] = field(default_factory=list)
+    completed_results: list[tuple[int, Any, dict[str, Any]]] = field(default_factory=list)
+    uncertain_error: BaseException | None = None
+    closing: bool = False
+    cancelled: bool = False
+
+    def __post_init__(self) -> None:
+        self.writers_done = threading.Condition(self.lock)
+        if self.prompt_order and not self.prompt_submit_index:
+            for idx, pid in enumerate(self.prompt_order):
+                self.prompt_submit_index[pid] = idx
+            if self.next_prompt_index < len(self.prompt_order):
+                self.next_prompt_index = len(self.prompt_order)
+        if self.steer_records:
+            max_seq = max(rec[0] for rec in self.steer_records.values())
+            if self.next_steer_seq <= max_seq:
+                self.next_steer_seq = max_seq + 1
+
+    def notify_writers_done(self) -> None:
+        """Notify ``writers_done`` waiters; caller normally holds ``self.lock``."""
+        try:
+            self.writers_done.notify_all()
+        except RuntimeError:
+            with self.writers_done:
+                self.writers_done.notify_all()
+
+
+@dataclass
+class _ErrorDisposition:
+    """Result of classifying one turn-queue ``("error", exc, msg_id)`` event."""
+
+    stale: bool = False
+    definitive_steer_rejection: bool = False
+    superseded: bool = False
+    keep_draining: bool = False
+    resumed_id: Any = None
+    terminal_result: dict[str, Any] | None = None
+    needs_settle: bool = False
+    submit_idx: int | None = None
 
 
 @dataclass(eq=False)
@@ -247,6 +357,8 @@ class Proc:
     retire_on_idle: bool = False
     reaped: bool = False
     reap_done: threading.Event = field(default_factory=threading.Event)
+    active_prompt: _ActivePromptState | None = None
+    cancel_epoch: int = 0
 
 
 @dataclass
@@ -693,18 +805,170 @@ def prompt(
         acp_session_id = proc.acp_session_id
         if client is None or not acp_session_id:
             raise AgyExitedError(_exit_code(proc))
-        if proc.warn_queue is not None:
-            _pull_warnings(proc, proc.warn_queue)
         turn_queue: queue.Queue = queue.Queue()
-        client.register_queue(turn_queue)
+        state = _ActivePromptState(
+            turn_queue=turn_queue,
+            client=client,
+            acp_session_id=acp_session_id,
+        )
+        with _GUARD:
+            state.entry_cancel_epoch = proc.cancel_epoch
+            if proc.startup_cancelled:
+                state.cancel_event.set()
+                state.cancelled = True
+            proc.active_prompt = state
         try:
-            client.send_request(
-                "session/prompt",
-                {
+            if proc.warn_queue is not None:
+                _pull_warnings(proc, proc.warn_queue)
+            set_cancel = getattr(client, "set_turn_cancel_event", None)
+            if callable(set_cancel):
+                set_cancel(state.cancel_event)
+            client.register_queue(turn_queue)
+            cancelled_early = False
+            with state.lock:
+                if state.cancelled or state.closing or state.cancel_event.is_set():
+                    state.closing = True
+                    cancelled_early = True
+            if not cancelled_early:
+                initial_params = {
                     "sessionId": acp_session_id,
                     "prompt": _prompt_blocks(prompt_text),
-                },
-            )
+                }
+                initial_write_timeout = min(float(timeout), _INITIAL_PROMPT_WRITE_TIMEOUT)
+                initial_deadline = time.monotonic() + max(initial_write_timeout, 0.0)
+                if not _acquire_lock_bounded(
+                    state.write_serialize_lock,
+                    deadline=initial_deadline,
+                    cancel_event=state.cancel_event,
+                ):
+                    with state.lock:
+                        if state.cancelled or state.closing or state.cancel_event.is_set():
+                            state.closing = True
+                            cancelled_early = True
+                    if not cancelled_early:
+                        raise ConnectionError("failed to write request")
+                else:
+                    try:
+                        with state.lock:
+                            if state.cancelled or state.closing or state.cancel_event.is_set():
+                                state.closing = True
+                                cancelled_early = True
+                        if not cancelled_early and _client_supports_on_allocated(client):
+                            allocated_initial: list[Any] = []
+
+                            def _register_initial(initial_id: Any) -> None:
+                                with state.lock:
+                                    if (
+                                        state.cancelled
+                                        or state.closing
+                                        or state.cancel_event.is_set()
+                                    ):
+                                        state.closing = True
+                                        raise _EarlyCancelled()
+                                    state.initial_prompt_id = initial_id
+                                    state.active_prompt_id = initial_id
+                                    if initial_id is not None:
+                                        state.in_flight_ids.add(initial_id)
+                                        state.prompt_order = [initial_id]
+                                        state.prompt_submit_index[initial_id] = (
+                                            state.next_prompt_index
+                                        )
+                                        state.next_prompt_index += 1
+                                allocated_initial.append(initial_id)
+
+                            try:
+                                _send_prompt_request(
+                                    client,
+                                    initial_params,
+                                    on_allocated=_register_initial,
+                                    cancel_event=state.cancel_event,
+                                    write_timeout=max(0.0, initial_deadline - time.monotonic()),
+                                    deadline=initial_deadline,
+                                )
+                            except _EarlyCancelled:
+                                cancelled_early = True
+                            except AcpWriteUncertainError as exc:
+                                with state.lock:
+                                    if state.uncertain_error is None:
+                                        state.uncertain_error = exc
+                                    state.closing = True
+                                proc.stale = True
+                                raise
+                            except (ConnectionError, EOFError):
+                                with state.lock:
+                                    if allocated_initial:
+                                        failed_init = allocated_initial[0]
+                                        state.in_flight_ids.discard(failed_init)
+                                        if failed_init in state.prompt_order:
+                                            state.prompt_order.remove(failed_init)
+                                        state.prompt_submit_index.pop(failed_init, None)
+                                        if state.initial_prompt_id == failed_init:
+                                            state.initial_prompt_id = None
+                                        if state.active_prompt_id == failed_init:
+                                            state.active_prompt_id = None
+                                    if state.cancelled or state.cancel_event.is_set():
+                                        state.closing = True
+                                        cancelled_early = True
+                                if not cancelled_early:
+                                    raise
+                            else:
+                                with state.lock:
+                                    state.initial_written = True
+                        elif not cancelled_early:
+                            try:
+                                initial_id, _boundary = _send_prompt_request(
+                                    client,
+                                    initial_params,
+                                    cancel_event=state.cancel_event,
+                                    write_timeout=max(0.0, initial_deadline - time.monotonic()),
+                                    deadline=initial_deadline,
+                                )
+                            except AcpWriteUncertainError as exc:
+                                with state.lock:
+                                    if state.uncertain_error is None:
+                                        state.uncertain_error = exc
+                                    state.closing = True
+                                proc.stale = True
+                                raise
+                            except (ConnectionError, EOFError):
+                                with state.lock:
+                                    if state.cancelled or state.cancel_event.is_set():
+                                        state.closing = True
+                                        cancelled_early = True
+                                if not cancelled_early:
+                                    raise
+                            else:
+                                with state.lock:
+                                    state.initial_prompt_id = initial_id
+                                    state.active_prompt_id = initial_id
+                                    if initial_id is not None:
+                                        state.in_flight_ids.add(initial_id)
+                                        state.prompt_order = [initial_id]
+                                        state.prompt_submit_index[initial_id] = (
+                                            state.next_prompt_index
+                                        )
+                                        state.next_prompt_index += 1
+                                    state.initial_written = True
+                    finally:
+                        state.write_serialize_lock.release()
+            if cancelled_early:
+                outcome: dict[str, Any] = {
+                    "final_response": "",
+                    "projected_messages": [],
+                    "tool_iterations": 0,
+                    "stop_reason": "cancelled",
+                    "usage": None,
+                    "context_used": None,
+                    "context_window": None,
+                    "session_title": None,
+                    "available_commands": [],
+                    "leading_steers": (),
+                    "interrupted": True,
+                }
+                leftover = _drain_leftover_steer_text(agent)
+                if leftover:
+                    outcome["pending_steer"] = leftover
+                return outcome
             return _drain_turn(
                 agent,
                 proc,
@@ -726,10 +990,453 @@ def prompt(
                     logger.debug("reap after prompt exit failed", exc_info=True)
             raise
         finally:
+            with state.lock:
+                state.closing = True
+                stale_ids = tuple(state.in_flight_ids)
+                state.in_flight_ids.clear()
+                state.prompt_order.clear()
+                state.prompt_submit_index.clear()
+                state.steer_records.clear()
+                state.pending_steer_projections.clear()
+                state.completed_results.clear()
+                state.notify_writers_done()
+            with _GUARD:
+                if proc.active_prompt is state:
+                    proc.active_prompt = None
+            set_cancel = getattr(client, "set_turn_cancel_event", None)
+            if callable(set_cancel):
+                try:
+                    set_cancel(None)
+                except Exception:
+                    logger.debug("clearing turn cancel event failed", exc_info=True)
+            discard = getattr(client, "discard_turn_ids", None)
+            if stale_ids and callable(discard):
+                try:
+                    discard(stale_ids)
+                except Exception:
+                    logger.debug("discarding stale turn ids failed", exc_info=True)
             try:
                 client.register_queue(proc.warn_queue)
             except Exception:
                 logger.debug("restoring the warning queue failed", exc_info=True)
+
+
+_ORIG_ACP_SEND_REQUEST = AcpClient.send_request
+_ORIG_ACP_NOTIFY = AcpClient.notify
+_ORIG_ACP_FAIL_UNCLAIMED = AcpClient.fail_unclaimed
+_ORIG_ACP_SEND_PERMISSION_RESULT = AcpClient.send_permission_result
+
+
+def _client_supports_on_allocated(client: Any) -> bool:
+    send = getattr(client, "send_request", None)
+    if not callable(send):
+        return False
+    if isinstance(client, AcpClient) and getattr(send, "__func__", None) is _ORIG_ACP_SEND_REQUEST:
+        return True
+    try:
+        return "on_allocated" in inspect.signature(send).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _send_prompt_request(
+    client: Any,
+    params: dict[str, Any],
+    *,
+    pre_write_event: tuple[Any, ...] | None = None,
+    on_allocated: Any = None,
+    cancel_event: threading.Event | None = None,
+    write_timeout: float | None = None,
+    deadline: float | None = None,
+) -> tuple[Any, bool]:
+    """Send ``session/prompt`` passing only kwargs supported by ``client.send_request``."""
+    send = client.send_request
+    if isinstance(client, AcpClient) and getattr(send, "__func__", None) is _ORIG_ACP_SEND_REQUEST:
+        msg_id = send(
+            "session/prompt",
+            params,
+            pre_write_event=pre_write_event,
+            on_allocated=on_allocated,
+            cancel_event=cancel_event,
+            write_timeout=write_timeout,
+            deadline=deadline,
+        )
+        return msg_id, pre_write_event is not None
+    try:
+        sig_params = inspect.signature(send).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        sig_params = {}
+        has_var_kw = False
+    kwargs: dict[str, Any] = {}
+    boundary_enqueued = False
+    if pre_write_event is not None and ("pre_write_event" in sig_params or has_var_kw):
+        kwargs["pre_write_event"] = pre_write_event
+        boundary_enqueued = True
+    if on_allocated is not None and "on_allocated" in sig_params:
+        kwargs["on_allocated"] = on_allocated
+    if cancel_event is not None and ("cancel_event" in sig_params or has_var_kw):
+        kwargs["cancel_event"] = cancel_event
+    if deadline is not None and ("deadline" in sig_params or has_var_kw):
+        kwargs["deadline"] = deadline
+    if write_timeout is not None and ("write_timeout" in sig_params or has_var_kw):
+        kwargs["write_timeout"] = write_timeout
+    elif (
+        deadline is not None
+        and "deadline" not in sig_params
+        and ("write_timeout" in sig_params or has_var_kw)
+    ):
+        kwargs["write_timeout"] = max(0.0, deadline - time.monotonic())
+    return send("session/prompt", params, **kwargs), boundary_enqueued
+
+
+def _send_permission_result_bounded(
+    client: Any,
+    req_id: Any,
+    result: dict[str, Any],
+    *,
+    write_timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+    deadline: float | None = None,
+) -> bool:
+    send = client.send_permission_result
+    if (
+        isinstance(client, AcpClient)
+        and getattr(send, "__func__", None) is _ORIG_ACP_SEND_PERMISSION_RESULT
+    ):
+        return send(
+            req_id,
+            result,
+            write_timeout=write_timeout,
+            cancel_event=cancel_event,
+            deadline=deadline,
+        )
+    try:
+        sig_params = inspect.signature(send).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        sig_params = {}
+        has_var_kw = False
+    kwargs: dict[str, Any] = {}
+    if cancel_event is not None and ("cancel_event" in sig_params or has_var_kw):
+        kwargs["cancel_event"] = cancel_event
+    if deadline is not None and ("deadline" in sig_params or has_var_kw):
+        kwargs["deadline"] = deadline
+    if write_timeout is not None and ("write_timeout" in sig_params or has_var_kw):
+        kwargs["write_timeout"] = write_timeout
+    elif (
+        deadline is not None
+        and "deadline" not in sig_params
+        and ("write_timeout" in sig_params or has_var_kw)
+    ):
+        kwargs["write_timeout"] = max(0.0, deadline - time.monotonic())
+    return bool(send(req_id, result, **kwargs))
+
+
+def _notify_with_timeout(
+    client: Any,
+    method: str,
+    params: dict[str, Any],
+    *,
+    write_timeout: float,
+) -> None:
+    notify = client.notify
+    if isinstance(client, AcpClient) and getattr(notify, "__func__", None) is _ORIG_ACP_NOTIFY:
+        notify(method, params, write_timeout=write_timeout)
+        return
+    try:
+        sig_params = inspect.signature(notify).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        sig_params = {}
+        has_var_kw = False
+    if "write_timeout" in sig_params or has_var_kw:
+        notify(method, params, write_timeout=write_timeout)
+    else:
+        notify(method, params)
+
+
+def _fail_unclaimed_with_timeout(
+    client: Any,
+    outcome: str,
+    *,
+    write_timeout: float,
+) -> None:
+    fail_fn = client.fail_unclaimed
+    if isinstance(client, AcpClient) and getattr(fail_fn, "__func__", None) is _ORIG_ACP_FAIL_UNCLAIMED:
+        fail_fn(outcome, write_timeout=write_timeout)
+        return
+    try:
+        sig_params = inspect.signature(fail_fn).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig_params.values()
+        )
+    except (TypeError, ValueError):
+        sig_params = {}
+        has_var_kw = False
+    if "write_timeout" in sig_params or has_var_kw:
+        fail_fn(outcome, write_timeout=write_timeout)
+    else:
+        fail_fn(outcome)
+
+
+def _submit_steer(
+    agent: Any,
+    text: str,
+    *,
+    write_timeout: float = _STEER_WRITE_TIMEOUT,
+) -> str:
+    """Attempt one mid-turn steer and classify outcome as ``sent``, ``not_attempted``, or ``uncertain``.
+
+    - ``"sent"``: concurrent ``session/prompt`` was written and turn ownership moved.
+    - ``"not_attempted"``: refused before any bytes were written (no active prompt,
+      closing/cancelled, blank text, or pre-write ``ConnectionError``/``EOFError``).
+    - ``"uncertain"``: transport write failed after bytes may already have reached
+      ``agy`` (``AcpWriteUncertainError``); child is marked stale, turn is closed
+      with ``uncertain_error`` retained and an ``("eof", exc)`` event, and callers
+      must NOT auto-replay the steer.
+    """
+    if not isinstance(text, str):
+        return "not_attempted"
+    cleaned = text.strip()
+    if not cleaned:
+        return "not_attempted"
+    key = _map_key(agent)
+    target_proc: Proc | None = None
+    target: _ActivePromptState | None = None
+    with _GUARD:
+        candidates: list[Proc] = []
+        mapped = _PROCS.get(key)
+        if mapped is not None:
+            candidates.append(mapped)
+        for detached in _DETACHED_BY_KEY.get(key, ()):
+            if all(existing is not detached for existing in candidates):
+                candidates.append(detached)
+        for proc in candidates:
+            active = proc.active_prompt
+            if active is not None and _alive(proc):
+                target_proc = proc
+                target = active
+                break
+    if target is None or target_proc is None:
+        return "not_attempted"
+    deadline = time.monotonic() + max(float(write_timeout), 0.0)
+    with target.lock:
+        if (
+            target.closing
+            or target.cancelled
+            or target.cancel_event.is_set()
+            or target.uncertain_error is not None
+            or not target.initial_written
+            or target.active_prompt_id is None
+            or target.client is None
+            or not target.acp_session_id
+        ):
+            return "not_attempted"
+        client = target.client
+        acp_session_id = target.acp_session_id
+    params = {
+        "sessionId": acp_session_id,
+        "prompt": _prompt_blocks(cleaned),
+    }
+    if not _acquire_lock_bounded(
+        target.write_serialize_lock,
+        deadline=deadline,
+        cancel_event=target.cancel_event,
+    ):
+        return "not_attempted"
+    writer_active = False
+    try:
+        def _mark_uncertain(exc: BaseException) -> None:
+            logger.warning(
+                "mid-turn steer write failed after partial or uncertain output; delivery is uncertain"
+            )
+            with target.lock:
+                if target.uncertain_error is None:
+                    target.uncertain_error = exc
+                target.closing = True
+                target_proc.stale = True
+                target.turn_queue.put(("eof", exc))
+
+        if _client_supports_on_allocated(client):
+            allocated_id: list[Any] = []
+
+            def _register_steer(new_id: Any) -> None:
+                nonlocal writer_active
+                with target.lock:
+                    if (
+                        target.closing
+                        or target.cancelled
+                        or target.cancel_event.is_set()
+                        or target.uncertain_error is not None
+                        or not target.initial_written
+                        or target.active_prompt_id is None
+                        or new_id is None
+                    ):
+                        raise _SteerRefusedBeforeWrite()
+                    seq = target.next_steer_seq
+                    target.next_steer_seq += 1
+                    submit_idx = target.next_prompt_index
+                    target.next_prompt_index += 1
+                    target.in_flight_ids.add(new_id)
+                    target.prompt_order.append(new_id)
+                    target.prompt_submit_index[new_id] = submit_idx
+                    target.active_prompt_id = new_id
+                    target.steer_records[new_id] = (seq, cleaned, target.activity_epoch)
+                    target.pending_steer_projections.append((new_id, cleaned))
+                    target.active_writers += 1
+                    writer_active = True
+                allocated_id.append(new_id)
+
+            try:
+                new_id, boundary_enqueued = _send_prompt_request(
+                    client,
+                    params,
+                    pre_write_event=("steer_boundary",),
+                    on_allocated=_register_steer,
+                    cancel_event=target.cancel_event,
+                    write_timeout=max(0.0, deadline - time.monotonic()),
+                    deadline=deadline,
+                )
+            except _SteerRefusedBeforeWrite:
+                return "not_attempted"
+            except AcpWriteUncertainError as exc:
+                _mark_uncertain(exc)
+                return "uncertain"
+            except (ConnectionError, EOFError):
+                logger.debug("mid-turn steer session/prompt failed before write", exc_info=True)
+                if allocated_id:
+                    failed_id = allocated_id[0]
+                    with target.lock:
+                        target.in_flight_ids.discard(failed_id)
+                        if failed_id in target.prompt_order:
+                            target.prompt_order.remove(failed_id)
+                        target.prompt_submit_index.pop(failed_id, None)
+                        target.steer_records.pop(failed_id, None)
+                        if target.pending_steer_projections:
+                            target.pending_steer_projections = [
+                                item
+                                for item in target.pending_steer_projections
+                                if item[0] != failed_id
+                            ]
+                        if target.active_prompt_id == failed_id:
+                            target.active_prompt_id = (
+                                target.prompt_order[-1] if target.prompt_order else None
+                            )
+                        target.turn_queue.put(("steer_aborted", failed_id))
+                    discard = getattr(client, "discard_turn_ids", None)
+                    if callable(discard):
+                        try:
+                            discard((failed_id,))
+                        except Exception:
+                            logger.debug("discarding rolled-back steer id failed", exc_info=True)
+                return "not_attempted"
+            except Exception as exc:
+                if not allocated_id:
+                    logger.debug(
+                        "mid-turn steer session/prompt failed before allocation", exc_info=True
+                    )
+                    return "not_attempted"
+                uncertain_exc = AcpWriteUncertainError(
+                    f"mid-turn steer write failed unexpectedly; delivery uncertain: {exc}"
+                )
+                uncertain_exc.__cause__ = exc
+                _mark_uncertain(uncertain_exc)
+                return "uncertain"
+            if new_id is None:
+                return "not_attempted"
+            if not boundary_enqueued:
+                target.turn_queue.put(("steer_boundary", new_id))
+            return "sent"
+
+        # Compatibility fallback for in-memory fake clients without on_allocated.
+        with target.lock:
+            if (
+                target.closing
+                or target.cancelled
+                or target.cancel_event.is_set()
+                or target.uncertain_error is not None
+                or not target.initial_written
+                or target.active_prompt_id is None
+                or target.client is None
+                or not target.acp_session_id
+            ):
+                return "not_attempted"
+            try:
+                new_id, boundary_enqueued = _send_prompt_request(
+                    client,
+                    params,
+                    pre_write_event=("steer_boundary",),
+                    cancel_event=target.cancel_event,
+                    write_timeout=max(0.0, deadline - time.monotonic()),
+                    deadline=deadline,
+                )
+            except AcpWriteUncertainError as exc:
+                logger.warning(
+                    "mid-turn steer write failed after partial output; delivery is uncertain"
+                )
+                if target.uncertain_error is None:
+                    target.uncertain_error = exc
+                target.closing = True
+                target_proc.stale = True
+                target.turn_queue.put(("eof", exc))
+                return "uncertain"
+            except (ConnectionError, EOFError):
+                logger.debug("mid-turn steer session/prompt failed before write", exc_info=True)
+                return "not_attempted"
+            except Exception as exc:
+                logger.warning(
+                    "mid-turn steer session/prompt failed unexpectedly; delivery is uncertain"
+                )
+                uncertain_exc = AcpWriteUncertainError(
+                    f"mid-turn steer write failed unexpectedly; delivery uncertain: {exc}"
+                )
+                uncertain_exc.__cause__ = exc
+                if target.uncertain_error is None:
+                    target.uncertain_error = uncertain_exc
+                target.closing = True
+                target_proc.stale = True
+                target.turn_queue.put(("eof", uncertain_exc))
+                return "uncertain"
+            if new_id is None:
+                return "not_attempted"
+            seq = target.next_steer_seq
+            target.next_steer_seq += 1
+            submit_idx = target.next_prompt_index
+            target.next_prompt_index += 1
+            target.in_flight_ids.add(new_id)
+            target.prompt_order.append(new_id)
+            target.prompt_submit_index[new_id] = submit_idx
+            target.active_prompt_id = new_id
+            target.steer_records[new_id] = (seq, cleaned, target.activity_epoch)
+            target.pending_steer_projections.append((new_id, cleaned))
+            if not boundary_enqueued:
+                target.turn_queue.put(("steer_boundary", new_id))
+            return "sent"
+    finally:
+        if writer_active:
+            with target.lock:
+                target.active_writers = max(0, target.active_writers - 1)
+                target.notify_writers_done()
+        target.write_serialize_lock.release()
+
+
+def steer(agent: Any, text: str) -> bool:
+    """Steer an active ``session/prompt`` turn via a concurrent ``session/prompt`` request.
+
+    Returns ``True`` when the concurrent request was sent (or when transport
+    write failed mid-frame with uncertain delivery, so callers do not
+    automatically requeue a potentially-executed steer), or ``False`` when no
+    steerable prompt is in flight or the send failed definitively before any
+    bytes were written.
+    """
+    return _submit_steer(agent, text) in {"sent", "uncertain"}
 
 
 def cancel(agent: Any) -> None:
@@ -743,33 +1450,59 @@ def cancel(agent: Any) -> None:
     interrupts.
     """
     key = _map_key(agent)
-    targets: list[Proc] = []
+    targets: list[tuple[Proc, _ActivePromptState | None]] = []
     seen: set[int] = set()
     with _GUARD:
         mapped = _PROCS.get(key)
         if mapped is not None:
             seen.add(id(mapped))
-            targets.append(mapped)
+            targets.append((mapped, mapped.active_prompt))
         for detached in _DETACHED_BY_KEY.get(key, ()):
             if id(detached) not in seen:
                 seen.add(id(detached))
-                targets.append(detached)
-    for proc in targets:
-        if proc.starting:
-            proc.startup_cancelled = True
+                targets.append((detached, detached.active_prompt))
+        for proc, active in targets:
+            proc.cancel_epoch += 1
+            if proc.starting:
+                proc.startup_cancelled = True
+            if active is not None:
+                active.cancel_event.set()
+    for proc, active in targets:
         client = proc.client
+        if client is not None:
+            wake = getattr(client, "wake_writer", None)
+            if callable(wake):
+                try:
+                    wake()
+                except Exception:
+                    logger.debug("wake_writer during cancel failed", exc_info=True)
+        if active is not None:
+            with active.lock:
+                active.cancelled = True
         if client is None:
             continue
         acp_session_id = proc.acp_session_id
+        cancel_write_failed = False
         if acp_session_id:
             try:
-                client.notify("session/cancel", {"sessionId": acp_session_id})
+                _notify_with_timeout(
+                    client,
+                    "session/cancel",
+                    {"sessionId": acp_session_id},
+                    write_timeout=_CANCEL_WRITE_TIMEOUT,
+                )
             except Exception:
+                cancel_write_failed = True
                 logger.debug("session cancel notification failed", exc_info=True)
         try:
-            client.fail_unclaimed("cancelled")
+            _fail_unclaimed_with_timeout(
+                client, "cancelled", write_timeout=_CANCEL_WRITE_TIMEOUT
+            )
         except Exception:
             logger.debug("fail_unclaimed during cancel failed", exc_info=True)
+        if cancel_write_failed and active is not None and _alive(proc):
+            proc.stale = True
+            active.turn_queue.put(("cancel_undelivered",))
 
 
 def close_session(agent: Any, *, proc: Proc | None = None) -> None:
@@ -1541,6 +2274,22 @@ def _attach_partial_messages(
         setattr(exc, "partial_messages", rows)
     except Exception:
         logger.debug("attaching partial projected messages failed", exc_info=True)
+    try:
+        leading = projector.leading_steers
+    except Exception:
+        logger.debug("capturing leading steers failed", exc_info=True)
+        leading = ()
+    if leading:
+        safe_leading: list[str] = []
+        for item in leading:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            safe_leading.append(_scrub_log_text(item, extra_secrets))
+        if safe_leading:
+            try:
+                setattr(exc, "leading_steers", tuple(safe_leading))
+            except Exception:
+                logger.debug("attaching leading steers failed", exc_info=True)
 
 
 def _prompt_blocks(prompt_text: Any) -> list:
@@ -1549,6 +2298,110 @@ def _prompt_blocks(prompt_text: Any) -> list:
     if isinstance(prompt_text, list):
         return prompt_text
     return [{"type": "text", "text": "" if prompt_text is None else str(prompt_text)}]
+
+
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _extract_usage_counter(raw: dict[str, Any], aliases: tuple[str, ...]) -> int | None:
+    for key in aliases:
+        val = _non_negative_int(raw.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+@dataclass
+class _UsageAccumulator:
+    """Canonical camelCase ACP usage sum across superseded and final responses.
+
+    Every completed prompt response in a turn counts as a segment (even when
+    ``usage`` is ``None``, ``{}``, or contains only invalid counters).
+    ``totalTokens`` is emitted only when every completed segment reported a
+    valid non-negative integer ``totalTokens``/``total_tokens``; otherwise it is
+    omitted so downstream accounting derives an exact total from the remaining
+    counters rather than mixing partial totals with full component sums.
+    """
+
+    totals: dict[str, int] = field(default_factory=dict)
+    _segments: int = 0
+    _total_segments: int = 0
+
+    def add(self, raw: Any) -> None:
+        self._segments += 1
+        if not isinstance(raw, dict):
+            return
+        extracted: dict[str, int] = {}
+        for canonical, aliases in _USAGE_COUNTER_SPECS:
+            val = _extract_usage_counter(raw, aliases)
+            if val is not None:
+                extracted[canonical] = val
+        if not extracted:
+            return
+        if "totalTokens" in extracted:
+            self._total_segments += 1
+        for key, val in extracted.items():
+            self.totals[key] = self.totals.get(key, 0) + val
+
+    def build(self) -> dict[str, int] | None:
+        if not self.totals:
+            return None
+        out = dict(self.totals)
+        if self._total_segments != self._segments:
+            out.pop("totalTokens", None)
+        return out or None
+
+
+def _drain_leftover_steer_text(agent: Any) -> str | None:
+    """Drain any leftover steer text still queued on ``agent`` at turn exit."""
+    leftover_fn = getattr(agent, "_drain_leftover_steer", None) or getattr(
+        agent, "_drain_pending_steer", None
+    )
+    if not callable(leftover_fn):
+        return None
+    try:
+        leftover = leftover_fn()
+    except Exception:
+        logger.debug("draining leftover steer failed", exc_info=True)
+        return None
+    if isinstance(leftover, str) and leftover.strip():
+        return leftover.strip()
+    return None
+
+
+def _scrub_log_text(text: str, extra_secrets: tuple[str, ...]) -> str:
+    if not extra_secrets or not text:
+        return text
+    try:
+        return scrub_exact_text(text, extra_secrets)
+    except Exception:
+        return "<REDACTED>"
+
+
+def _requeue_undelivered_steers(agent: Any, steers: Sequence[str]) -> list[str]:
+    """Best-effort re-queue of drained-but-undelivered steers back onto ``agent.steer``."""
+    if not steers:
+        return []
+    cleaned = [text for text in steers if isinstance(text, str) and text.strip()]
+    if not cleaned:
+        return []
+    steer_fn = getattr(agent, "steer", None) if agent is not None else None
+    if not callable(steer_fn):
+        return cleaned
+    remaining: list[str] = []
+    for text in cleaned:
+        try:
+            accepted = steer_fn(text)
+        except Exception:
+            logger.debug("re-queuing undelivered steer onto agent failed", exc_info=True)
+            remaining.append(text)
+            continue
+        if accepted is False:
+            remaining.append(text)
+    return remaining
 
 
 def _drain_turn(
@@ -1561,8 +2414,6 @@ def _drain_turn(
     max_timeout: float | None = None,
     allow_short_shortcut: bool = True,
 ) -> dict:
-    import time
-
     idle, hard = _activity_bounds(
         timeout, max_timeout=max_timeout, allow_short_shortcut=allow_short_shortcut
     )
@@ -1572,6 +2423,414 @@ def _drain_turn(
     attachment = proc.attachment if isinstance(proc.attachment, dict) else None
     extra_secrets = attachment_secrets(attachment) if attachment is not None else ()  # pyright: ignore[reportArgumentType] - TypedDict is a dict
     projector = AcpTurnProjector(agent, extra_secrets=extra_secrets)
+    state = proc.active_prompt
+    usage_acc = _UsageAccumulator()
+    undelivered_steers: list[tuple[int, str]] = []
+    local_steer_seq = 0
+
+    def _alloc_steer_seq() -> int:
+        nonlocal local_steer_seq
+        if state is not None:
+            with state.lock:
+                seq = state.next_steer_seq
+                state.next_steer_seq += 1
+                return seq
+        seq = local_steer_seq
+        local_steer_seq += 1
+        return seq
+
+    def _ordered_undelivered_texts() -> list[str]:
+        return [
+            text
+            for _seq, text in sorted(undelivered_steers, key=lambda item: item[0])
+            if isinstance(text, str) and text.strip()
+        ]
+
+    def _flush_pending_steer_projections(
+        up_to_submit_index: int | None = None,
+        *,
+        steer_id: Any = None,
+    ) -> int:
+        if state is None:
+            return 0
+        with state.lock:
+            if not state.pending_steer_projections:
+                return 0
+            if up_to_submit_index is None and steer_id is None:
+                pending = list(state.pending_steer_projections)
+                state.pending_steer_projections.clear()
+            elif steer_id is not None:
+                pending = []
+                remaining_proj: list[tuple[Any, str]] = []
+                for item in state.pending_steer_projections:
+                    if item[0] == steer_id:
+                        pending.append(item)
+                    else:
+                        remaining_proj.append(item)
+                state.pending_steer_projections = remaining_proj
+            else:
+                pending = []
+                remaining_proj = []
+                for item in state.pending_steer_projections:
+                    pid = item[0]
+                    p_idx = state.prompt_submit_index.get(pid)
+                    if p_idx is None or p_idx > up_to_submit_index:
+                        remaining_proj.append(item)
+                        continue
+                    pending.append(item)
+                state.pending_steer_projections = remaining_proj
+        for pid, steer_text in pending:
+            if isinstance(steer_text, str) and steer_text:
+                projector.on_user_steer(steer_text, steer_id=pid)
+        return len(pending)
+
+    def _handle_steer_boundary(boundary_id: Any) -> None:
+        if state is None or boundary_id is None:
+            return
+        pending: list[tuple[Any, str]] = []
+        with state.lock:
+            rec = state.steer_records.get(boundary_id)
+            if rec is not None:
+                state.steer_records[boundary_id] = (rec[0], rec[1], state.activity_epoch)
+            if state.pending_steer_projections:
+                remaining_proj: list[tuple[Any, str]] = []
+                for item in state.pending_steer_projections:
+                    if item[0] == boundary_id:
+                        pending.append(item)
+                    else:
+                        remaining_proj.append(item)
+                state.pending_steer_projections = remaining_proj
+        for pid, steer_text in pending:
+            if isinstance(steer_text, str) and steer_text:
+                projector.on_user_steer(steer_text, steer_id=pid)
+
+    def _classify_and_record_steer_error(
+        exc: BaseException,
+        msg_id: Any,
+        *,
+        settling: bool = False,
+    ) -> _ErrorDisposition:
+        disp = _ErrorDisposition()
+        if state is None:
+            return disp
+        rejected_steer_entry: tuple[int, str] | None = None
+        with state.lock:
+            if msg_id is not None and msg_id not in state.in_flight_ids:
+                disp.stale = True
+            elif msg_id is not None and msg_id in state.steer_records:
+                disp.submit_idx = state.prompt_submit_index.get(msg_id)
+                seq, steer_text, submit_epoch = state.steer_records.pop(msg_id)
+                state.in_flight_ids.discard(msg_id)
+                if msg_id in state.prompt_order:
+                    state.prompt_order.remove(msg_id)
+                is_definitive = (
+                    isinstance(exc, AcpRpcError)
+                    and exc.code in _ADMISSION_REJECTION_CODES
+                    and state.activity_epoch == submit_epoch
+                )
+                if is_definitive:
+                    disp.definitive_steer_rejection = True
+                    if isinstance(steer_text, str) and steer_text.strip():
+                        rejected_steer_entry = (seq, steer_text.strip())
+                    if state.pending_steer_projections:
+                        state.pending_steer_projections = [
+                            item
+                            for item in state.pending_steer_projections
+                            if item[0] != msg_id
+                        ]
+                    if not settling:
+                        newest_live_idx = max(
+                            (state.prompt_submit_index.get(pid, -1) for pid in state.prompt_order),
+                            default=-1,
+                        )
+                        newest_done = (
+                            max(state.completed_results, key=lambda item: item[0])
+                            if state.completed_results
+                            else None
+                        )
+                        if newest_done is not None and newest_done[0] > newest_live_idx:
+                            disp.terminal_result = newest_done[2]
+                            disp.needs_settle = bool(state.in_flight_ids)
+                            state.active_prompt_id = None
+                            state.closing = True
+                        elif state.prompt_order:
+                            disp.resumed_id = state.prompt_order[-1]
+                            state.active_prompt_id = disp.resumed_id
+                            disp.keep_draining = True
+                        elif newest_done is not None:
+                            disp.terminal_result = newest_done[2]
+                            state.active_prompt_id = None
+                            state.closing = True
+                        else:
+                            state.active_prompt_id = None
+                            state.closing = True
+                elif not settling:
+                    if (
+                        state.active_prompt_id is not None
+                        and msg_id != state.active_prompt_id
+                    ):
+                        disp.superseded = True
+                    else:
+                        state.closing = True
+            else:
+                if msg_id is not None:
+                    disp.submit_idx = state.prompt_submit_index.get(msg_id)
+                    state.in_flight_ids.discard(msg_id)
+                    if msg_id in state.prompt_order:
+                        state.prompt_order.remove(msg_id)
+                if not settling:
+                    if (
+                        msg_id is not None
+                        and state.active_prompt_id is not None
+                        and msg_id != state.active_prompt_id
+                    ):
+                        disp.superseded = True
+                    else:
+                        state.closing = True
+        if disp.definitive_steer_rejection:
+            if rejected_steer_entry is not None:
+                undelivered_steers.append(rejected_steer_entry)
+            if msg_id is not None:
+                projector.retract_user_steer(msg_id)
+        return disp
+
+    def _raise_if_uncertain() -> None:
+        if state is None:
+            return
+        with state.lock:
+            uncertain = state.uncertain_error
+        if uncertain is not None:
+            proc.stale = True
+            if client is not None:
+                try:
+                    _fail_unclaimed_with_timeout(
+                        client, "cancelled", write_timeout=_CANCEL_WRITE_TIMEOUT
+                    )
+                except Exception:
+                    logger.debug("fail_unclaimed after uncertain write failed", exc_info=True)
+            try:
+                _reap_if_same(agent, proc)
+            except Exception:
+                logger.debug("reap after uncertain write failed", exc_info=True)
+            raise uncertain
+
+    def _finish_turn(result: dict[str, Any]) -> dict[str, Any]:
+        _raise_if_uncertain()
+        if client is not None and getattr(client, "transport_retired", False):
+            proc.stale = True
+        _flush_pending_steer_projections()
+        stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
+        if not isinstance(stop_reason, str):
+            stop_reason = str(stop_reason)
+        projected = projector.finish(interrupted=(stop_reason == "cancelled"))
+        final_usage = usage_acc.build()
+        leftover = _drain_leftover_steer_text(agent)
+        if leftover:
+            undelivered_steers.append((_alloc_steer_seq(), leftover))
+        outcome: dict[str, Any] = {
+            "final_response": projected.final_response,
+            "projected_messages": projected.projected_messages,
+            "tool_iterations": projected.tool_iterations,
+            "stop_reason": stop_reason,
+            "usage": final_usage,
+            "context_used": projected.context_used,
+            "context_window": projected.context_window,
+            "session_title": projected.session_title,
+            "available_commands": projected.available_commands,
+            "leading_steers": projected.leading_steers,
+            "interrupted": stop_reason == "cancelled",
+        }
+        ordered = _ordered_undelivered_texts()
+        if ordered:
+            outcome["pending_steer"] = "\n\n".join(ordered)
+        return outcome
+
+    def _compute_settle_deadline(current_idle_deadline: float) -> float:
+        return min(
+            current_idle_deadline,
+            time.monotonic() + min(idle, _PREDECESSOR_SETTLE_MAX),
+        )
+
+    def _await_active_writers(settle_deadline: float) -> None:
+        if state is None:
+            return
+        timed_out = False
+        with state.lock:
+            while state.active_writers > 0:
+                if state.uncertain_error is not None:
+                    break
+                remaining = settle_deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                state.writers_done.wait(timeout=min(remaining, 0.05))
+        _raise_if_uncertain()
+        if timed_out:
+            proc.stale = True
+            err = AcpWriteUncertainError(
+                "active steer write did not finish before turn completion"
+            )
+            with state.lock:
+                if state.uncertain_error is None:
+                    state.uncertain_error = err
+                state.closing = True
+            _raise_if_uncertain()
+
+    def _settle_predecessors(settle_deadline: float) -> None:
+        if state is None:
+            return
+        while True:
+            with state.lock:
+                uncertain = state.uncertain_error
+                no_in_flight = not state.in_flight_ids
+            if uncertain is not None:
+                _raise_if_uncertain()
+            if no_in_flight:
+                return
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                _raise_if_uncertain()
+                proc.stale = True
+                return
+            try:
+                ev = turn_queue.get(timeout=min(remaining, _STEER_POLL_WAIT))
+            except queue.Empty:
+                _raise_if_uncertain()
+                if settle_deadline - time.monotonic() <= 0:
+                    with state.lock:
+                        still_open = bool(state.in_flight_ids)
+                    if still_open:
+                        proc.stale = True
+                    return
+                continue
+            ev_kind = ev[0] if ev else ""
+            if ev_kind == "steer_boundary":
+                boundary_id = ev[1] if len(ev) > 1 else None
+                _handle_steer_boundary(boundary_id)
+                continue
+            if ev_kind == "steer_aborted":
+                aborted_id = ev[1] if len(ev) > 1 else None
+                if aborted_id is not None:
+                    projector.retract_user_steer(aborted_id)
+                continue
+            if ev_kind == "done":
+                res = ev[1] if len(ev) > 1 and isinstance(ev[1], dict) else {}
+                pid = ev[2] if len(ev) > 2 else None
+                stale_ev = False
+                with state.lock:
+                    if pid is not None and pid not in state.in_flight_ids:
+                        stale_ev = True
+                    elif pid is not None:
+                        submit_idx = state.prompt_submit_index.get(
+                            pid, len(state.completed_results)
+                        )
+                        state.in_flight_ids.discard(pid)
+                        if pid in state.prompt_order:
+                            state.prompt_order.remove(pid)
+                        state.steer_records.pop(pid, None)
+                        state.completed_results.append((submit_idx, pid, res))
+                if not stale_ev:
+                    usage_acc.add(res.get("usage"))
+                continue
+            if ev_kind == "error":
+                err_exc = ev[1] if len(ev) > 1 else RuntimeError("ACP prompt failed")
+                pid = ev[2] if len(ev) > 2 else None
+                disp = _classify_and_record_steer_error(err_exc, pid, settling=True)
+                if not disp.stale:
+                    logger.debug(
+                        "settled predecessor error id=%s: %s",
+                        pid,
+                        _scrub_log_text(str(err_exc), extra_secrets),
+                    )
+                continue
+            if ev_kind == "update":
+                params = ev[1] if len(ev) > 1 else {}
+                with state.lock:
+                    state.activity_epoch += 1
+                _note_update(proc, params)
+                projector.on_update(params)
+                continue
+            if ev_kind == "permission":
+                req_id = ev[1] if len(ev) > 1 else None
+                with state.lock:
+                    state.activity_epoch += 1
+                if req_id is not None and client is not None:
+                    perm_remaining = settle_deadline - time.monotonic()
+                    if perm_remaining > 0:
+                        try:
+                            sent = _send_permission_result_bounded(
+                                client,
+                                req_id,
+                                {"outcome": {"outcome": "cancelled"}},
+                                write_timeout=min(perm_remaining, 0.5),
+                                cancel_event=state.cancel_event,
+                            )
+                            if not sent and getattr(client, "transport_retired", False):
+                                proc.stale = True
+                                logger.debug(
+                                    "cancelling permission during settle retired fallback transport"
+                                )
+                        except AcpWriteUncertainError:
+                            proc.stale = True
+                            logger.debug(
+                                "cancelling permission during settle failed with uncertain write",
+                                exc_info=True,
+                            )
+                        except Exception:
+                            if getattr(client, "transport_retired", False):
+                                proc.stale = True
+                            logger.debug(
+                                "cancelling permission during settle failed", exc_info=True
+                            )
+                    else:
+                        proc.stale = True
+                continue
+            if ev_kind == "eof":
+                eof_exc = ev[1] if len(ev) > 1 else None
+                proc.stale = True
+                if isinstance(eof_exc, AcpWriteUncertainError):
+                    with state.lock:
+                        if state.uncertain_error is None:
+                            state.uncertain_error = eof_exc
+                    _raise_if_uncertain()
+                _raise_if_uncertain()
+                return
+
+    def _poll_agent_steer(remaining_budget: float) -> None:
+        if remaining_budget <= 0:
+            return
+        if state is not None:
+            with state.lock:
+                if (
+                    state.closing
+                    or state.cancelled
+                    or state.cancel_event.is_set()
+                    or state.uncertain_error is not None
+                ):
+                    return
+        drain_fn = getattr(agent, "_drain_pending_steer", None)
+        if not callable(drain_fn):
+            return
+        try:
+            drained = drain_fn()
+        except Exception:
+            logger.debug("draining pending steer failed", exc_info=True)
+            return
+        if not isinstance(drained, str) or not drained.strip():
+            return
+        cleaned = drained.strip()
+        status = "not_attempted"
+        try:
+            status = _submit_steer(
+                agent,
+                cleaned,
+                write_timeout=min(_STEER_WRITE_TIMEOUT, max(0.05, remaining_budget)),
+            )
+        except Exception:
+            logger.debug("forwarding drained steer failed", exc_info=True)
+            status = "not_attempted"
+        if status == "not_attempted":
+            undelivered_steers.append((_alloc_steer_seq(), cleaned))
 
     def _expired() -> None:
         if _alive(proc):
@@ -1587,12 +2846,29 @@ def _drain_turn(
             logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
         _raise_dead(proc)
 
+    # Steer delivery semantics:
+    # - Locally undelivered steers (refused before write / drained at exit) and
+    #   definitive pre-execution admission rejections (-32600/-32601/-32602 with
+    #   zero post-steer update/permission activity) are preserved in submission
+    #   order in ``undelivered_steers`` (returned in ``outcome["pending_steer"]``
+    #   or re-queued via ``agent.steer`` / ``exc.pending_steer`` on failure) and
+    #   retracted from the projected transcript.
+    # - Execution/internal errors (e.g. -32603, -32000..-32099, non-RPC errors,
+    #   or any error after post-steer activity) and uncertain transport writes
+    #   (``AcpWriteUncertainError``), ambiguous transport EOF, or prompt timeout
+    #   after a steer write are intentionally NOT auto-replayed.
     try:
         while True:
             remaining = idle_deadline - time.monotonic()
             if remaining <= 0:
                 _expired()
-            wait = min(remaining, _MAX_QUEUE_WAIT)
+            _poll_agent_steer(remaining)
+            remaining = idle_deadline - time.monotonic()
+            if remaining <= 0:
+                _expired()
+            drain_fn = getattr(agent, "_drain_pending_steer", None)
+            max_wait = _STEER_POLL_WAIT if callable(drain_fn) else _MAX_QUEUE_WAIT
+            wait = min(remaining, max_wait)
             try:
                 event = turn_queue.get(timeout=wait)
             except queue.Empty:
@@ -1600,55 +2876,219 @@ def _drain_turn(
                     _expired()
                 continue
             kind = event[0] if event else ""
-            if kind in {"permission", "update"}:
+            if kind in {"permission", "update", "steer", "steer_boundary"}:
                 idle_deadline = min(time.monotonic() + idle, hard_deadline)
+            if kind == "steer_boundary":
+                boundary_id = event[1] if len(event) > 1 else None
+                _handle_steer_boundary(boundary_id)
+                continue
+            if kind == "steer_aborted":
+                aborted_id = event[1] if len(event) > 1 else None
+                if aborted_id is not None:
+                    projector.retract_user_steer(aborted_id)
+                aborted_terminal: dict[str, Any] | None = None
+                aborted_needs_settle = False
+                if state is not None:
+                    with state.lock:
+                        newest_live_idx = max(
+                            (state.prompt_submit_index.get(pid, -1) for pid in state.prompt_order),
+                            default=-1,
+                        )
+                        newest_done = (
+                            max(state.completed_results, key=lambda item: item[0])
+                            if state.completed_results
+                            else None
+                        )
+                        if newest_done is not None and newest_done[0] > newest_live_idx:
+                            aborted_terminal = newest_done[2]
+                            aborted_needs_settle = bool(state.in_flight_ids)
+                            state.active_prompt_id = None
+                            state.closing = True
+                        elif state.prompt_order:
+                            state.active_prompt_id = state.prompt_order[-1]
+                        elif newest_done is not None:
+                            aborted_terminal = newest_done[2]
+                            state.active_prompt_id = None
+                            state.closing = True
+                if aborted_terminal is not None:
+                    _flush_pending_steer_projections()
+                    _raise_if_uncertain()
+                    settle_deadline = _compute_settle_deadline(idle_deadline)
+                    if aborted_needs_settle:
+                        _settle_predecessors(settle_deadline)
+                        _raise_if_uncertain()
+                    _await_active_writers(settle_deadline)
+                    return _finish_turn(aborted_terminal)
+                continue
+            if kind == "cancel_undelivered":
+                _raise_if_uncertain()
+                proc.stale = True
+                if state is not None:
+                    with state.lock:
+                        state.closing = True
+                _await_active_writers(_compute_settle_deadline(idle_deadline))
+                return _finish_turn({"stopReason": "cancelled"})
+            if kind == "steer":
+                _flush_pending_steer_projections()
+                steer_id = event[1] if len(event) > 1 else None
+                steer_text = event[2] if len(event) > 2 else ""
+                if isinstance(steer_text, str) and steer_text:
+                    projector.on_user_steer(steer_text, steer_id=steer_id)
+                continue
             if kind == "permission":
+                if state is not None:
+                    with state.lock:
+                        state.activity_epoch += 1
                 _req_id, params = event[1], event[2]
                 projector.on_permission_request(params)
                 worker = propagate_context_to_thread(_handle_permission)
                 threading.Thread(
                     target=worker,
                     args=(client, _req_id, params),
-                    kwargs={"agent": agent},
+                    kwargs={
+                        "agent": agent,
+                        "cancel_event": state.cancel_event if state is not None else None,
+                    },
                     name="agy-acp-permission",
                     daemon=True,
                 ).start()
                 continue
             if kind == "update":
+                if state is not None:
+                    with state.lock:
+                        state.activity_epoch += 1
                 params = event[1] if len(event) > 1 else {}
                 _note_update(proc, params)
                 projector.on_update(params)
                 continue
             if kind == "done":
                 result = event[1] if len(event) > 1 and isinstance(event[1], dict) else {}
-                stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
-                if not isinstance(stop_reason, str):
-                    stop_reason = str(stop_reason)
-                projected = projector.finish(interrupted=(stop_reason == "cancelled"))
-                return {
-                    "final_response": projected.final_response,
-                    "projected_messages": projected.projected_messages,
-                    "tool_iterations": projected.tool_iterations,
-                    "stop_reason": stop_reason,
-                    "usage": result.get("usage"),
-                    "context_used": projected.context_used,
-                    "context_window": projected.context_window,
-                    "session_title": projected.session_title,
-                    "available_commands": projected.available_commands,
-                    "interrupted": stop_reason == "cancelled",
-                }
+                msg_id = event[2] if len(event) > 2 else None
+                superseded = False
+                stale_response = False
+                remaining_predecessors = False
+                done_submit_idx: int | None = None
+                if state is not None:
+                    with state.lock:
+                        if msg_id is not None and msg_id not in state.in_flight_ids:
+                            stale_response = True
+                        else:
+                            if msg_id is not None:
+                                done_submit_idx = state.prompt_submit_index.get(
+                                    msg_id, len(state.completed_results)
+                                )
+                                state.in_flight_ids.discard(msg_id)
+                                if msg_id in state.prompt_order:
+                                    state.prompt_order.remove(msg_id)
+                                state.steer_records.pop(msg_id, None)
+                                state.completed_results.append(
+                                    (done_submit_idx, msg_id, result)
+                                )
+                            if (
+                                msg_id is not None
+                                and state.active_prompt_id is not None
+                                and msg_id != state.active_prompt_id
+                            ):
+                                superseded = True
+                            else:
+                                state.closing = True
+                                remaining_predecessors = bool(state.in_flight_ids)
+                if stale_response:
+                    logger.debug("ignoring stale session/prompt done id=%s", msg_id)
+                    continue
+                if superseded:
+                    _flush_pending_steer_projections(up_to_submit_index=done_submit_idx)
+                    usage_acc.add(result.get("usage"))
+                    idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                    continue
+                _flush_pending_steer_projections()
+                usage_acc.add(result.get("usage"))
+                _raise_if_uncertain()
+                settle_deadline = _compute_settle_deadline(idle_deadline)
+                if remaining_predecessors:
+                    _settle_predecessors(settle_deadline)
+                    _raise_if_uncertain()
+                _await_active_writers(settle_deadline)
+                return _finish_turn(result)
             if kind == "error":
                 exc = event[1] if len(event) > 1 else RuntimeError("ACP prompt failed")
+                msg_id = event[2] if len(event) > 2 else None
+                disp = _classify_and_record_steer_error(exc, msg_id, settling=False)
+                if disp.stale:
+                    logger.debug("ignoring stale session/prompt error id=%s", msg_id)
+                    continue
+                if disp.definitive_steer_rejection:
+                    if disp.terminal_result is not None:
+                        logger.debug(
+                            "steer session/prompt id=%s was rejected after predecessor completed: %s",
+                            msg_id,
+                            _scrub_log_text(str(exc), extra_secrets),
+                        )
+                        _flush_pending_steer_projections()
+                        _raise_if_uncertain()
+                        settle_deadline = _compute_settle_deadline(idle_deadline)
+                        if disp.needs_settle:
+                            _settle_predecessors(settle_deadline)
+                            _raise_if_uncertain()
+                        _await_active_writers(settle_deadline)
+                        return _finish_turn(disp.terminal_result)
+                    if disp.keep_draining:
+                        logger.debug(
+                            "steer session/prompt id=%s was rejected; continuing prompt id=%s: %s",
+                            msg_id,
+                            disp.resumed_id,
+                            _scrub_log_text(str(exc), extra_secrets),
+                        )
+                        idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                        continue
+                    _flush_pending_steer_projections()
+                    if isinstance(exc, AcpRpcError):
+                        _raise_rpc(proc, exc.method or "session/prompt", exc)
+                    raise exc
+                if disp.superseded:
+                    _flush_pending_steer_projections(up_to_submit_index=disp.submit_idx)
+                    logger.debug(
+                        "ignoring error from superseded session/prompt id=%s: %s",
+                        msg_id,
+                        _scrub_log_text(str(exc), extra_secrets),
+                    )
+                    idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                    continue
+                _flush_pending_steer_projections()
                 if isinstance(exc, AcpRpcError):
                     _raise_rpc(proc, exc.method or "session/prompt", exc)
                 raise exc
             if kind == "eof":
-                try:
-                    client.fail_unclaimed("cancelled")
-                except Exception:
-                    logger.debug("fail_unclaimed after stdout EOF failed", exc_info=True)
+                eof_exc = event[1] if len(event) > 1 else None
+                _flush_pending_steer_projections()
+                if client is not None:
+                    try:
+                        _fail_unclaimed_with_timeout(
+                            client, "cancelled", write_timeout=_CANCEL_WRITE_TIMEOUT
+                        )
+                    except Exception:
+                        logger.debug("fail_unclaimed after stdout EOF failed", exc_info=True)
+                if isinstance(eof_exc, AcpWriteUncertainError):
+                    if state is not None:
+                        with state.lock:
+                            if state.uncertain_error is None:
+                                state.uncertain_error = eof_exc
+                    proc.stale = True
+                    try:
+                        _reap_if_same(agent, proc)
+                    except Exception:
+                        logger.debug("reap after uncertain write failed", exc_info=True)
+                    raise eof_exc
+                _raise_if_uncertain()
                 _raise_dead(proc)
     except Exception as exc:
+        _flush_pending_steer_projections()
+        still_undelivered = _requeue_undelivered_steers(agent, _ordered_undelivered_texts())
+        if still_undelivered:
+            try:
+                setattr(exc, "pending_steer", "\n\n".join(still_undelivered))
+            except Exception:
+                logger.debug("attaching pending_steer to failure failed", exc_info=True)
         _attach_partial_messages(exc, projector, extra_secrets)
         raise
 
@@ -1656,21 +3096,48 @@ def _drain_turn(
 def _abandon_live_prompt(proc: Proc) -> None:
     """Cancel a prompt that outlived its wait and keep the child from being reused."""
     proc.stale = True
+    active = proc.active_prompt
     client = proc.client
+    if active is not None:
+        active.cancel_event.set()
+    if client is not None:
+        wake = getattr(client, "wake_writer", None)
+        if callable(wake):
+            try:
+                wake()
+            except Exception:
+                logger.debug("wake_writer after prompt timeout failed", exc_info=True)
+    if active is not None:
+        with active.lock:
+            active.closing = True
     if client is None:
         return
     if proc.acp_session_id:
         try:
-            client.notify("session/cancel", {"sessionId": proc.acp_session_id})
+            _notify_with_timeout(
+                client,
+                "session/cancel",
+                {"sessionId": proc.acp_session_id},
+                write_timeout=_CANCEL_WRITE_TIMEOUT,
+            )
         except Exception:
             logger.debug("session cancel after prompt timeout failed", exc_info=True)
     try:
-        client.fail_unclaimed("cancelled")
+        _fail_unclaimed_with_timeout(
+            client, "cancelled", write_timeout=_CANCEL_WRITE_TIMEOUT
+        )
     except Exception:
         logger.debug("fail_unclaimed after prompt timeout failed", exc_info=True)
 
 
-def _handle_permission(client: AcpClient, req_id: Any, params: Any, *, agent: Any = None) -> None:
+def _handle_permission(
+    client: AcpClient,
+    req_id: Any,
+    params: Any,
+    *,
+    agent: Any = None,
+    cancel_event: threading.Event | None = None,
+) -> None:
     """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
     try:
@@ -1694,7 +3161,13 @@ def _handle_permission(client: AcpClient, req_id: Any, params: Any, *, agent: An
         logger.debug("permission decision failed", exc_info=True)
         decision = {"outcome": {"outcome": "cancelled"}}
     try:
-        client.send_permission_result(req_id, decision)
+        _send_permission_result_bounded(
+            client,
+            req_id,
+            decision,
+            write_timeout=5.0,
+            cancel_event=cancel_event,
+        )
     except Exception:
         logger.debug("permission result was not written", exc_info=True)
 
@@ -2015,7 +3488,9 @@ def _reap_proc(agent: Any, proc: Proc, *, claimed: bool = False) -> None:
         if client is not None:
             _close_acp_session(proc, client)
             try:
-                client.fail_unclaimed("cancelled")
+                _fail_unclaimed_with_timeout(
+                    client, "cancelled", write_timeout=_CANCEL_WRITE_TIMEOUT
+                )
             except Exception:
                 logger.debug("fail_unclaimed during reap failed", exc_info=True)
             try:

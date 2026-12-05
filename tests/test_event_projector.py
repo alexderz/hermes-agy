@@ -1228,3 +1228,302 @@ def test_projector_bounds_scrub_visits_for_large_raw_structured_inputs(monkeypat
     assert len(out_decoded["items"]) <= limit
     assert out_decoded["items"][-1] == "<REDACTED>"
 
+
+def test_on_user_steer_flushes_interim_scrubs_and_preserves_role_alternation() -> None:
+    secret = "steer-secret-token-77"
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent, extra_secrets=(secret,))
+
+    # Steer before any assistant or tool output must NOT prepend a bare user row
+    # (the caller's initial user message already precedes projected_messages),
+    # and MUST be preserved in leading_steers for runtime to merge.
+    proj.on_user_steer("early steer before output")
+    assert "user steer" in agent.labels
+    assert proj._projected_messages == []
+
+    # Assistant streams interim text, then a user steer arrives with an embedded secret.
+    proj.on_update(_chunk("agent_message_chunk", "Working on step 1..."))
+    proj.on_user_steer(f"Actually switch to step 2 with {secret}")
+
+    # Consecutive steer before any new assistant output merges into the trailing user row
+    # instead of dropping or creating back-to-back user rows.
+    proj.on_user_steer("And skip step 3")
+
+    # Whitespace-only or non-str steers are ignored cleanly.
+    proj.on_user_steer("   ")
+    proj.on_user_steer(None)  # type: ignore[arg-type]
+
+    # Assistant responds after the steer and finishes.
+    proj.on_update(_chunk("agent_message_chunk", "Done with step 2."))
+    projection = proj.finish()
+
+    assert agent.interim == [{"role": "assistant", "content": "Working on step 1..."}]
+    assert projection.final_response == "Done with step 2."
+    assert projection.leading_steers == ("early steer before output",)
+    assert projection.projected_messages == [
+        {"role": "assistant", "content": "Working on step 1..."},
+        {"role": "user", "content": "Actually switch to step 2 with <REDACTED>\n\nAnd skip step 3"},
+        {"role": "assistant", "content": "Done with step 2."},
+    ]
+    assert secret not in str(projection.projected_messages)
+
+
+def test_on_user_steer_after_tool_round_appends_user_row() -> None:
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent)
+    proj.on_update(_tool_call())
+    proj.on_update(
+        {
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_1",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output": "ok"},
+            }
+        }
+    )
+    proj.on_user_steer("Pivot to tests now")
+    proj.on_update(_chunk("agent_message_chunk", "Running tests."))
+    projection = proj.finish()
+
+    assert [row["role"] for row in projection.projected_messages] == [
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert projection.projected_messages[2] == {"role": "user", "content": "Pivot to tests now"}
+    assert projection.final_response == "Running tests."
+
+
+def test_on_user_steer_during_inflight_tool_buffers_and_emits_after_completion() -> None:
+    secret = "inflight-steer-secret-42"
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent, extra_secrets=(secret,))
+
+    # Tool starts with no prior projected rows; steer arrives while tool is running.
+    proj.on_update(_tool_call(toolCallId="call_step1"))
+    proj.on_user_steer(f"Cancel Step 2 using {secret}")
+    assert proj._projected_messages == []
+
+    # Tool completes -> deferred steer flushes immediately after the tool row.
+    proj.on_update(_completed_update(toolCallId="call_step1", rawOutput={"exit_code": 0, "output": "STEP1_OK"}))
+    assert [row["role"] for row in proj._projected_messages] == ["assistant", "tool", "user"]
+    assert proj._projected_messages[2] == {
+        "role": "user",
+        "content": "Cancel Step 2 using <REDACTED>",
+    }
+
+    proj.on_update(_chunk("agent_message_chunk", "LIVE_STEER_OK"))
+    projection = proj.finish()
+
+    assert [row["role"] for row in projection.projected_messages] == [
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert projection.final_response == "LIVE_STEER_OK"
+    assert secret not in str(projection.projected_messages)
+
+
+def test_on_user_steer_during_inflight_tool_with_interim_text_does_not_misorder() -> None:
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent)
+
+    proj.on_update(_chunk("agent_message_chunk", "Starting Step 1..."))
+    proj.on_update(_tool_call(toolCallId="call_1"))
+    proj.on_user_steer("Skip Step 2")
+    # Steer must stay deferred until call_1 completes rather than landing before call_1.
+    assert [row["role"] for row in proj._projected_messages] == ["assistant"]
+
+    proj.on_update(_completed_update(toolCallId="call_1", rawOutput={"exit_code": 0, "output": "ok"}))
+    proj.on_update(_chunk("agent_message_chunk", "Skipped Step 2."))
+    projection = proj.finish()
+
+    assert [row["role"] for row in projection.projected_messages] == [
+        "assistant",
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert projection.projected_messages[3] == {"role": "user", "content": "Skip Step 2"}
+
+
+def test_multiple_steers_during_inflight_tools_merge_into_single_user_row() -> None:
+    agent = RecordingAgent()
+    proj = AcpTurnProjector(agent)
+
+    proj.on_update(_tool_call(toolCallId="call_1"))
+    proj.on_update(_tool_call(toolCallId="call_2"))
+    proj.on_user_steer("First steer")
+    proj.on_user_steer("Second steer")
+
+    # Completing call_1 leaves call_2 in-flight, so deferred steers stay buffered.
+    proj.on_update(_completed_update(toolCallId="call_1", rawOutput={"exit_code": 0, "output": "1"}))
+    assert [row["role"] for row in proj._projected_messages] == ["assistant", "tool"]
+
+    # Completing call_2 flushes both deferred steers merged into a single user row.
+    proj.on_update(_completed_update(toolCallId="call_2", rawOutput={"exit_code": 0, "output": "2"}))
+    proj.on_update(_chunk("agent_message_chunk", "Applied both steers."))
+    projection = proj.finish()
+
+    assert [row["role"] for row in projection.projected_messages] == [
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert projection.projected_messages[4] == {
+        "role": "user",
+        "content": "First steer\n\nSecond steer",
+    }
+
+
+def test_steer_during_incomplete_tool_before_interrupted_finish_and_partial_stays_valid() -> None:
+    # Case 1: Only an incomplete tool before finish(interrupted=True) -> no leading user row,
+    # and the deferred steer is preserved in leading_steers.
+    proj1 = AcpTurnProjector(RecordingAgent())
+    proj1.on_update(_tool_call(toolCallId="call_1"))
+    proj1.on_user_steer("Abort now")
+    out1 = proj1.finish(interrupted=True)
+    assert out1.projected_messages == [{"role": "assistant", "content": ""}]
+    assert out1.leading_steers == ("Abort now",)
+
+    # Case 2: Completed tool followed by incomplete tool + steer -> steer preserved with valid alternation.
+    proj2 = AcpTurnProjector(RecordingAgent())
+    proj2.on_update(_tool_call(toolCallId="call_1"))
+    proj2.on_update(_completed_update(toolCallId="call_1", rawOutput={"exit_code": 0, "output": "ok"}))
+    proj2.on_update(_tool_call(toolCallId="call_2"))
+    proj2.on_user_steer("Abort step 2")
+    out2 = proj2.finish(interrupted=True)
+    assert [row["role"] for row in out2.projected_messages] == [
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert out2.projected_messages[2] == {"role": "user", "content": "Abort step 2"}
+    assert out2.leading_steers == ()
+
+    # Case 3: partial_messages() preserves deferred steer after synthetic incomplete tool row.
+    proj3 = AcpTurnProjector(RecordingAgent())
+    proj3.on_update(_tool_call(toolCallId="call_1"))
+    proj3.on_user_steer("Steer during failing tool")
+    partial = proj3.partial_messages()
+    assert [row["role"] for row in partial] == ["assistant", "tool", "user"]
+    assert partial[2] == {"role": "user", "content": "Steer during failing tool"}
+
+
+def test_rapid_double_steer_without_assistant_output_merges_both_texts() -> None:
+    secret = "double-steer-secret-55"
+    proj = AcpTurnProjector(RecordingAgent(), extra_secrets=(secret,))
+    proj.on_update(_chunk("agent_message_chunk", "First draft."))
+    proj.on_user_steer(f"Correction one {secret}")
+    proj.on_user_steer("Correction two")
+    proj.on_update(_chunk("agent_message_chunk", "Final draft."))
+
+    out = proj.finish()
+    assert out.leading_steers == ()
+    assert out.projected_messages == [
+        {"role": "assistant", "content": "First draft."},
+        {"role": "user", "content": "Correction one <REDACTED>\n\nCorrection two"},
+        {"role": "assistant", "content": "Final draft."},
+    ]
+    assert secret not in str(out.projected_messages)
+
+
+def test_pre_output_steers_preserved_in_leading_steers_for_finish_and_partial() -> None:
+    secret = "pre-output-secret-66"
+    proj = AcpTurnProjector(RecordingAgent(), extra_secrets=(secret,))
+    proj.on_user_steer(f"Early steer 1 {secret}")
+    proj.on_user_steer("Early steer 2")
+    proj.on_update(_chunk("agent_message_chunk", "Ack."))
+    out = proj.finish()
+    assert out.leading_steers == ("Early steer 1 <REDACTED>", "Early steer 2")
+    assert out.projected_messages == [{"role": "assistant", "content": "Ack."}]
+    assert secret not in str(out.leading_steers)
+
+    # Pre-output steer followed by partial_messages() also retains leading_steers.
+    proj_partial = AcpTurnProjector(RecordingAgent(), extra_secrets=(secret,))
+    proj_partial.on_user_steer(f"Early before fail {secret}")
+    proj_partial.on_update(_chunk("agent_message_chunk", "Partial reply"))
+    partial = proj_partial.partial_messages()
+    assert partial == [{"role": "assistant", "content": "Partial reply"}]
+    assert proj_partial.leading_steers == ("Early before fail <REDACTED>",)
+
+
+def test_retract_user_steer_removes_from_leading_deferred_and_projected_rows() -> None:
+    """R4-1: retract_user_steer removes tagged steers cleanly and preserves role alternation."""
+    # 1. Retracting from _leading_steers.
+    proj_lead = AcpTurnProjector(RecordingAgent())
+    proj_lead.on_user_steer("Rejected early", steer_id=2)
+    proj_lead.on_user_steer("Kept early", steer_id=3)
+    assert proj_lead.retract_user_steer(None) is False
+    assert proj_lead.retract_user_steer(999) is False
+    assert proj_lead.retract_user_steer(2) is True
+    assert proj_lead.retract_user_steer(2) is False
+    proj_lead.on_update(_chunk("agent_message_chunk", "Answer."))
+    out_lead = proj_lead.finish()
+    assert out_lead.leading_steers == ("Kept early",)
+    assert out_lead.projected_messages == [{"role": "assistant", "content": "Answer."}]
+
+    # 2. Retracting from _deferred_steers while a tool is still running.
+    proj_def = AcpTurnProjector(RecordingAgent())
+    proj_def.on_update(_tool_call(toolCallId="call_1"))
+    proj_def.on_user_steer("Deferred rejected", steer_id=10)
+    proj_def.on_user_steer("Deferred kept", steer_id=11)
+    assert proj_def.retract_user_steer(10) is True
+    proj_def.on_update(_completed_update(toolCallId="call_1", rawOutput={"exit_code": 0, "output": "ok"}))
+    proj_def.on_update(_chunk("agent_message_chunk", "After tool."))
+    out_def = proj_def.finish()
+    assert [row["role"] for row in out_def.projected_messages] == [
+        "assistant",
+        "tool",
+        "user",
+        "assistant",
+    ]
+    assert out_def.projected_messages[2] == {"role": "user", "content": "Deferred kept"}
+
+    # 3. Retracting one segment of a merged user row rebuilds content with remaining segment.
+    proj_merge = AcpTurnProjector(RecordingAgent())
+    proj_merge.on_update(_chunk("agent_message_chunk", "Step 1."))
+    proj_merge.on_user_steer("Steer A rejected", steer_id=20)
+    proj_merge.on_user_steer("Steer B kept", steer_id=21)
+    assert proj_merge.retract_user_steer(20) is True
+    proj_merge.on_update(_chunk("agent_message_chunk", "Step 2."))
+    out_merge = proj_merge.finish()
+    assert out_merge.projected_messages == [
+        {"role": "assistant", "content": "Step 1."},
+        {"role": "user", "content": "Steer B kept"},
+        {"role": "assistant", "content": "Step 2."},
+    ]
+
+    # 4. Retracting the sole segment of a user row deletes the row and keeps alternation valid
+    #    both when no further text arrives and when more text follows.
+    proj_sole_end = AcpTurnProjector(RecordingAgent())
+    proj_sole_end.on_update(_chunk("agent_message_chunk", "Predecessor reply."))
+    proj_sole_end.on_user_steer("Sole rejected steer", steer_id=30)
+    assert proj_sole_end.retract_user_steer(30) is True
+    out_sole_end = proj_sole_end.finish()
+    assert out_sole_end.final_response == "Predecessor reply."
+    assert out_sole_end.projected_messages == [{"role": "assistant", "content": "Predecessor reply."}]
+
+    proj_sole_mid = AcpTurnProjector(RecordingAgent())
+    proj_sole_mid.on_update(_chunk("agent_message_chunk", "First part."))
+    proj_sole_mid.on_user_steer("Sole rejected steer", steer_id=31)
+    proj_sole_mid.on_update(_chunk("agent_message_chunk", "Second part."))
+    assert proj_sole_mid.retract_user_steer(31) is True
+    out_sole_mid = proj_sole_mid.finish()
+    assert [row["role"] for row in out_sole_mid.projected_messages] == ["assistant"]
+    assert out_sole_mid.final_response == "First part.\n\nSecond part."
+    assert out_sole_mid.projected_messages == [
+        {"role": "assistant", "content": "First part.\n\nSecond part."}
+    ]
+
+
+
+

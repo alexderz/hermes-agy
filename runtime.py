@@ -1,8 +1,10 @@
 """Delegated turn entry for the hermes-agy ACP provider.
 
 Admission runs before any child is spawned. Permission workers stay inside
-``session_proc``. Steer text is recorded and returned to Hermes so the core
-requeues it; this module does not send ``session/steer``.
+``session_proc``. Mid-turn steers are sent to the active ACP session via a
+concurrent ``session/prompt`` request (never ``session/steer``); when no
+prompt is steerable, steer text is recorded and returned to Hermes so the core
+requeues it.
 
 The turn's projected transcript rows come from ``event_projector`` through
 ``session_proc``. They are scrubbed for storage, spliced into the caller's
@@ -19,6 +21,11 @@ from typing import Any
 
 from agent.interrupt_control import register_delegated_interrupt_hooks
 from agent.turn_recovery import activate_delegated_runtime_fallback
+
+try:
+    from .acp_client import AcpWriteUncertainError
+except ImportError:
+    from acp_client import AcpWriteUncertainError
 
 try:
     from .approval_policy import admit, is_ephemeral_turn
@@ -83,6 +90,7 @@ try:
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
+        steer as steer_proc,
     )
 except ImportError:
     from session_proc import (
@@ -97,6 +105,7 @@ except ImportError:
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
+        steer as steer_proc,
     )
 
 try:
@@ -179,14 +188,22 @@ def run_turn(
     except CallerKindRefusedError as exc:
         return _refusal(exc, copied)
 
-    def _requeue_steer(text: str) -> bool:
+    def _request_steer(text: str) -> bool:
+        try:
+            if steer_proc(agent, text):
+                return True
+        except AcpWriteUncertainError:
+            logger.warning("delegated steer write delivery is uncertain; not requeuing")
+            return True
+        except Exception:
+            logger.debug("delegated steer failed; falling back to requeue", exc_info=True)
         _remember_steer(text)
         return False
 
     dispose = register_delegated_interrupt_hooks(
         agent,
         request_interrupt=lambda: cancel(agent),
-        request_steer=_requeue_steer,
+        request_steer=_request_steer,
     )
     turn_proc: Any = None
     try:
@@ -302,8 +319,19 @@ def _success(
         if isinstance(hook_out.pre_transform_response, str)
         else hook_out.pre_transform_response
     )
+    raw_pending_steer = payload.get("pending_steer")
+    pending_steer = (
+        scrub_exact_text(raw_pending_steer, secrets)
+        if isinstance(raw_pending_steer, str) and raw_pending_steer.strip()
+        else None
+    )
     redact_projected_messages(projected, extra_secrets=secrets)
     messages_out = messages if isinstance(messages, list) else _copy_messages(messages)
+    _merge_leading_steers(
+        messages_out,
+        payload.get("leading_steers"),
+        extra_secrets=secrets,
+    )
     messages_out.extend(projected)
     persisted = _persist_turn(agent, messages_out)
     _persist_binding(agent, proc, persisted)
@@ -348,7 +376,59 @@ def _success(
         result["agent_persisted"] = True
     if session_title:
         result["session_title"] = session_title
+    if pending_steer:
+        result["pending_steer"] = pending_steer
     return result
+
+
+def _normalize_leading_steers(raw: Any, extra_secrets: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(raw, str):
+        items: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        return ()
+    cleaned: list[str] = []
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            text = item.strip()
+            cleaned.append(scrub_exact_text(text, extra_secrets) if extra_secrets else text)
+    return tuple(cleaned)
+
+
+def _merge_leading_steers(
+    messages_out: list[dict[str, Any]],
+    raw_leading: Any,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+    allow_append: bool = True,
+) -> None:
+    """Merge scrubbed pre-output steers into the trailing user row without back-to-back user rows."""
+    steers = _normalize_leading_steers(raw_leading, extra_secrets)
+    if not steers:
+        return
+    merged_text = "\n\n".join(steers)
+    if (
+        messages_out
+        and isinstance(messages_out[-1], dict)
+        and messages_out[-1].get("role") == "user"
+    ):
+        existing = copy.deepcopy(messages_out[-1])
+        content = existing.get("content")
+        if isinstance(content, list):
+            updated = list(content)
+            updated.append({"type": "text", "text": merged_text})
+            existing["content"] = updated
+        elif isinstance(content, str):
+            existing["content"] = f"{content}\n\n{merged_text}" if content else merged_text
+        elif content is None:
+            existing["content"] = merged_text
+        else:
+            existing["content"] = f"{content}\n\n{merged_text}"
+        messages_out[-1] = existing
+        return
+    if allow_append:
+        messages_out.append({"role": "user", "content": merged_text})
 
 
 def _projected_rows(projected: Any, raw_text: str) -> list[dict[str, Any]]:
@@ -487,7 +567,7 @@ def _failure(
     if isinstance(exc, CallerKindRefusedError):
         return _refusal(exc, messages)
     user_interrupted, interrupt_message = consume_user_interrupt(agent, active=True)
-    if isinstance(exc, (AgyExitedError, AgyPromptTimeoutError)):
+    if isinstance(exc, (AgyExitedError, AgyPromptTimeoutError, AcpWriteUncertainError)):
         # The child could not be trusted to hold the session, so the stored
         # binding must not be resumed next turn.
         try:
@@ -495,13 +575,26 @@ def _failure(
         except (Exception, SystemExit):
             logger.debug("session binding was not cleared", exc_info=True)
     messages_out = list(messages)
+    secrets = _attachment_secrets(proc)
     raw_partial = getattr(exc, "partial_messages", None)
     partial_rows: list[dict[str, Any]] = []
     if isinstance(raw_partial, list) and raw_partial:
         partial_rows = [copy.deepcopy(row) for row in raw_partial if isinstance(row, dict)]
         if partial_rows:
-            redact_projected_messages(partial_rows, extra_secrets=_attachment_secrets(proc))
+            redact_projected_messages(partial_rows, extra_secrets=secrets)
+            _merge_leading_steers(
+                messages_out,
+                getattr(exc, "leading_steers", None),
+                extra_secrets=secrets,
+            )
             messages_out.extend(partial_rows)
+    elif getattr(exc, "leading_steers", None):
+        _merge_leading_steers(
+            messages_out,
+            getattr(exc, "leading_steers", None),
+            extra_secrets=secrets,
+            allow_append=False,
+        )
     had_tool_activity = bool(getattr(exc, "had_tool_activity", False)) or _has_tool_activity(
         partial_rows
     )
@@ -512,6 +605,9 @@ def _failure(
         result["interrupted"] = True
     if interrupt_message is not None:
         result["interrupt_message"] = interrupt_message
+    raw_pending_steer = getattr(exc, "pending_steer", None)
+    if isinstance(raw_pending_steer, str) and raw_pending_steer.strip():
+        result["pending_steer"] = scrub_exact_text(raw_pending_steer, secrets)
     return result
 
 
@@ -613,6 +709,18 @@ def _error_result(exc: BaseException, messages: list) -> dict:
             failure_reason="host_error",
             failure_retryable=True,
             final_response=_exited_final_response(exc),
+        )
+    if isinstance(exc, AcpWriteUncertainError):
+        return _fail(
+            "agy_write_uncertain",
+            messages,
+            api_calls=1,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=(
+                "Antigravity ACP transport failed mid-write; "
+                "delivery is uncertain and was not automatically retried."
+            ),
         )
     if isinstance(exc, AgyPromptTimeoutError):
         return _fail(

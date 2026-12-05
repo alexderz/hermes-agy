@@ -12,18 +12,58 @@ across a pipe write the reader might need to drain.
 
 from __future__ import annotations
 
+import inspect
+import io
 import json
 import os
 import queue
 import select
 import threading
-from typing import Any, Iterator
+import time
+from typing import Any, Callable, Iterable, Iterator
 
-__all__ = ["AcpClient", "AcpRpcError", "MAX_FRAME_BYTES"]
+__all__ = ["AcpClient", "AcpRpcError", "AcpWriteUncertainError", "MAX_FRAME_BYTES"]
 
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 _FORBIDDEN_METHODS = frozenset({"newSession", "session/create", "session/steer"})
 _JSON_SEPARATORS = (",", ":")
+_DEFAULT_PERMISSION_WRITE_TIMEOUT = 5.0
+_LOCK_POLL_SLICE = 0.05
+
+
+def _acquire_lock_bounded(
+    lock: threading.Lock,
+    *,
+    deadline: float | None,
+    cancel_event: threading.Event | None = None,
+) -> bool:
+    """Acquire ``lock`` respecting an absolute ``deadline`` and ``cancel_event``.
+
+    Returns ``True`` only when ``lock`` is held and cancellation had not already
+    fired; returns ``False`` with ``lock`` unheld if cancelled or timed out.
+    """
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            wait = min(remaining, _LOCK_POLL_SLICE) if cancel_event is not None else remaining
+            if lock.acquire(timeout=wait):
+                if cancel_event is not None and cancel_event.is_set():
+                    lock.release()
+                    return False
+                return True
+        elif cancel_event is not None:
+            if lock.acquire(timeout=_LOCK_POLL_SLICE):
+                if cancel_event.is_set():
+                    lock.release()
+                    return False
+                return True
+        else:
+            lock.acquire()
+            return True
 
 
 class AcpRpcError(Exception):
@@ -35,6 +75,10 @@ class AcpRpcError(Exception):
         self.rpc_message = message
         self.data = data
         super().__init__(f"{method} failed ({code}): {message}")
+
+
+class AcpWriteUncertainError(ConnectionError):
+    """Transport write failed after bytes may already have reached ``agy``."""
 
 
 class AcpClient:
@@ -69,12 +113,15 @@ class AcpClient:
         self._permission_params: dict[Any, dict] = {}
         self._stdin_open = True
         self._stdin_closed = False
+        self._fallback_abandoned = False
+        self._fallback_cond = threading.Condition(self._lock)
         self._stdin_fd = self._init_selectable_stdin(stdin)
         self._next_id = 1
         self._pending: dict[Any, queue.Queue] = {}
         self._turn_ids: set[Any] = set()
         self._methods: dict[Any, str] = {}
         self._turn_queue: queue.Queue | None = None
+        self._turn_cancel_event: threading.Event | None = None
         self._server_q: queue.Queue = queue.Queue()
         self._terminating = False
         self._eof_published = False
@@ -83,6 +130,7 @@ class AcpClient:
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_w, False)
         self._write_wake_r, self._write_wake_w = os.pipe()
+        os.set_blocking(self._write_wake_r, False)
         os.set_blocking(self._write_wake_w, False)
         self._reader = threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True)
         self._reader.start()
@@ -100,6 +148,12 @@ class AcpClient:
         except (OSError, ValueError, AttributeError):
             pass
         return -1
+
+    @property
+    def transport_retired(self) -> bool:
+        """True once a fallback stream write was abandoned or uncertain and stdin retired."""
+        with self._lock:
+            return self._fallback_abandoned
 
     def initialize_params(self) -> dict[str, Any]:
         """``initialize`` params. ``protocolVersion`` is the integer 1."""
@@ -121,6 +175,15 @@ class AcpClient:
         if terminal_exc is not None and turn_queue is not None:
             turn_queue.put(("eof", terminal_exc))
 
+    def set_turn_cancel_event(self, event: threading.Event | None) -> None:
+        """Attach or clear the active turn's cancellation event for bounded writes."""
+        with self._lock:
+            self._turn_cancel_event = event
+
+    def _current_turn_cancel_event(self) -> threading.Event | None:
+        with self._lock:
+            return self._turn_cancel_event
+
     def request(self, method: str, params: dict | None, timeout: float) -> dict:
         """Send one request and return its ``result``.
 
@@ -136,14 +199,27 @@ class AcpClient:
         with self._lock:
             if self._terminating:
                 raise self._terminal_exc or EOFError("agy stdout closed")
-            if not self._stdin_open:
+            if self._fallback_abandoned or not self._stdin_open:
                 raise ConnectionError("stdin is closed")
             msg_id = self._next_id
             self._next_id += 1
             self._pending[msg_id] = waiter
             self._methods[msg_id] = method
         message = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}
-        if not self._write_message(message):
+        write_timeout = max(float(timeout), 0.0)
+        try:
+            written = self._dispatch_write_message(message, write_timeout=write_timeout)
+        except AcpWriteUncertainError:
+            with self._lock:
+                self._pending.pop(msg_id, None)
+                self._methods.pop(msg_id, None)
+            raise
+        except BaseException:
+            with self._lock:
+                self._pending.pop(msg_id, None)
+                self._methods.pop(msg_id, None)
+            raise
+        if not written:
             with self._lock:
                 self._pending.pop(msg_id, None)
                 self._methods.pop(msg_id, None)
@@ -164,11 +240,27 @@ class AcpClient:
             raise body
         return body
 
-    def send_request(self, method: str, params: dict | None) -> Any:
+    def send_request(
+        self,
+        method: str,
+        params: dict | None,
+        *,
+        pre_write_event: tuple | None = None,
+        on_allocated: Callable[[Any], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> Any:
         """Send a request whose response is delivered on the registered queue.
 
-        The queue event is ``("done", result)``, ``("error", exc)``, or
-        ``("eof", exc)``. This does not block for the response.
+        The queue event is ``("done", result, msg_id)``, ``("error", exc, msg_id)``,
+        or ``("eof", exc)``. ``on_allocated(msg_id)`` (when supplied) runs outside
+        ``_lock`` strictly before ``pre_write_event`` and before any bytes hit
+        stdin; if it raises, ``msg_id`` is cleaned up and nothing is written.
+        When ``pre_write_event`` is given and a turn queue is registered,
+        ``(*pre_write_event, msg_id)`` is enqueued strictly after
+        ``on_allocated`` and strictly before any bytes are written to stdin.
+        This does not block for the response.
         """
         self._reject_forbidden(method)
         if params is None:
@@ -178,14 +270,44 @@ class AcpClient:
         with self._lock:
             if self._terminating:
                 raise self._terminal_exc or EOFError("agy stdout closed")
-            if not self._stdin_open:
+            if self._fallback_abandoned or not self._stdin_open:
                 raise ConnectionError("stdin is closed")
             msg_id = self._next_id
             self._next_id += 1
             self._turn_ids.add(msg_id)
             self._methods[msg_id] = method
+        if on_allocated is not None:
+            try:
+                on_allocated(msg_id)
+            except BaseException:
+                with self._lock:
+                    self._turn_ids.discard(msg_id)
+                    self._methods.pop(msg_id, None)
+                raise
+        if pre_write_event is not None:
+            with self._lock:
+                turn_queue = self._turn_queue
+            if turn_queue is not None:
+                turn_queue.put((*pre_write_event, msg_id))
         message = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}
-        if not self._write_message(message):
+        try:
+            written = self._dispatch_write_message(
+                message,
+                cancel_event=cancel_event,
+                write_timeout=write_timeout,
+                deadline=deadline,
+            )
+        except AcpWriteUncertainError:
+            with self._lock:
+                self._turn_ids.discard(msg_id)
+                self._methods.pop(msg_id, None)
+            raise
+        except BaseException:
+            with self._lock:
+                self._turn_ids.discard(msg_id)
+                self._methods.pop(msg_id, None)
+            raise
+        if not written:
             with self._lock:
                 self._turn_ids.discard(msg_id)
                 self._methods.pop(msg_id, None)
@@ -195,7 +317,27 @@ class AcpClient:
             raise ConnectionError("failed to write request")
         return msg_id
 
-    def notify(self, method: str, params: dict | None) -> None:
+    def discard_turn_ids(self, ids: Iterable[Any]) -> None:
+        """Drop turn-scoped request ids so late responses cannot leak into later turns."""
+        snapshot = list(ids)
+        if not snapshot:
+            return
+        with self._lock:
+            for msg_id in snapshot:
+                if msg_id is None:
+                    continue
+                self._turn_ids.discard(msg_id)
+                if msg_id not in self._pending:
+                    self._methods.pop(msg_id, None)
+
+    def notify(
+        self,
+        method: str,
+        params: dict | None,
+        *,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
         """Send a JSON-RPC notification. Notifications have no id."""
         self._reject_forbidden(method)
         if params is None:
@@ -203,7 +345,9 @@ class AcpClient:
         if not isinstance(params, dict):
             raise TypeError("params must be a dict")
         message = {"jsonrpc": "2.0", "method": method, "params": params}
-        if not self._write_message(message):
+        if not self._dispatch_write_message(
+            message, write_timeout=write_timeout, deadline=deadline
+        ):
             raise ConnectionError("failed to write notification")
 
     def iter_server_requests(self) -> Iterator[dict]:
@@ -222,16 +366,26 @@ class AcpClient:
         self._close_stdin_synced()
 
     def _close_stdin_synced(self) -> None:
+        with self._lock:
+            if self._stdin_closed:
+                return
+            if self._fallback_abandoned:
+                self._stdin_closed = True
+                self._stdin_fd = -1
+                return
         with self._write_lock:
             with self._lock:
                 if self._stdin_closed:
                     return
                 self._stdin_closed = True
                 self._stdin_fd = -1
+                if self._fallback_abandoned:
+                    return
                 stdin = self._stdin
             try:
-                if stdin is not None:
-                    stdin.close()
+                close = getattr(stdin, "close", None)
+                if callable(close):
+                    close()
             except (OSError, ValueError):
                 pass
 
@@ -254,15 +408,26 @@ class AcpClient:
         self._close_fd(wr)
         self._close_fd(ww)
 
+    def wake_writer(self) -> None:
+        """Wake any thread currently blocked waiting for stdin writability."""
+        self._signal_writer()
+
     def _signal_writer(self) -> None:
         with self._lock:
             fd = self._write_wake_w
+            self._fallback_cond.notify_all()
         if fd < 0:
             return
         try:
             os.write(fd, b"\x00")
         except OSError:
             pass
+
+    def _retire_fallback_transport(self) -> None:
+        with self._lock:
+            self._fallback_abandoned = True
+            self._stdin_open = False
+        self._signal_writer()
 
     def _signal_reader(self) -> None:
         # Closing the stdout read end does not wake a thread blocked in os.read.
@@ -296,21 +461,42 @@ class AcpClient:
         Only the caller that receives True may write the permission result.
         """
         with self._lock:
-            if self._terminating or not self._stdin_open or req_id in self._claimed_permission_ids:
+            if (
+                self._terminating
+                or self._fallback_abandoned
+                or not self._stdin_open
+                or req_id in self._claimed_permission_ids
+            ):
                 return False
             self._claimed_permission_ids.add(req_id)
             self._owners[req_id] = threading.get_ident()
             return True
 
-    def send_permission_result(self, req_id: Any, result: dict) -> bool:
+    def send_permission_result(
+        self,
+        req_id: Any,
+        result: dict,
+        *,
+        write_timeout: float | None = _DEFAULT_PERMISSION_WRITE_TIMEOUT,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         """Write one JSON-RPC result for ``req_id``.
 
         Succeeds for the thread that won ``claim_permission``, or claims and
         writes atomically when nobody has claimed yet. A losing caller and a
-        second call both return False and do not touch stdin.
+        second call both return False and do not touch stdin. Writes are bounded
+        by ``write_timeout`` / ``deadline`` and honour ``cancel_event`` (or the
+        active turn's cancel event) so a wedged pipe never holds ``_frame_lock``
+        indefinitely.
         """
         with self._lock:
-            if req_id in self._responded or self._terminating or not self._stdin_open:
+            if (
+                req_id in self._responded
+                or self._terminating
+                or self._fallback_abandoned
+                or not self._stdin_open
+            ):
                 return False
             owner = self._owners.get(req_id)
             me = threading.get_ident()
@@ -322,10 +508,27 @@ class AcpClient:
             elif owner != me:
                 return False
             self._responded.add(req_id)
+            effective_cancel = (
+                cancel_event if cancel_event is not None else self._turn_cancel_event
+            )
             message = {"jsonrpc": "2.0", "id": req_id, "result": result}
-        return self._write_message(message)
+        try:
+            return self._dispatch_write_message(
+                message,
+                cancel_event=effective_cancel,
+                write_timeout=write_timeout,
+                deadline=deadline,
+            )
+        except AcpWriteUncertainError:
+            return False
 
-    def fail_unclaimed(self, outcome: str) -> None:
+    def fail_unclaimed(
+        self,
+        outcome: str,
+        *,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
         """Claim every tracked unanswered permission id and write one result each.
 
         ``outcome`` is ``cancelled`` or ``reject_once``. Ids already claimed by
@@ -334,6 +537,12 @@ class AcpClient:
         """
         if outcome not in {"cancelled", "reject_once"}:
             raise ValueError("outcome must be 'cancelled' or 'reject_once'")
+        if deadline is not None:
+            effective_deadline: float | None = float(deadline)
+        elif write_timeout is not None:
+            effective_deadline = time.monotonic() + max(float(write_timeout), 0.0)
+        else:
+            effective_deadline = None
         messages: list[dict] = []
         with self._lock:
             for req_id in self._tracked:
@@ -341,14 +550,19 @@ class AcpClient:
                     continue
                 self._claimed_permission_ids.add(req_id)
                 self._responded.add(req_id)
-                if self._stdin_open and not self._terminating:
+                if self._stdin_open and not self._terminating and not self._fallback_abandoned:
                     messages.append({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": self._failure_result(req_id, outcome),
                     })
         for message in messages:
-            self._write_message(message)
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                break
+            try:
+                self._dispatch_write_message(message, deadline=effective_deadline)
+            except AcpWriteUncertainError:
+                pass
 
     def _failure_result(self, req_id: Any, outcome: str) -> dict:
         if outcome == "cancelled":
@@ -371,78 +585,441 @@ class AcpClient:
         if method in _FORBIDDEN_METHODS:
             raise ValueError(f"method is not sent by hermes-agy: {method}")
 
-    def _write_message(self, message: dict) -> bool:
+    def _dispatch_write_message(
+        self,
+        message: dict,
+        *,
+        cancel_event: threading.Event | None = None,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        writer = self._write_message
+        if getattr(writer, "__func__", None) is _ORIG_WRITE_MESSAGE:
+            return writer(
+                message,
+                cancel_event=cancel_event,
+                write_timeout=write_timeout,
+                deadline=deadline,
+            )
+        kwargs: dict[str, Any] = {}
+        if cancel_event is not None or write_timeout is not None or deadline is not None:
+            try:
+                params = inspect.signature(writer).parameters
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                params = {}
+                has_var_kw = False
+            if cancel_event is not None and ("cancel_event" in params or has_var_kw):
+                kwargs["cancel_event"] = cancel_event
+            if deadline is not None and ("deadline" in params or has_var_kw):
+                kwargs["deadline"] = deadline
+            if write_timeout is not None and ("write_timeout" in params or has_var_kw):
+                kwargs["write_timeout"] = write_timeout
+            elif (
+                deadline is not None
+                and "deadline" not in params
+                and ("write_timeout" in params or has_var_kw)
+            ):
+                kwargs["write_timeout"] = max(0.0, deadline - time.monotonic())
+        return writer(message, **kwargs)
+
+    def _write_message(
+        self,
+        message: dict,
+        *,
+        cancel_event: threading.Event | None = None,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         # NDJSON only: one JSON object and a newline. No Content-Length framing.
         line = json.dumps(message, separators=_JSON_SEPARATORS) + "\n"
         data = line.encode("utf-8")
-        with self._frame_lock:
+        if deadline is not None:
+            effective_deadline: float | None = float(deadline)
+        elif write_timeout is not None:
+            effective_deadline = time.monotonic() + max(float(write_timeout), 0.0)
+        else:
+            effective_deadline = None
+        with self._lock:
+            if self._fallback_abandoned:
+                return False
+        if not _acquire_lock_bounded(
+            self._frame_lock,
+            deadline=effective_deadline,
+            cancel_event=cancel_event,
+        ):
+            return False
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                return False
             with self._lock:
-                if self._terminating or not self._stdin_open or self._stdin_closed:
+                if (
+                    self._terminating
+                    or self._fallback_abandoned
+                    or not self._stdin_open
+                    or self._stdin_closed
+                ):
                     return False
                 stdin_fd = self._stdin_fd
             if stdin_fd >= 0:
-                return self._write_selectable(data)
-            return self._write_stream(data, line)
+                return self._write_selectable(
+                    data,
+                    cancel_event=cancel_event,
+                    deadline=effective_deadline,
+                )
+            return self._write_stream(
+                data,
+                line,
+                cancel_event=cancel_event,
+                deadline=effective_deadline,
+            )
+        finally:
+            self._frame_lock.release()
 
-    def _write_selectable(self, data: bytes) -> bool:
+    def _write_selectable(
+        self,
+        data: bytes,
+        *,
+        cancel_event: threading.Event | None = None,
+        write_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         view = memoryview(data)
         offset = 0
+        if deadline is not None:
+            effective_deadline: float | None = float(deadline)
+        elif write_timeout is not None:
+            effective_deadline = time.monotonic() + max(float(write_timeout), 0.0)
+        else:
+            effective_deadline = None
+
+        def _fail(cause: BaseException | None = None) -> bool:
+            if offset > 0:
+                err = AcpWriteUncertainError("partial write to agy stdin; delivery uncertain")
+                if cause is not None:
+                    raise err from cause
+                raise err
+            return False
+
         while offset < len(view):
+            if cancel_event is not None and cancel_event.is_set():
+                return _fail()
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                return _fail()
             with self._lock:
                 if self._terminating or not self._stdin_open or self._stdin_closed:
-                    return False
+                    return _fail()
                 wake_r = self._write_wake_r
                 stdin_fd = self._stdin_fd
             if stdin_fd < 0 or wake_r < 0:
-                return False
+                return _fail()
+            sel_timeout: float | None = None
+            if effective_deadline is not None:
+                remaining = effective_deadline - time.monotonic()
+                if remaining <= 0:
+                    return _fail()
+                sel_timeout = remaining
+            if cancel_event is not None:
+                sel_timeout = (
+                    _LOCK_POLL_SLICE
+                    if sel_timeout is None
+                    else min(sel_timeout, _LOCK_POLL_SLICE)
+                )
             try:
-                ready_r, ready_w, _ = select.select([wake_r], [stdin_fd], [])
-            except (OSError, ValueError):
-                return False
+                if sel_timeout is None:
+                    ready_r, ready_w, _ = select.select([wake_r], [stdin_fd], [])
+                else:
+                    ready_r, ready_w, _ = select.select([wake_r], [stdin_fd], [], sel_timeout)
+            except (OSError, ValueError) as exc:
+                return _fail(exc)
             if wake_r in ready_r:
-                return False
-            if stdin_fd not in ready_w:
-                continue
-            with self._write_lock:
+                try:
+                    while os.read(wake_r, 64):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+                if cancel_event is not None and cancel_event.is_set():
+                    return _fail()
+                if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                    return _fail()
                 with self._lock:
                     if self._terminating or not self._stdin_open or self._stdin_closed:
-                        return False
+                        return _fail()
+                if stdin_fd not in ready_w:
+                    continue
+            if cancel_event is not None and cancel_event.is_set():
+                return _fail()
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                return _fail()
+            if stdin_fd not in ready_w:
+                continue
+            if not _acquire_lock_bounded(
+                self._write_lock,
+                deadline=effective_deadline,
+                cancel_event=cancel_event,
+            ):
+                return _fail()
+            try:
+                if cancel_event is not None and cancel_event.is_set():
+                    return _fail()
+                if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                    return _fail()
+                with self._lock:
+                    if self._terminating or not self._stdin_open or self._stdin_closed:
+                        return _fail()
                     fd = self._stdin_fd
                 if fd < 0:
-                    return False
+                    return _fail()
                 try:
                     written = os.write(fd, view[offset:])
                 except BlockingIOError:
                     continue
-                except (OSError, ValueError, BrokenPipeError):
-                    return False
+                except (OSError, ValueError, BrokenPipeError) as exc:
+                    return _fail(exc)
+            finally:
+                self._write_lock.release()
             if written <= 0:
-                return False
+                return _fail()
             offset += written
         return True
 
-    def _write_stream(self, data: bytes, line: str) -> bool:
+    def _write_stream(
+        self,
+        data: bytes,
+        line: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         """Fallback writer strictly for non-OS/in-memory streams without ``fileno()``.
 
         All real OS pipes have a valid file descriptor and use the non-blocking
-        selectable path ``_write_selectable()`` instead.
+        selectable path ``_write_selectable()`` instead. When ``deadline`` or
+        ``cancel_event`` is supplied, the stream write+flush runs on a dedicated
+        daemon worker thread so even a single blocking ``write()`` or ``flush()``
+        cannot stall the caller past its budget; on abandonment, the transport is
+        permanently retired before releasing locks.
         """
-        with self._write_lock:
+        with self._lock:
+            if (
+                self._terminating
+                or self._fallback_abandoned
+                or not self._stdin_open
+                or self._stdin_closed
+            ):
+                return False
+        if not _acquire_lock_bounded(
+            self._write_lock,
+            deadline=deadline,
+            cancel_event=cancel_event,
+        ):
+            return False
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
             with self._lock:
-                if self._terminating or not self._stdin_open or self._stdin_closed:
+                if (
+                    self._terminating
+                    or self._fallback_abandoned
+                    or not self._stdin_open
+                    or self._stdin_closed
+                ):
                     return False
                 stdin = self._stdin
-            try:
-                try:
-                    stdin.write(data)
-                except TypeError:
-                    stdin.write(line)
-                flush = getattr(stdin, "flush", None)
-                if flush is not None:
-                    flush()
-                return True
-            except (OSError, ValueError, BrokenPipeError):
+            if stdin is None:
                 return False
+            use_text = (
+                isinstance(stdin, io.TextIOBase)
+                or getattr(stdin, "encoding", None) is not None
+            )
+            payload: bytes | str = line if use_text else data
+
+            def _do_write(
+                abandoned_event: threading.Event | None = None,
+                state_box: dict[str, Any] | None = None,
+            ) -> bool:
+                remaining: bytes | str = payload
+                wrote_any = False
+                try:
+                    while remaining:
+                        if abandoned_event is not None and abandoned_event.is_set():
+                            return False
+                        if cancel_event is not None and cancel_event.is_set():
+                            if wrote_any:
+                                self._retire_fallback_transport()
+                                raise AcpWriteUncertainError(
+                                    "fallback stream write cancelled mid-frame; transport retired"
+                                )
+                            return False
+                        if deadline is not None and time.monotonic() >= deadline:
+                            if wrote_any:
+                                self._retire_fallback_transport()
+                                raise AcpWriteUncertainError(
+                                    "fallback stream write exceeded deadline mid-frame; transport retired"
+                                )
+                            return False
+                        with self._lock:
+                            if abandoned_event is not None and abandoned_event.is_set():
+                                return False
+                            closed_state = (
+                                self._terminating
+                                or self._fallback_abandoned
+                                or not self._stdin_open
+                                or self._stdin_closed
+                            )
+                            if not closed_state and state_box is not None:
+                                state_box["invoked"] = True
+                        if closed_state:
+                            if wrote_any:
+                                self._retire_fallback_transport()
+                                raise AcpWriteUncertainError(
+                                    "fallback stream closed mid-frame; transport retired"
+                                )
+                            return False
+                        written = stdin.write(remaining)
+                        if (
+                            isinstance(written, bool)
+                            or not isinstance(written, int)
+                            or written <= 0
+                            or written > len(remaining)
+                        ):
+                            self._retire_fallback_transport()
+                            raise AcpWriteUncertainError(
+                                f"fallback stream write returned invalid count {written!r}; delivery uncertain"
+                            )
+                        wrote_any = True
+                        remaining = remaining[written:]
+                    if abandoned_event is not None and abandoned_event.is_set():
+                        return False
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._retire_fallback_transport()
+                        raise AcpWriteUncertainError(
+                            "fallback stream write cancelled before flush; transport retired"
+                        )
+                    if deadline is not None and time.monotonic() >= deadline:
+                        self._retire_fallback_transport()
+                        raise AcpWriteUncertainError(
+                            "fallback stream write exceeded deadline before flush; transport retired"
+                        )
+                    with self._lock:
+                        if abandoned_event is not None and abandoned_event.is_set():
+                            return False
+                        closed_state = (
+                            self._terminating
+                            or self._fallback_abandoned
+                            or not self._stdin_open
+                            or self._stdin_closed
+                        )
+                    if closed_state:
+                        self._retire_fallback_transport()
+                        raise AcpWriteUncertainError(
+                            "fallback stream closed before flush; transport retired"
+                        )
+                    flush = getattr(stdin, "flush", None)
+                    if callable(flush):
+                        flush()
+                except AcpWriteUncertainError:
+                    raise
+                except Exception as exc:
+                    self._retire_fallback_transport()
+                    raise AcpWriteUncertainError(
+                        f"fallback stream write failed; delivery uncertain: {exc}"
+                    ) from exc
+                return True
+
+            if deadline is None and cancel_event is None:
+                return _do_write()
+
+            abandoned_event = threading.Event()
+            worker_state: dict[str, Any] = {
+                "done": False,
+                "invoked": False,
+                "result": False,
+                "exc": None,
+            }
+
+            def _worker() -> None:
+                res = False
+                exc: BaseException | None = None
+                try:
+                    res = _do_write(abandoned_event, worker_state)
+                except BaseException as err:
+                    exc = err
+                finally:
+                    with self._lock:
+                        worker_state["result"] = res
+                        worker_state["exc"] = exc
+                        worker_state["done"] = True
+                        self._fallback_cond.notify_all()
+
+            threading.Thread(
+                target=_worker,
+                name="agy-acp-fallback-write",
+                daemon=True,
+            ).start()
+
+            abandon_triggered = False
+            abandon_invoked = False
+            with self._lock:
+                while not worker_state["done"]:
+                    closed_or_terminating = (
+                        self._terminating
+                        or self._fallback_abandoned
+                        or not self._stdin_open
+                        or self._stdin_closed
+                    )
+                    cancelled = cancel_event is not None and cancel_event.is_set()
+                    expired = deadline is not None and time.monotonic() >= deadline
+                    if closed_or_terminating or cancelled or expired:
+                        abandoned_event.set()
+                        abandon_triggered = True
+                        abandon_invoked = bool(worker_state["invoked"])
+                        if abandon_invoked:
+                            self._fallback_abandoned = True
+                            self._stdin_open = False
+                            self._fallback_cond.notify_all()
+                        break
+                    if deadline is not None:
+                        remaining_wait = deadline - time.monotonic()
+                        if remaining_wait <= 0:
+                            abandoned_event.set()
+                            abandon_triggered = True
+                            abandon_invoked = bool(worker_state["invoked"])
+                            if abandon_invoked:
+                                self._fallback_abandoned = True
+                                self._stdin_open = False
+                                self._fallback_cond.notify_all()
+                            break
+                        wait = (
+                            min(remaining_wait, _LOCK_POLL_SLICE)
+                            if cancel_event is not None
+                            else remaining_wait
+                        )
+                    else:
+                        wait = _LOCK_POLL_SLICE
+                    self._fallback_cond.wait(timeout=wait)
+                done = bool(worker_state["done"])
+                worker_result = bool(worker_state["result"])
+                worker_exc = worker_state["exc"]
+
+            if abandon_triggered and not done:
+                if abandon_invoked:
+                    self._signal_writer()
+                    raise AcpWriteUncertainError(
+                        "fallback stream write exceeded deadline or was cancelled; transport retired"
+                    )
+                return False
+            if worker_exc is not None:
+                raise worker_exc
+            return worker_result
+        finally:
+            self._write_lock.release()
 
     def _emit(self, event: tuple) -> None:
         with self._lock:
@@ -569,21 +1146,22 @@ class AcpClient:
         if error is not None:
             if not isinstance(error, dict):
                 error = {"code": None, "message": str(error)}
-            event: tuple = (
-                "error",
-                AcpRpcError(
-                    method,
-                    error.get("code"),
-                    str(error.get("message") or ""),
-                    error.get("data"),
-                ),
+            exc = AcpRpcError(
+                method,
+                error.get("code"),
+                str(error.get("message") or ""),
+                error.get("data"),
             )
-        else:
-            event = ("done", message.get("result"))
+            if waiter is not None:
+                waiter.put(("error", exc))
+            elif is_turn:
+                self._emit(("error", exc, msg_id))
+            return
+        result = message.get("result")
         if waiter is not None:
-            waiter.put(event)
+            waiter.put(("done", result))
         elif is_turn:
-            self._emit(event)
+            self._emit(("done", result, msg_id))
 
     def _finish(self, exc: BaseException) -> None:
         eof = exc if isinstance(exc, BaseException) else EOFError("agy stdout closed")
@@ -608,3 +1186,6 @@ class AcpClient:
         if turn_queue is not None:
             turn_queue.put(("eof", eof))
         self._server_q.put(None)
+
+
+_ORIG_WRITE_MESSAGE = AcpClient._write_message

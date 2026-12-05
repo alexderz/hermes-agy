@@ -79,6 +79,7 @@ class TurnProjection:
     context_window: int | None = None
     session_title: str | None = None
     available_commands: list[dict[str, Any]] = field(default_factory=list)
+    leading_steers: tuple[str, ...] = ()
 
 
 @dataclass
@@ -321,7 +322,10 @@ class AcpTurnProjector:
         )
         self._current_text_parts: list[str] = []
         self._pending_reasoning_parts: list[str] = []
+        self._deferred_steers: list[tuple[Any, str]] = []
+        self._leading_steers: list[tuple[Any, str]] = []
         self._projected_messages: list[dict[str, Any]] = []
+        self._user_steer_segments: dict[int, list[tuple[Any, str]]] = {}
         self._tools: dict[str, _ToolState] = {}
         self._last_interim_text = ""
         self._saw_tool_call = False
@@ -337,6 +341,13 @@ class AcpTurnProjector:
     def saw_tool_activity(self) -> bool:
         """True once any tool call notification was observed during this turn."""
         return self._saw_tool_call
+
+    @property
+    def leading_steers(self) -> tuple[str, ...]:
+        """Scrubbed steers that preceded any assistant/tool row in this turn."""
+        if self._finished is not None:
+            return self._finished.leading_steers
+        return tuple(text for _sid, text in self._leading_steers)
 
     # -- notification entry points -------------------------------------
 
@@ -365,6 +376,65 @@ class AcpTurnProjector:
         del params
         touch_activity(self._agent, "agy acp: session/request_permission")
 
+    def on_user_steer(self, text: str, *, steer_id: Any = None) -> None:
+        """Record a mid-turn user steer without dropping text or breaking alternation."""
+        if not isinstance(text, str) or not text.strip():
+            return
+        touch_activity(self._agent, "user steer")
+        scrubbed = scrub_exact_text(text, self._extra_secrets) if self._extra_secrets else text
+        entry = (steer_id, scrubbed)
+        if self._has_incomplete_tools():
+            self._deferred_steers.append(entry)
+            return
+        self._flush_interim_text()
+        if not self._append_or_merge_user_steer([entry]):
+            self._leading_steers.append(entry)
+
+    def retract_user_steer(self, steer_id: Any) -> bool:
+        """Remove a definitively rejected steer tagged with ``steer_id`` from all buffers.
+
+        Rebuilds merged user rows from their remaining segments, or deletes the
+        user row when empty while preserving strict role alternation.
+        """
+        if steer_id is None or self._finished is not None:
+            return False
+        removed = False
+
+        if self._deferred_steers:
+            kept_deferred = [item for item in self._deferred_steers if item[0] != steer_id]
+            if len(kept_deferred) != len(self._deferred_steers):
+                self._deferred_steers = kept_deferred
+                removed = True
+
+        if self._leading_steers:
+            kept_leading = [item for item in self._leading_steers if item[0] != steer_id]
+            if len(kept_leading) != len(self._leading_steers):
+                self._leading_steers = kept_leading
+                removed = True
+
+        idx = 0
+        while idx < len(self._projected_messages):
+            row = self._projected_messages[idx]
+            segments = self._user_steer_segments.get(id(row))
+            if segments is None:
+                idx += 1
+                continue
+            kept_segments = [item for item in segments if item[0] != steer_id]
+            if len(kept_segments) == len(segments):
+                idx += 1
+                continue
+            removed = True
+            if kept_segments:
+                self._user_steer_segments[id(row)] = kept_segments
+                row["content"] = "\n\n".join(text for _sid, text in kept_segments)
+                idx += 1
+                continue
+            self._user_steer_segments.pop(id(row), None)
+            self._projected_messages.pop(idx)
+            self._repair_alternation_at(idx)
+
+        return removed
+
     # -- streaming -----------------------------------------------------
 
     def _on_agent_message_chunk(self, update: dict[str, Any]) -> None:
@@ -372,6 +442,8 @@ class AcpTurnProjector:
         if not text:
             return
         touch_activity(self._agent, "agy acp: agent_message_chunk")
+        if self._deferred_steers and not self._has_incomplete_tools():
+            self._flush_deferred_steers()
         self._current_text_parts.append(text)
         fire = getattr(self._agent, "_fire_stream_delta", None)
         if callable(fire):
@@ -494,6 +566,8 @@ class AcpTurnProjector:
         self._projected_messages.append(tool_msg)
         self._tool_iterations += 1
         active.completed_emitted = True
+        if self._deferred_steers and not self._has_incomplete_tools():
+            self._flush_deferred_steers()
 
     # -- metadata ------------------------------------------------------
 
@@ -523,17 +597,35 @@ class AcpTurnProjector:
         if self._finished is not None:
             return self._finished
 
+        if self._deferred_steers:
+            self._flush_deferred_steers()
+
+        leading = [text for _sid, text in self._leading_steers]
+        if self._deferred_steers:
+            leading.extend(text for _sid, text in self._deferred_steers)
+            self._deferred_steers.clear()
+        self._leading_steers.clear()
+
         trailing = "".join(self._current_text_parts)
         self._current_text_parts.clear()
         reasoning = self._take_reasoning()
 
         if trailing:
-            self._append_assistant(trailing, reasoning)
-            final_response = trailing
+            final_response = self._append_assistant(trailing, reasoning)
         elif self._saw_tool_call:
             final_response = self._last_interim_text
             if not self._projected_messages or self._projected_messages[-1].get("role") != "assistant":
                 self._append_assistant(final_response, reasoning)
+        elif self._is_plain_assistant_tail():
+            tail = self._projected_messages[-1]
+            final_response = str(tail.get("content") or "")
+            if reasoning:
+                prev_reasoning = tail.get("reasoning")
+                tail["reasoning"] = (
+                    f"{prev_reasoning}\n\n{reasoning}"
+                    if isinstance(prev_reasoning, str) and prev_reasoning
+                    else reasoning
+                )
         else:
             final_response = ""
             self._append_assistant("", reasoning)
@@ -549,6 +641,7 @@ class AcpTurnProjector:
             context_window=self._context_window,
             session_title=self._session_title,
             available_commands=list(self._available_commands),
+            leading_steers=tuple(leading),
         )
         return self._finished
 
@@ -595,13 +688,48 @@ class AcpTurnProjector:
                 }
             )
 
+        if self._deferred_steers:
+            merged_steer = "\n\n".join(text for _sid, text in self._deferred_steers)
+            if rows:
+                if rows[-1].get("role") == "user":
+                    existing = rows[-1].get("content")
+                    rows[-1]["content"] = (
+                        f"{existing}\n\n{merged_steer}"
+                        if isinstance(existing, str) and existing
+                        else merged_steer
+                    )
+                else:
+                    rows.append({"role": "user", "content": merged_steer})
+            else:
+                self._leading_steers.extend(self._deferred_steers)
+            self._deferred_steers.clear()
+
         trailing = "".join(self._current_text_parts)
         self._current_text_parts.clear()
         if trailing:
-            row: dict[str, Any] = {"role": "assistant", "content": trailing}
-            if reasoning:
-                row["reasoning"] = reasoning
-            rows.append(row)
+            if (
+                rows
+                and rows[-1].get("role") == "assistant"
+                and not rows[-1].get("tool_calls")
+            ):
+                prev_text = rows[-1].get("content")
+                rows[-1]["content"] = (
+                    f"{prev_text}\n\n{trailing}"
+                    if isinstance(prev_text, str) and prev_text
+                    else trailing
+                )
+                if reasoning:
+                    prev_reasoning = rows[-1].get("reasoning")
+                    rows[-1]["reasoning"] = (
+                        f"{prev_reasoning}\n\n{reasoning}"
+                        if isinstance(prev_reasoning, str) and prev_reasoning
+                        else reasoning
+                    )
+            else:
+                row: dict[str, Any] = {"role": "assistant", "content": trailing}
+                if reasoning:
+                    row["reasoning"] = reasoning
+                rows.append(row)
 
         self._reset_streamed_text()
         return rows
@@ -652,11 +780,115 @@ class AcpTurnProjector:
             logger.debug("display exact scrub failed", exc_info=True)
             return "<REDACTED>"
 
-    def _append_assistant(self, content: str, reasoning: str) -> None:
+    def _has_incomplete_tools(self) -> bool:
+        return any(not active.completed_emitted for active in self._tools.values())
+
+    def _is_plain_assistant_row(self, row: dict[str, Any]) -> bool:
+        return row.get("role") == "assistant" and not row.get("tool_calls")
+
+    def _is_plain_assistant_tail(self) -> bool:
+        return bool(self._projected_messages) and self._is_plain_assistant_row(
+            self._projected_messages[-1]
+        )
+
+    def _repair_alternation_at(self, idx: int) -> None:
+        """Preserve role alternation after deleting a retracted user row at ``idx``."""
+        while self._projected_messages and self._projected_messages[0].get("role") == "user":
+            leading_row = self._projected_messages.pop(0)
+            segs = self._user_steer_segments.pop(id(leading_row), None)
+            if segs:
+                self._leading_steers.extend(segs)
+            else:
+                text = leading_row.get("content")
+                if isinstance(text, str) and text:
+                    self._leading_steers.append((None, text))
+            if idx > 0:
+                idx -= 1
+        if idx <= 0 or idx >= len(self._projected_messages):
+            return
+        prev_row = self._projected_messages[idx - 1]
+        next_row = self._projected_messages[idx]
+        if prev_row.get("role") == "user" and next_row.get("role") == "user":
+            prev_segs = self._user_steer_segments.get(id(prev_row))
+            if prev_segs is None:
+                prev_text = prev_row.get("content")
+                prev_segs = [(None, prev_text)] if isinstance(prev_text, str) and prev_text else []
+                self._user_steer_segments[id(prev_row)] = prev_segs
+            next_segs = self._user_steer_segments.pop(id(next_row), None)
+            if next_segs is None:
+                next_text = next_row.get("content")
+                next_segs = [(None, next_text)] if isinstance(next_text, str) and next_text else []
+            prev_segs.extend(next_segs)
+            prev_row["content"] = "\n\n".join(text for _sid, text in prev_segs)
+            self._projected_messages.pop(idx)
+        elif self._is_plain_assistant_row(prev_row) and self._is_plain_assistant_row(next_row):
+            prev_text = prev_row.get("content")
+            next_text = next_row.get("content")
+            if isinstance(prev_text, str) and prev_text and isinstance(next_text, str) and next_text:
+                prev_row["content"] = f"{prev_text}\n\n{next_text}"
+            elif isinstance(next_text, str) and next_text:
+                prev_row["content"] = next_text
+            next_reasoning = next_row.get("reasoning")
+            if isinstance(next_reasoning, str) and next_reasoning:
+                prev_reasoning = prev_row.get("reasoning")
+                prev_row["reasoning"] = (
+                    f"{prev_reasoning}\n\n{next_reasoning}"
+                    if isinstance(prev_reasoning, str) and prev_reasoning
+                    else next_reasoning
+                )
+            self._projected_messages.pop(idx)
+
+    def _append_or_merge_user_steer(self, segments: list[tuple[Any, str]]) -> bool:
+        if not self._projected_messages or not segments:
+            return False
+        last = self._projected_messages[-1]
+        if last.get("role") == "user":
+            row_segments = self._user_steer_segments.get(id(last))
+            if row_segments is None:
+                existing = last.get("content")
+                row_segments = [(None, existing)] if isinstance(existing, str) and existing else []
+                self._user_steer_segments[id(last)] = row_segments
+            row_segments.extend(segments)
+            last["content"] = "\n\n".join(text for _sid, text in row_segments)
+            return True
+        row: dict[str, Any] = {
+            "role": "user",
+            "content": "\n\n".join(text for _sid, text in segments),
+        }
+        self._projected_messages.append(row)
+        self._user_steer_segments[id(row)] = list(segments)
+        return True
+
+    def _flush_deferred_steers(self) -> None:
+        if not self._deferred_steers or not self._projected_messages:
+            return
+        if self._append_or_merge_user_steer(list(self._deferred_steers)):
+            self._deferred_steers.clear()
+
+    def _append_assistant(self, content: str, reasoning: str) -> str:
+        if self._is_plain_assistant_tail():
+            tail = self._projected_messages[-1]
+            prev_text = tail.get("content")
+            if isinstance(prev_text, str) and prev_text and content:
+                merged = f"{prev_text}\n\n{content}"
+            elif content:
+                merged = content
+            else:
+                merged = prev_text if isinstance(prev_text, str) else ""
+            tail["content"] = merged
+            if reasoning:
+                prev_reasoning = tail.get("reasoning")
+                tail["reasoning"] = (
+                    f"{prev_reasoning}\n\n{reasoning}"
+                    if isinstance(prev_reasoning, str) and prev_reasoning
+                    else reasoning
+                )
+            return merged
         row: dict[str, Any] = {"role": "assistant", "content": content}
         if reasoning:
             row["reasoning"] = reasoning
         self._projected_messages.append(row)
+        return content
 
     def _flush_interim_text(self) -> None:
         """Move already-streamed commentary into its own row before a tool card."""
