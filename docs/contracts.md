@@ -43,7 +43,7 @@ Dependency kinds: `runtime` (a live turn), `startup` (plugin load), `data` (a st
 | Directory list | `project_dirs.additional_directories(cwd) -> list[str]` | `session_proc.ensure` | Read-only snapshot of the single project that owns `cwd`, using `Path.relative_to`. Drops `""`, ancestors, `/`, and `$HOME`. Cap 128 | runtime |
 | Turn-1 seed | `history_seed.seed_turn(user_message, messages) -> str` | `runtime.run_turn` only when `session_proc` marks a new ACP session | Fenced transcript, ≤ 32,000 chars, `redact_sensitive_text` plus live secret replacement. Drops a trailing copy of `user_message`. Returns `""` when no prior turns remain. Does not mutate inputs or `state.db` | runtime |
 | Model rows | `model_catalog.list_models() -> list[CatalogRow]` | `fetch_picker_models`, `session_proc` selection | `agy models` with `env = os.environ.copy()` then the three pops. Parent `os.environ` is not mutated. Zero ACP. Zero credential reads | runtime |
-| Account status | `model_catalog.agy_account_status() -> dict` | `ProviderProfile.account_status` | Subprocess-free and network-free. `shutil.which("agy")` only. Found: `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, empty `token_preview`. Missing: `logged_in=False` and the `agy auth login` install error. No home directory in the label | runtime |
+| Account status | `model_catalog.agy_account_status() -> dict` | `ProviderProfile.account_status` | Subprocess-free and network-free. `shutil.which("agy")` only. Found: `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, empty `token_preview`. Missing: `logged_in=False` and the `agy acp --login` install error. No home directory in the label | runtime |
 | Picker catalog | `model_catalog.fetch_picker_models(force_refresh=False) -> list[str] \| None` | `ProviderProfile.picker_catalog` | Ignores `force_refresh`. `list_models(timeout=15.0)`. Model ids, or `None` on `AgyNotFoundError`, `OSError`, `SubprocessError`, or an empty listing | runtime |
 | Process owner | `session_proc` | `runtime.run_turn`, `runtime.close_session`, unload, `atexit` | Sole writer of the process map and of `model_config["hermes_agy_acp"]` via public session-store methods. Spawn uses a copied env. Ephemeral turns are reaped from `run_turn`'s `finally` | runtime, data |
 | Binding record | `sessions.model_config["hermes_agy_acp"]` | `session_proc` (read and write) | `{session_id, cwd, dirs_fingerprint, agy_version}`. No secrets. Survives `close_session` for a persistent session. Skipped entirely when the Hermes session id is blank or `_persist_disabled` is true, so those turns cannot read or overwrite another session's binding. `session_id` is a bearer handle inside the shared OS `HOME` store: not an info-log field, and resume accepts only an id read from this profile's binding. Read with `get_model_config_value` / `get_session_model_config_value`. Write with `patch_model_config` / `patch_session_model_config` | data |
@@ -68,7 +68,7 @@ ProviderProfile(
     supports_streaming: bool,   # True
     supports_health_check: bool,# False
     supports_model_listing: bool,  # True
-    account_card: dict,         # name, flow="external", cli_command="agy auth login"
+    account_card: dict,         # name, flow="external", cli_command="agy acp --login"
     account_status: Callable[[], dict],       # agy_account_status
     picker_catalog: Callable[[bool], list | None],  # fetch_picker_models
     # catalog_credential_files is omitted or empty. Never an Antigravity token path.

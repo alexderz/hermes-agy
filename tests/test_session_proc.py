@@ -1579,7 +1579,13 @@ def test_refused_set_config_option_is_not_recorded_and_is_retried(
 def test_compact_session_needs_a_live_child() -> None:
     assert session_proc.compact_session(Agent(session_id="sess-compact-none")) == {
         "compacted": False,
+        "noop": True,
+        "aborted": False,
+        "headline": "Nothing to compact — no active Antigravity session yet.",
+        "token_line": "",
+        "note": "",
         "error": "no_live_session",
+        "reply_text": "",
     }
 
 
@@ -1635,7 +1641,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.8"
+    assert session_proc._CLIENT_VERSION == "0.2.9"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(

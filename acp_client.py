@@ -15,6 +15,7 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import logging
 import os
 import queue
 import select
@@ -24,11 +25,15 @@ from typing import Any, Callable, Iterable, Iterator
 
 __all__ = ["AcpClient", "AcpRpcError", "AcpWriteUncertainError", "MAX_FRAME_BYTES"]
 
+logger = logging.getLogger(__name__)
+
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 _FORBIDDEN_METHODS = frozenset({"newSession", "session/create", "session/steer"})
 _JSON_SEPARATORS = (",", ":")
 _DEFAULT_PERMISSION_WRITE_TIMEOUT = 5.0
 _LOCK_POLL_SLICE = 0.05
+_READER_REPLY_QUEUE_MAX = 32
+_READER_REPLY_JOIN_TIMEOUT = 2.0
 
 
 def _acquire_lock_bounded(
@@ -122,7 +127,10 @@ class AcpClient:
         self._methods: dict[Any, str] = {}
         self._turn_queue: queue.Queue | None = None
         self._turn_cancel_event: threading.Event | None = None
+        self._idle_handler: Any = None
         self._server_q: queue.Queue = queue.Queue()
+        self._reply_q: queue.Queue = queue.Queue(maxsize=_READER_REPLY_QUEUE_MAX)
+        self._responder_stop = threading.Event()
         self._terminating = False
         self._eof_published = False
         self._finished = False
@@ -133,6 +141,10 @@ class AcpClient:
         os.set_blocking(self._write_wake_r, False)
         os.set_blocking(self._write_wake_w, False)
         self._reader = threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True)
+        self._responder = threading.Thread(
+            target=self._reply_loop, name="agy-acp-reply", daemon=True
+        )
+        self._responder.start()
         self._reader.start()
 
     @staticmethod
@@ -163,22 +175,201 @@ class AcpClient:
             "clientInfo": {"name": "hermes-agy", "version": self.version},
         }
 
-    def register_queue(self, turn_queue: queue.Queue | None) -> None:
-        """Register the per-turn queue the reader fills. ``None`` detaches it."""
+    def register_queue(self, turn_queue: queue.Queue | None) -> queue.Queue | None:
+        """Swap the per-turn queue. Returns the previous queue after the swap.
+
+        Selection and ``put_nowait`` share this lock with the swap.
+        ``queue.Queue.put_nowait`` does not block, so a reader cannot enqueue
+        into the returned queue after this method returns. Callers drain that
+        queue for items that were already committed before the swap.
+        """
         with self._lock:
+            previous = self._turn_queue
             self._turn_queue = turn_queue
             terminal_exc = (
                 self._terminal_exc
                 if (turn_queue is not None and self._eof_published)
                 else None
             )
-        if terminal_exc is not None and turn_queue is not None:
-            turn_queue.put(("eof", terminal_exc))
+            if terminal_exc is not None and turn_queue is not None:
+                turn_queue.put_nowait(("eof", terminal_exc))
+        return previous
 
     def set_turn_cancel_event(self, event: threading.Event | None) -> None:
         """Attach or clear the active turn's cancellation event for bounded writes."""
         with self._lock:
             self._turn_cancel_event = event
+
+    def set_idle_handler(self, handler: Any) -> None:
+        """Install the callback used when no turn queue is registered.
+
+        ``handler(kind, payload)`` sees idle ``session/update`` notifications
+        and idle ``session/request_permission`` requests. It must not block.
+        A handler with ``buffer_update`` has that append run under ``_lock``
+        so ``register_queue`` cannot return while the update is still
+        unbuffered; ``drain`` then runs after the lock is released. A handler
+        with ``on_permission(req_id, params)`` cancels that request itself.
+        """
+        with self._lock:
+            self._idle_handler = handler if callable(handler) else None
+
+    def _snapshot_delivery(self) -> tuple[queue.Queue | None, Any]:
+        """Read the current destinations. Do not enqueue from this snapshot."""
+        with self._lock:
+            return self._turn_queue, self._idle_handler
+
+    def _enqueue_or_idle(
+        self,
+        kind: str,
+        payload: dict,
+        *,
+        event: tuple | None = None,
+        idle: bool = True,
+    ) -> None:
+        """Commit a turn-queue item under ``_lock``, or capture the idle handler.
+
+        ``put_nowait`` on an unbounded queue does not block, so holding
+        ``_lock`` across it is atomic with ``register_queue``. After that
+        method returns a queue, no reader can still enqueue into it. An idle
+        handler with ``buffer_update`` appends under this same lock, so a
+        later drain cannot miss an update that already selected the idle
+        path. Applying the update stays outside the lock.
+        """
+        item = event if event is not None else (kind, payload)
+        handler = None
+        buffered = False
+        with self._lock:
+            turn_queue = self._turn_queue
+            if turn_queue is not None:
+                turn_queue.put_nowait(item)
+                return
+            handler = self._idle_handler if idle else None
+            if kind == "update" and callable(handler):
+                accept = getattr(handler, "buffer_update", None)
+                if callable(accept):
+                    try:
+                        accept(payload)
+                    except Exception:
+                        logger.debug("idle buffer failed", exc_info=True)
+                        return
+                    buffered = True
+        if not callable(handler):
+            return
+        try:
+            if buffered:
+                drain = getattr(handler, "drain", None)
+                if callable(drain):
+                    drain()
+                return
+            handler(kind, payload)
+        except Exception:
+            logger.debug("idle handler failed", exc_info=True)
+
+    def _deliver_captured(
+        self,
+        kind: str,
+        payload: dict,
+        turn_queue: queue.Queue | None,
+        handler: Any,
+        *,
+        event: tuple | None = None,
+    ) -> None:
+        """Deliver by re-selecting under ``_lock``. Captured queues are not used.
+
+        A queue captured before the lock is released can be swapped out before
+        ``put``. Enqueue goes through ``_enqueue_or_idle`` so the item cannot
+        land on a queue ``register_queue`` has already returned.
+        """
+        del turn_queue, handler
+        self._enqueue_or_idle(kind, payload, event=event)
+
+    def _enqueue_reader_reply(self, job: tuple) -> None:
+        """Queue a bounded outbound reply. Never blocks the reader thread."""
+        try:
+            self._reply_q.put_nowait(job)
+        except queue.Full:
+            logger.debug("bounded reader reply queue is full; dropping server reply")
+
+    def _reject_unsupported_server_request(self, req_id: Any, method: Any) -> None:
+        """Enqueue a JSON-RPC ``-32601`` reply. The reader must not write it."""
+        label = method if isinstance(method, str) else ""
+        self._enqueue_reader_reply(("reject", req_id, label))
+
+    def _write_unsupported_rejection(self, req_id: Any, method: Any) -> None:
+        """Write ``-32601`` from the reply worker, never from ``_read_loop``."""
+        label = method if isinstance(method, str) else ""
+        if len(label) > 80:
+            label = label[:80]
+        message = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": f"Method not supported by client: {label}",
+            },
+        }
+        try:
+            self._dispatch_write_message(message, write_timeout=1.0)
+        except Exception:
+            logger.debug("unsupported server request was not rejected", exc_info=True)
+
+    def _reply_loop(self) -> None:
+        """Write replies queued by the reader. This thread is not the read loop."""
+        while True:
+            if self._responder_stop.is_set() and self._reply_q.empty():
+                return
+            try:
+                job = self._reply_q.get(timeout=0.1)
+            except queue.Empty:
+                if self._responder_stop.is_set():
+                    return
+                continue
+            if job is None:
+                return
+            try:
+                self._run_reader_reply(job)
+            except Exception:
+                logger.debug("reader reply was not written", exc_info=True)
+
+    def _run_reader_reply(self, job: tuple) -> None:
+        kind = job[0] if job else ""
+        if kind == "reject":
+            req_id = job[1] if len(job) > 1 else None
+            method = job[2] if len(job) > 2 else ""
+            self._write_unsupported_rejection(req_id, method)
+            return
+        if kind == "cancel_permission":
+            req_id = job[1] if len(job) > 1 else None
+            try:
+                self.send_permission_result(
+                    req_id,
+                    {"outcome": {"outcome": "cancelled"}},
+                    write_timeout=1.0,
+                )
+            except Exception:
+                logger.debug("idle permission was not cancelled", exc_info=True)
+
+    def _shutdown_reply_worker(self) -> None:
+        """Stop the reply worker without waiting forever on a wedged pipe."""
+        self._responder_stop.set()
+        try:
+            self._reply_q.put_nowait(None)
+        except queue.Full:
+            try:
+                self._reply_q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._reply_q.put_nowait(None)
+            except queue.Full:
+                pass
+        worker = getattr(self, "_responder", None)
+        if (
+            worker is not None
+            and worker.is_alive()
+            and threading.current_thread() is not worker
+        ):
+            worker.join(timeout=_READER_REPLY_JOIN_TIMEOUT)
 
     def _current_turn_cancel_event(self) -> threading.Event | None:
         with self._lock:
@@ -287,8 +478,8 @@ class AcpClient:
         if pre_write_event is not None:
             with self._lock:
                 turn_queue = self._turn_queue
-            if turn_queue is not None:
-                turn_queue.put((*pre_write_event, msg_id))
+                if turn_queue is not None:
+                    turn_queue.put_nowait((*pre_write_event, msg_id))
         message = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}
         try:
             written = self._dispatch_write_message(
@@ -395,6 +586,7 @@ class AcpClient:
         self._signal_reader()
         if self._reader.is_alive() and threading.current_thread() is not self._reader:
             self._reader.join(timeout=2)
+        self._shutdown_reply_worker()
         self._close_stream(self._stdout)
         self._stdout = None
         self._close_fd(self._wake_r)
@@ -1024,8 +1216,8 @@ class AcpClient:
     def _emit(self, event: tuple) -> None:
         with self._lock:
             turn_queue = self._turn_queue
-        if turn_queue is not None:
-            turn_queue.put(event)
+            if turn_queue is not None:
+                turn_queue.put_nowait(event)
 
     def _track(self, req_id: Any, params: dict) -> None:
         with self._lock:
@@ -1118,7 +1310,9 @@ class AcpClient:
             return
         if message.get("method"):
             params = message.get("params")
-            self._emit(("update", params if isinstance(params, dict) else {}))
+            payload = params if isinstance(params, dict) else {}
+            self._enqueue_or_idle("update", payload)
+            return
 
     def _on_server_request(self, message: dict) -> None:
         req_id = message.get("id")
@@ -1126,13 +1320,45 @@ class AcpClient:
             hash(req_id)
         except TypeError:
             return
+        method = message.get("method")
         params = message.get("params")
         if not isinstance(params, dict):
             params = {}
+        if method != "session/request_permission":
+            self._reject_unsupported_server_request(req_id, method)
+            return
+        with self._lock:
+            turn_queue = self._turn_queue
+            handler = self._idle_handler
+            if turn_queue is not None:
+                if req_id not in self._tracked_set:
+                    self._tracked.append(req_id)
+                    self._tracked_set.add(req_id)
+                self._permission_params[req_id] = params
+                turn_queue.put_nowait(("permission", req_id, params))
+                queued = True
+            else:
+                queued = False
+        if queued:
+            self._server_q.put(message)
+            return
+        if callable(handler):
+            on_permission = getattr(handler, "on_permission", None)
+            if callable(on_permission):
+                try:
+                    on_permission(req_id, params)
+                except Exception:
+                    logger.debug("idle permission handler failed", exc_info=True)
+                    self._enqueue_reader_reply(("cancel_permission", req_id))
+                return
+            self._enqueue_reader_reply(("cancel_permission", req_id))
+            try:
+                handler("permission", params)
+            except Exception:
+                logger.debug("idle handler failed", exc_info=True)
+            return
         self._track(req_id, params)
         self._server_q.put(message)
-        if message.get("method") == "session/request_permission":
-            self._emit(("permission", req_id, params))
 
     def _on_response(self, message: dict) -> None:
         msg_id = message.get("id")
@@ -1181,10 +1407,10 @@ class AcpClient:
             self._eof_published = True
             self._finished = True
             turn_queue = self._turn_queue
+            if turn_queue is not None:
+                turn_queue.put_nowait(("eof", eof))
         for waiter in waiters:
             waiter.put(("eof", eof))
-        if turn_queue is not None:
-            turn_queue.put(("eof", eof))
         self._server_q.put(None)
 
 

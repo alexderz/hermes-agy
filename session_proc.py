@@ -25,11 +25,13 @@ import signal
 import subprocess
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from agent.runtime_cwd import resolve_agent_cwd
+from agent.redact import redact_sensitive_text
 from agent.transports.delegated_mcp_uds import unregister_child
 from hermes_constants import get_hermes_home
 from tools.thread_context import propagate_context_to_thread
@@ -119,13 +121,16 @@ except ImportError:
 
 try:
     from .session_config import (
+        ACP_MODES,
         ACP_THOUGHT_LEVELS,
         ForwardedMcpConfig,
         compose_system_prompt,
         default_thought_level,
         load_forwarded_mcp_servers,
+        parse_session_config,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_cli_spawn_options,
         resolve_prompt_max_timeout,
         resolve_prompt_timeout,
         resolve_thought_level,
@@ -135,13 +140,16 @@ try:
     )
 except ImportError:
     from session_config import (
+        ACP_MODES,
         ACP_THOUGHT_LEVELS,
         ForwardedMcpConfig,
         compose_system_prompt,
         default_thought_level,
         load_forwarded_mcp_servers,
+        parse_session_config,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_cli_spawn_options,
         resolve_prompt_max_timeout,
         resolve_prompt_timeout,
         resolve_thought_level,
@@ -166,7 +174,10 @@ __all__ = [
     "close_session",
     "compact_session",
     "ensure",
+    "fork_session",
+    "get_session_tier",
     "has_live",
+    "list_commands",
     "persist_binding",
     "prompt",
     "steer",
@@ -197,7 +208,7 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.8"
+_CLIENT_VERSION = "0.2.9"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -359,6 +370,21 @@ class Proc:
     reap_done: threading.Event = field(default_factory=threading.Event)
     active_prompt: _ActivePromptState | None = None
     cancel_epoch: int = 0
+    available_commands: list[dict[str, Any]] = field(default_factory=list)
+    advertised_thought_levels: tuple[str, ...] | None = None
+    advertised_thought_levels_by_family: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reported_model_id: str = ""
+    reported_model_family: str = ""
+    reported_thought_level: str | None = None
+    reported_mode: str | None = None
+    plan_revision: int = 0
+    tier: dict[str, str] | None = None
+    tier_supported: bool = False
+    cli_fingerprint: str = ""
+    last_title: str = ""
+    last_context_used: int | None = None
+    last_context_window: int | None = None
+    idle_delivery: Any = None
 
 
 @dataclass
@@ -626,6 +652,8 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     dirs_fp = dirs_fingerprint(extra_dirs)
     forwarded = _forwarded_mcp()
     mcp_fp = forwarded.fingerprint
+    cli_options = resolve_cli_spawn_options()
+    cli_fp = cli_options.fingerprint()
     if model is None:
         model = getattr(agent, "model", None)
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
@@ -655,10 +683,12 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                     cand.active_turns += 1
                     pinned_for_reuse = True
         reuse_rejected = False
+        cli_rotate = False
         if current is not None:
             try:
                 reuse_prompt_fp = _reuse_prompt_fingerprint(agent, current, forwarded)
-                if _alive(current) and current.prompt_fingerprint == reuse_prompt_fp:
+                prompt_ok = _alive(current) and current.prompt_fingerprint == reuse_prompt_fp
+                if prompt_ok and current.cli_fingerprint == cli_fp:
                     _select_model(agent, current, model_id)
                     _apply_session_mode(agent, current)
                     if pinned_for_reuse:
@@ -666,7 +696,10 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                             current.active_turns = max(current.active_turns - 1, 0)
                             pinned_for_reuse = False
                     return EnsureResult(current, False)
-                reuse_rejected = True
+                if prompt_ok:
+                    cli_rotate = True
+                else:
+                    reuse_rejected = True
             except Exception:
                 if pinned_for_reuse:
                     reap_on_error: Proc | None = None
@@ -717,8 +750,8 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                     popped.reaped = True
                     _DETACHED_PROCS.add(popped)
                     reap_popped = True
-        should_clear_binding = reuse_rejected
-        if popped is not None and not should_clear_binding:
+        should_clear_binding = False if cli_rotate else reuse_rejected
+        if popped is not None and not should_clear_binding and not cli_rotate:
             only_retiring = (
                 popped.retire_on_idle
                 and not popped.stale
@@ -733,7 +766,18 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
             _reap_proc(agent, popped, claimed=True)
         if should_clear_binding:
             clear_binding(agent)
-        return _start(agent, key, cwd, extra_dirs, dirs_fp, forwarded, agy_bin, model_id)
+        return _start(
+            agent,
+            key,
+            cwd,
+            extra_dirs,
+            dirs_fp,
+            forwarded,
+            agy_bin,
+            model_id,
+            cli_fp=cli_fp,
+            cli_argv=list(cli_options.argv()),
+        )
 
 
 def _forwarded_mcp() -> ForwardedMcpConfig:
@@ -823,7 +867,12 @@ def prompt(
             set_cancel = getattr(client, "set_turn_cancel_event", None)
             if callable(set_cancel):
                 set_cancel(state.cancel_event)
-            client.register_queue(turn_queue)
+            previous_queue = client.register_queue(turn_queue)
+            # Idle updates selected before the swap are already in the FIFO.
+            # Apply them before this turn's queue is drained.
+            _drain_idle_delivery(proc)
+            if previous_queue is not None:
+                _pull_warnings(proc, previous_queue)
             cancelled_early = False
             with state.lock:
                 if state.cancelled or state.closing or state.cancel_event.is_set():
@@ -1016,9 +1065,10 @@ def prompt(
                 except Exception:
                     logger.debug("discarding stale turn ids failed", exc_info=True)
             try:
-                client.register_queue(proc.warn_queue)
+                client.register_queue(None)
+                _arm_idle(proc)
             except Exception:
-                logger.debug("restoring the warning queue failed", exc_info=True)
+                logger.debug("restoring the idle handler failed", exc_info=True)
 
 
 _ORIG_ACP_SEND_REQUEST = AcpClient.send_request
@@ -1527,25 +1577,865 @@ def close_session(agent: Any, *, proc: Proc | None = None) -> None:
         _reap_proc(agent, mapped, claimed=True)
 
 
-def compact_session(agent: Any, *, timeout: float | None = None) -> dict[str, Any]:
-    """Run ``/compact`` on the live ACP session and fold the meter forward.
+def compact_session(
+    agent: Any = None,
+    *,
+    session_id: str | None = None,
+    persistence: Any = None,
+    focus_topic: str | None = None,
+    force: bool = True,
+    approx_tokens: int | None = None,
+    task_id: str = "default",
+    cwd: str | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Run ``/compact`` on a live or persisted Antigravity session.
 
-    ``agy`` owns compaction, so this is a prompt, not a Hermes-side rewrite of
-    the transcript. A session with no live child reports ``no_live_session``
-    rather than spawning one just to compact.
+    A positional ``agent`` and ``timeout=`` keep the v0.2.8 call shape. When no
+    live child exists, a persisted ``hermes_agy_acp`` binding is compacted on a
+    short-lived ``agy acp`` process and reaped. ``force``, ``approx_tokens``,
+    and ``task_id`` are accepted so Hermes can pass its compressor signature.
     """
-    with _compact_turn(agent) as proc:
-        if proc is None:
-            return {"compacted": False, "error": "no_live_session"}
-        outcome = prompt(agent, proc, "/compact", timeout=timeout)
-        _note_compaction(agent, outcome)
+    del force, approx_tokens, task_id
+    prompt_text = _compact_prompt_text(focus_topic)
+    if agent is not None:
+        with _compact_turn(agent) as proc:
+            if proc is not None:
+                outcome = prompt(agent, proc, prompt_text, timeout=timeout)
+                summary = _compact_summary(outcome, agent=agent, proc=proc)
+                if summary.get("compacted"):
+                    _note_compaction(agent, summary)
+                return summary
+    binding = _lookup_compact_binding(agent, session_id=session_id, persistence=persistence)
+    if binding is None:
+        return _compact_noop()
+    try:
+        outcome = _cold_compact(binding, prompt_text, cwd=cwd, timeout=timeout, agent=agent)
+    except Exception:
+        logger.warning("cold Antigravity compaction failed", exc_info=True)
         return {
-            "compacted": True,
-            "stop_reason": outcome.get("stop_reason", ""),
-            "usage": outcome.get("usage"),
-            "context_used": outcome.get("context_used"),
-            "context_window": outcome.get("context_window"),
+            "compacted": False,
+            "noop": False,
+            "aborted": True,
+            "headline": "Antigravity compaction failed.",
+            "token_line": "",
+            "note": "",
+            "error": "compact_failed",
+            "reply_text": "",
         }
+    if agent is not None and outcome.get("compacted"):
+        _note_compaction(agent, outcome)
+    return outcome
+
+
+_HERMES_OWNED_COMMANDS = frozenset({"compact", "schedule", "swarm", "teamwork"})
+_COMPACT_NOOP_HEADLINE = "Nothing to compact — no active Antigravity session yet."
+_KNOWN_STOP_REASONS = frozenset(
+    {"end_turn", "cancelled", "refusal", "max_tokens", "max_turn_requests"}
+)
+_UNSUCCESSFUL_COMPACT_REASONS = frozenset(
+    {"cancelled", "refusal", "max_tokens", "max_turn_requests"}
+)
+_CANCELLED_PERMISSION = {"outcome": {"outcome": "cancelled"}}
+
+
+def _compact_unsafe_mode() -> dict[str, Any]:
+    """Cold compaction aborted because no safe mode could be established."""
+    return {
+        "compacted": False,
+        "noop": False,
+        "aborted": True,
+        "headline": "",
+        "token_line": "",
+        "note": "",
+        "error": "unsafe_mode",
+        "stop_reason": "",
+        "reply_text": "",
+    }
+
+
+def _compact_noop() -> dict[str, Any]:
+    return {
+        "compacted": False,
+        "noop": True,
+        "aborted": False,
+        "headline": _COMPACT_NOOP_HEADLINE,
+        "token_line": "",
+        "note": "",
+        "error": "no_live_session",
+        "reply_text": "",
+    }
+
+
+def _compact_prompt_text(focus_topic: str | None) -> str:
+    if not isinstance(focus_topic, str):
+        return "/compact"
+    cleaned = "".join(ch if ch.isprintable() and ch not in "\r\n\t" else " " for ch in focus_topic)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return "/compact"
+    if len(cleaned) > 200:
+        cleaned = cleaned[:200].rstrip()
+    return f"/compact {cleaned}"
+
+
+def _attachment_extra_secrets(proc: Proc | None) -> tuple[str, ...]:
+    """Exact secrets from a live attachment, or empty when there is none."""
+    if proc is None or not isinstance(getattr(proc, "attachment", None), dict):
+        return ()
+    attachment = proc.attachment
+    try:
+        secrets = attachment_secrets(attachment)  # pyright: ignore[reportArgumentType]
+    except Exception:
+        return ()
+    if isinstance(secrets, str):
+        return (secrets,) if secrets else ()
+    return tuple(secret for secret in secrets if isinstance(secret, str) and secret)
+
+
+def _attachment_secret_tuple(proc: Proc | None) -> tuple[str, ...]:
+    return _attachment_extra_secrets(proc)
+
+
+def _scrub_outbound_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Generic redaction then exact replacement. Fail closed to empty.
+
+    Both passes always run, including when ``extra_secrets`` is empty, so a
+    pattern credential is not returned just because the ephemeral proc has no
+    attachment.
+    """
+    if not isinstance(text, str) or not text:
+        return "" if not isinstance(text, str) else text
+    try:
+        cleaned = redact_sensitive_text(text, force=True)
+    except Exception:
+        logger.debug("generic scrub failed", exc_info=True)
+        return ""
+    if not isinstance(cleaned, str):
+        return ""
+    try:
+        return scrub_exact_text(cleaned, extra_secrets)
+    except Exception:
+        logger.debug("exact scrub failed", exc_info=True)
+        return ""
+
+
+def _compact_summary(outcome: dict[str, Any], *, agent: Any = None, proc: Proc | None = None) -> dict[str, Any]:
+    stop_reason = outcome.get("stop_reason") or ""
+    if not isinstance(stop_reason, str):
+        stop_reason = str(stop_reason)
+    failed = (
+        stop_reason in _UNSUCCESSFUL_COMPACT_REASONS
+        or bool(outcome.get("interrupted"))
+        or bool(outcome.get("error"))
+    )
+    context_used = outcome.get("context_used")
+    context_window = outcome.get("context_window")
+    reply = outcome.get("final_response") or outcome.get("reply_text") or ""
+    if not isinstance(reply, str):
+        reply = ""
+    secrets = _attachment_extra_secrets(proc)
+    if stop_reason not in _KNOWN_STOP_REASONS:
+        stop_reason = _scrub_outbound_text(stop_reason, extra_secrets=secrets)
+    if failed:
+        headline = "Antigravity compaction did not complete."
+        note = f"Compaction stopped: {stop_reason or 'error'}."
+        if stop_reason in (_KNOWN_STOP_REASONS - {"end_turn"}):
+            error = stop_reason
+        else:
+            error = "compact_failed"
+    else:
+        headline = "Compacted the Antigravity session."
+        note = ""
+        error = ""
+    reply = _scrub_outbound_text(reply, secrets)
+    headline = _scrub_outbound_text(headline, secrets)
+    note = _scrub_outbound_text(note, secrets)
+    token_line = ""
+    if isinstance(context_used, int) and isinstance(context_window, int) and context_window > 0:
+        token_line = f"Context: {context_used:,} / {context_window:,} tokens"
+    elif isinstance(context_used, int) and context_used > 0:
+        token_line = f"Context used: {context_used:,} tokens"
+    del agent
+    return {
+        "compacted": not failed,
+        "noop": False,
+        "aborted": failed,
+        "headline": headline,
+        "token_line": token_line,
+        "note": note,
+        "error": error,
+        "stop_reason": stop_reason,
+        "usage": outcome.get("usage"),
+        "context_used": context_used,
+        "context_window": context_window,
+        "reply_text": reply,
+    }
+
+
+def _binding_acp_id(binding: dict | None) -> str:
+    if not isinstance(binding, dict):
+        return ""
+    for key in ("acp_session_id", "session_id"):
+        value = binding.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _usable_cwd(path: Any) -> str:
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    candidate = path.strip()
+    try:
+        if os.path.isdir(candidate):
+            return candidate
+    except OSError:
+        return ""
+    return ""
+
+
+def _lookup_compact_binding(
+    agent: Any,
+    *,
+    session_id: str | None,
+    persistence: Any,
+) -> dict | None:
+    hermes_id = session_id if isinstance(session_id, str) and session_id.strip() else ""
+    if not hermes_id and agent is not None:
+        raw = getattr(agent, "session_id", None)
+        hermes_id = raw.strip() if isinstance(raw, str) else ""
+    binding = _read_named_binding(hermes_id, persistence=persistence, agent=agent)
+    if _binding_acp_id(binding) and _usable_cwd((binding or {}).get("cwd")):
+        return binding
+    return None
+
+
+def _read_named_binding(session_id: str, *, persistence: Any = None, agent: Any = None) -> dict | None:
+    if agent is not None:
+        agent_id = getattr(agent, "session_id", None)
+        if not session_id or (isinstance(agent_id, str) and agent_id == session_id):
+            found = _read_binding(agent)
+            if found is not None:
+                return found
+    if not session_id:
+        return None
+    stores: list[Any] = []
+    if persistence is not None:
+        stores.append(persistence)
+        sessions = getattr(persistence, "sessions", None)
+        if sessions is not None:
+            stores.append(sessions)
+    if agent is not None:
+        stores.extend(_iter_stores(agent, for_write=False))
+    seen: set[int] = set()
+    for store in stores:
+        if store is None or id(store) in seen:
+            continue
+        seen.add(id(store))
+        parsed = _stored_binding(store, session_id)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _cold_compact(
+    binding: dict,
+    prompt_text: str,
+    *,
+    cwd: str | None,
+    timeout: float | None,
+    agent: Any = None,
+) -> dict[str, Any]:
+    acp_id = _binding_acp_id(binding)
+    effective_cwd = _usable_cwd(cwd) or _usable_cwd(binding.get("cwd"))
+    if not acp_id or not effective_cwd:
+        return _compact_noop()
+    limit = timeout if timeout is not None else PROMPT_TIMEOUT
+    with _ephemeral_proc(effective_cwd) as proc:
+        _initialize(proc)
+        resumed = _try_existing(proc, "session/resume", acp_id, effective_cwd, [], limit, "")
+        if resumed is None:
+            resumed = _try_existing(proc, "session/load", acp_id, effective_cwd, [], limit, "")
+        if resumed is None:
+            return _compact_noop()
+        proc.acp_session_id = _session_id_of(resumed, acp_id)
+        _record_session_models(proc, resumed)
+        if not _establish_safe_mode(agent, proc):
+            return _compact_unsafe_mode()
+        outcome = _ephemeral_prompt(proc, prompt_text, timeout=limit, agent=None)
+        return _compact_summary(outcome, agent=agent, proc=proc)
+
+
+def fork_session(
+    *,
+    parent_session_id: str,
+    child_session_id: str,
+    persistence: Any = None,
+    agent: Any = None,
+    cwd: str | None = None,
+    through_message_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Fork a persisted or live Antigravity session without touching the parent process.
+
+    ``through_message_id`` means Hermes already truncated the transcript, so the
+    child must not inherit later Antigravity turns. Any failure returns ``None``.
+    """
+    del child_session_id
+    if through_message_id is not None:
+        return None
+    if not isinstance(parent_session_id, str) or not parent_session_id.strip():
+        return None
+    binding = _fork_parent_binding(parent_session_id.strip(), persistence=persistence, agent=agent)
+    acp_id = _binding_acp_id(binding)
+    if binding is None or not acp_id:
+        return None
+    effective_cwd = _usable_cwd(cwd) or _usable_cwd(binding.get("cwd"))
+    if not effective_cwd:
+        return None
+    try:
+        with _ephemeral_proc(effective_cwd) as proc:
+            client = proc.client
+            if client is None:
+                return None
+            init = _request(proc, "initialize", client.initialize_params(), INITIALIZE_TIMEOUT)
+            _pull_warnings(proc, proc.warn_queue)
+            info = init.get("agentInfo") if isinstance(init, dict) else None
+            if isinstance(info, dict) and info.get("version") not in (None, ""):
+                proc.agy_version = str(info.get("version"))
+            if not _fork_supported(init):
+                return None
+            forked = _request(
+                proc,
+                "session/fork",
+                {"sessionId": acp_id, "cwd": effective_cwd, "mcpServers": []},
+                SESSION_NEW_TIMEOUT,
+            )
+            forked_id = forked.get("sessionId") if isinstance(forked, dict) else None
+            if not isinstance(forked_id, str) or not forked_id:
+                return None
+            proc.acp_session_id = forked_id
+            try:
+                _request(
+                    proc,
+                    "session/close",
+                    {"sessionId": forked_id},
+                    SESSION_CLOSE_TIMEOUT,
+                    terminal=False,
+                )
+            except Exception:
+                logger.debug("forked session close was not accepted", exc_info=True)
+            proc.acp_session_id = ""
+            child = dict(binding)
+            child["acp_session_id"] = forked_id
+            child["session_id"] = forked_id
+            child["cwd"] = effective_cwd
+            child["agy_version"] = proc.agy_version or str(binding.get("agy_version") or "")
+            parent_cwd = _usable_cwd(binding.get("cwd"))
+            if effective_cwd != parent_cwd:
+                # A different workspace must not inherit fingerprints that
+                # describe the parent. Turn 1 resume reconciles against the
+                # new cwd. The same cwd keeps them: the first resume always
+                # re-sends fresh mcpServers and the system prompt.
+                child["dirs_fingerprint"] = ""
+                child["prompt_fingerprint"] = ""
+                child["mcp_fingerprint"] = ""
+                child["cli_fingerprint"] = ""
+            return {_BINDING_KEY: child}
+    except Exception:
+        logger.warning("Antigravity session fork failed", exc_info=True)
+        return None
+
+
+def _fork_supported(payload: Any) -> bool:
+    caps = payload.get("agentCapabilities") if isinstance(payload, dict) else None
+    if not isinstance(caps, dict):
+        return False
+    session_caps = caps.get("sessionCapabilities")
+    if not isinstance(session_caps, dict):
+        session_caps = caps.get("session_capabilities")
+    if not isinstance(session_caps, dict):
+        return False
+    fork_cap = session_caps.get("fork")
+    return fork_cap is True or isinstance(fork_cap, dict)
+
+
+def _fork_parent_binding(
+    parent_session_id: str,
+    *,
+    persistence: Any,
+    agent: Any,
+) -> dict | None:
+    live = _live_binding(parent_session_id)
+    if live is not None:
+        return live
+    return _read_named_binding(parent_session_id, persistence=persistence, agent=agent)
+
+
+def _live_binding(parent_session_id: str) -> dict | None:
+    with _GUARD:
+        procs = list(_PROCS.values())
+    for proc in procs:
+        if proc.hermes_session_id != parent_session_id or not proc.acp_session_id:
+            continue
+        if proc.stale or proc.reaped or not _alive(proc):
+            continue
+        return {
+            "session_id": proc.acp_session_id,
+            "acp_session_id": proc.acp_session_id,
+            "cwd": proc.cwd,
+            "dirs_fingerprint": proc.dirs_fingerprint,
+            "prompt_fingerprint": proc.prompt_fingerprint,
+            "mcp_fingerprint": proc.mcp_fingerprint,
+            "cli_fingerprint": proc.cli_fingerprint,
+            "agy_version": proc.agy_version,
+        }
+    return None
+
+
+def list_commands(agent: Any) -> list[dict[str, Any]]:
+    """Sanitized Antigravity commands, excluding Hermes-owned slash commands."""
+    proc = _lookup(agent)
+    raw = list(getattr(proc, "available_commands", []) or []) if proc is not None else []
+    visible: list[dict[str, Any]] = []
+    for command in _sanitize_commands(raw, extra_secrets=_attachment_extra_secrets(proc)):
+        name = str(command.get("name") or "").strip().lstrip("/").lower()
+        if not name or name in _HERMES_OWNED_COMMANDS:
+            continue
+        visible.append(command)
+    return visible
+
+
+def get_session_tier(agent: Any) -> dict[str, str] | None:
+    """Read-only tier diagnostic for the live session, or ``None``."""
+    proc = _lookup(agent)
+    tier = getattr(proc, "tier", None) if proc is not None else None
+    if not isinstance(tier, dict):
+        return None
+    name = tier.get("name")
+    ident = tier.get("id")
+    if not isinstance(name, str) or not isinstance(ident, str) or not name or not ident:
+        return None
+    return {"name": name, "id": ident}
+
+
+def _sanitize_commands(
+    commands: Any,
+    extra_secrets: tuple[str, ...] = (),
+) -> list[dict[str, Any]]:
+    if not isinstance(commands, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for command in commands:
+        if not isinstance(command, dict):
+            continue
+        raw_name = command.get("name")
+        if not isinstance(raw_name, str):
+            continue
+        raw_description = command.get("description")
+        raw_text = raw_description if isinstance(raw_description, str) else ""
+        try:
+            scrubbed_name = _scrub_outbound_text(raw_name, extra_secrets=extra_secrets)
+            scrubbed_text = _scrub_outbound_text(raw_text, extra_secrets=extra_secrets)
+        except Exception:
+            logger.debug("command scrub failed", exc_info=True)
+            continue
+        name = " ".join(scrubbed_name.replace("/", " ").split()).strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        text = " ".join(scrubbed_text.split())
+        cleaned.append({"name": name[:80], "description": text[:240]})
+    return cleaned
+
+
+_IDLE_UNBOUND_CAP = 128
+
+
+class _OrderedIdleDelivery:
+    """One FIFO for startup and later idle updates, kept for the Proc's life.
+
+    Every update is appended under ``self._lock`` in arrival order. Applying
+    an update takes ``self._apply_lock`` and never holds ``self._lock`` or
+    ``client._lock``. ``bind_and_drain`` publishes the Proc and drains from
+    the head, so a live update that lands in the handoff window is applied
+    after older buffered updates and cannot be overwritten by them.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+        self._lock = threading.Lock()
+        self._apply_lock = threading.Lock()
+        self._buffer: deque[Any] = deque()
+        self._proc: Proc | None = None
+        # Tests pause here after bind and before drain. Production leaves it unset.
+        self._after_bind: Any = None
+
+    def buffer_update(self, payload: Any) -> None:
+        """Append one update. Does not apply it. Safe under ``client._lock``."""
+        with self._lock:
+            if self._proc is None and len(self._buffer) >= _IDLE_UNBOUND_CAP:
+                self._buffer.popleft()
+            self._buffer.append(payload)
+
+    def on_permission(self, req_id: Any, params: Any = None) -> None:
+        """Cancel an idle permission off the read loop via the reply worker."""
+        del params
+        enqueue = getattr(self._client, "_enqueue_reader_reply", None)
+        if not callable(enqueue):
+            logger.debug("idle permission was not cancelled")
+            return
+        enqueue(("cancel_permission", req_id))
+
+    def __call__(self, kind: str, payload: Any) -> None:
+        if kind == "permission":
+            # The read loop calls ``on_permission`` with the JSON-RPC id.
+            # Do not guess that id from tool-call params, and do not block.
+            return
+        if kind != "update":
+            return
+        self.buffer_update(payload)
+        self.drain()
+
+    def bind(self, proc: Proc) -> None:
+        with self._lock:
+            self._proc = proc
+
+    def bind_and_drain(self, proc: Proc) -> None:
+        with self._lock:
+            self._proc = proc
+            hook = self._after_bind
+        if callable(hook):
+            hook(proc)
+        self._drain(proc)
+
+    def drain(self) -> None:
+        with self._lock:
+            proc = self._proc
+        if proc is None:
+            return
+        self._drain(proc)
+
+    def _drain(self, proc: Proc) -> None:
+        with self._apply_lock:
+            while True:
+                with self._lock:
+                    if not self._buffer:
+                        return
+                    payload = self._buffer.popleft()
+                try:
+                    _replay_startup_update(proc, payload)
+                except Exception:
+                    logger.debug("idle update apply failed", exc_info=True)
+
+
+def _replay_startup_update(proc: Proc, payload: Any) -> None:
+    _note_update(proc, payload)
+    _apply_live_update(proc, payload)
+
+
+def _arm_idle(proc: Proc) -> None:
+    client = proc.client
+    if client is None:
+        return
+    delivery = getattr(proc, "idle_delivery", None)
+    bind = getattr(delivery, "bind_and_drain", None) if delivery is not None else None
+    if callable(bind):
+        try:
+            bind(proc)
+        except Exception:
+            logger.debug("idle delivery bind failed", exc_info=True)
+    else:
+        setter = getattr(client, "set_idle_handler", None)
+        if callable(setter):
+            setter(lambda kind, payload, proc=proc: _on_idle_event(proc, kind, payload))
+    previous = None
+    try:
+        previous = client.register_queue(None)
+    except Exception:
+        logger.debug("detaching the idle queue failed", exc_info=True)
+    if previous is not None:
+        _pull_warnings(proc, previous)
+
+
+def _drain_idle_delivery(proc: Proc) -> None:
+    """Apply idle updates already buffered before this turn's queue is drained."""
+    delivery = getattr(proc, "idle_delivery", None)
+    drain = getattr(delivery, "drain", None) if delivery is not None else None
+    if not callable(drain):
+        return
+    try:
+        drain()
+    except Exception:
+        logger.debug("draining idle updates before the turn failed", exc_info=True)
+
+
+def _on_idle_event(proc: Proc, kind: str, payload: Any) -> None:
+    if kind == "update":
+        _apply_live_update(proc, payload)
+        return
+    if kind == "permission":
+        logger.debug("cancelled an idle Antigravity permission request")
+
+
+def _apply_live_update(proc: Proc, params: Any) -> None:
+    if not isinstance(params, dict):
+        return
+    nested = params.get("update")
+    update = nested if isinstance(nested, dict) else params
+    kind = update.get("sessionUpdate")
+    if kind == "available_commands_update":
+        proc.available_commands = _sanitize_commands(
+            update.get("availableCommands"),
+            extra_secrets=_attachment_extra_secrets(proc),
+        )
+    elif kind in {"config_option_update", "session_info_update", "usage_update", "current_mode_update"}:
+        _capture_session_config(proc, update if kind == "config_option_update" else {})
+        if kind == "current_mode_update" and "currentModeId" in update:
+            mode = update.get("currentModeId")
+            if isinstance(mode, str):
+                normalized = mode.strip().lower()
+                proc.reported_mode = normalized
+                proc.applied_mode = normalized if normalized in ACP_MODES else None
+            else:
+                proc.reported_mode = ""
+                proc.applied_mode = None
+        if kind == "usage_update":
+            used = update.get("used")
+            size = update.get("size")
+            if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                proc.last_context_used = used
+            if isinstance(size, int) and not isinstance(size, bool) and size > 0:
+                proc.last_context_window = size
+        if kind == "session_info_update":
+            title = update.get("title")
+            if isinstance(title, str) and title.strip():
+                proc.last_title = " ".join(title.split())[:120]
+    elif kind is None and ("configOptions" in update or "modes" in update or "models" in update):
+        _capture_session_config(proc, update)
+
+
+def _on_ephemeral_idle(proc: Proc, kind: str, payload: Any) -> None:
+    """Idle path for a short-lived child. Permissions are cancelled by the client."""
+    if kind == "permission":
+        logger.debug("cancelled an ephemeral startup permission request")
+        return
+    if kind == "update":
+        _note_update(proc, payload)
+        _apply_live_update(proc, payload)
+
+
+def _establish_safe_mode(agent: Any, proc: Proc) -> bool:
+    """Return True only when a safe mode is already reported or a setter ack is acceptable.
+
+    ``True`` requires ``proc.reported_mode in ACP_MODES`` or a mode-setting RPC
+    whose acknowledgement is not an unsafe or non-string mode. Cold compaction
+    must not send ``/compact`` when this returns ``False``.
+    """
+    safe_mode = resolve_acp_mode(agent)
+    if safe_mode not in ACP_MODES:
+        safe_mode = "default"
+    already_safe = proc.reported_mode in ACP_MODES
+    if not already_safe:
+        proc.applied_mode = None
+    _apply_session_mode(agent, proc)
+    if proc.applied_mode in ACP_MODES and proc.reported_mode in ACP_MODES:
+        return True
+    if already_safe and proc.reported_mode in ACP_MODES:
+        return True
+    if _set_config_option(proc, "mode", safe_mode):
+        if proc.reported_mode not in ACP_MODES:
+            proc.reported_mode = safe_mode
+        if proc.applied_mode not in ACP_MODES:
+            proc.applied_mode = safe_mode
+        return proc.reported_mode in ACP_MODES and proc.applied_mode in ACP_MODES
+    return False
+
+
+def _cancel_ephemeral_permission(client: Any, req_id: Any, deadline: float) -> None:
+    """Fail closed. Compaction and startup must not run host tools."""
+    try:
+        _send_permission_result_bounded(
+            client,
+            req_id,
+            dict(_CANCELLED_PERMISSION),
+            write_timeout=1.0,
+            deadline=deadline,
+        )
+    except Exception:
+        logger.debug("ephemeral permission cancel failed", exc_info=True)
+
+
+def _ephemeral_prompt(
+    proc: Proc,
+    prompt_text: str,
+    *,
+    timeout: float,
+    agent: Any = None,
+) -> dict[str, Any]:
+    client = proc.client
+    if client is None or not proc.acp_session_id:
+        raise AgyExitedError(_exit_code(proc))
+    side: queue.Queue = queue.Queue()
+    previous = client.register_queue(side)
+    if previous is not None:
+        _pull_warnings(proc, previous)
+    deadline = time.monotonic() + max(float(timeout), 0.0)
+    msg_id = None
+    try:
+        write_budget = max(0.0, min(float(timeout), deadline - time.monotonic()))
+        msg_id = client.send_request(
+            "session/prompt",
+            {"sessionId": proc.acp_session_id, "prompt": _prompt_blocks(prompt_text)},
+            write_timeout=write_budget,
+            deadline=deadline,
+        )
+        return _drain_ephemeral_prompt(
+            proc, client, side, msg_id, deadline, agent=agent
+        )
+    finally:
+        try:
+            client.register_queue(None)
+        except Exception:
+            logger.debug("detaching ephemeral prompt queue failed", exc_info=True)
+        if msg_id is not None:
+            discard = getattr(client, "discard_turn_ids", None)
+            if callable(discard):
+                try:
+                    discard((msg_id,))
+                except Exception:
+                    logger.debug("discarding ephemeral prompt id failed", exc_info=True)
+
+
+def _drain_ephemeral_prompt(
+    proc: Proc,
+    client: Any,
+    side: queue.Queue,
+    msg_id: Any,
+    deadline: float,
+    *,
+    agent: Any = None,
+) -> dict[str, Any]:
+    """Drain prompt events and answer permissions before the prompt can stall."""
+    del agent  # compaction never executes host tools, even when an agent exists
+    context_used = None
+    context_window = None
+    reply_parts: list[str] = []
+    result: Any = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("session/prompt")
+        try:
+            event = side.get(timeout=min(remaining, 0.25))
+        except queue.Empty:
+            continue
+        if not event:
+            continue
+        kind = event[0]
+        if kind == "permission":
+            req_id = event[1] if len(event) > 1 else None
+            _cancel_ephemeral_permission(client, req_id, deadline)
+            continue
+        if kind == "update":
+            params = event[1] if len(event) > 1 else {}
+            _apply_live_update(proc, params)
+            nested = params.get("update") if isinstance(params, dict) else None
+            update = nested if isinstance(nested, dict) else params
+            if not isinstance(update, dict):
+                continue
+            if update.get("sessionUpdate") == "usage_update":
+                used = update.get("used")
+                size = update.get("size")
+                if isinstance(used, int) and not isinstance(used, bool):
+                    context_used = used
+                if isinstance(size, int) and not isinstance(size, bool):
+                    context_window = size
+            elif update.get("sessionUpdate") == "agent_message_chunk":
+                content = update.get("content")
+                text = content.get("text") if isinstance(content, dict) else content
+                if isinstance(text, str):
+                    reply_parts.append(text)
+            continue
+        if kind == "done":
+            event_id = event[2] if len(event) > 2 else None
+            if event_id is not None and event_id != msg_id:
+                continue
+            result = event[1] if len(event) > 1 else {}
+            break
+        if kind == "error":
+            event_id = event[2] if len(event) > 2 else None
+            if event_id is not None and event_id != msg_id:
+                continue
+            exc = event[1] if len(event) > 1 else TimeoutError("session/prompt")
+            if isinstance(exc, BaseException):
+                raise exc
+            raise TimeoutError("session/prompt")
+        if kind == "eof":
+            exc = event[1] if len(event) > 1 else EOFError("agy stdout closed")
+            if isinstance(exc, BaseException):
+                raise exc
+            raise EOFError("agy stdout closed")
+    if not isinstance(result, dict):
+        result = {}
+    stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
+    usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
+    reply = _scrub_outbound_text("".join(reply_parts), _attachment_secret_tuple(proc))
+    return {
+        "final_response": reply,
+        "stop_reason": stop_reason if isinstance(stop_reason, str) else str(stop_reason),
+        "usage": usage,
+        "context_used": context_used if context_used is not None else proc.last_context_used,
+        "context_window": context_window if context_window is not None else proc.last_context_window,
+        "interrupted": stop_reason == "cancelled",
+    }
+
+
+@contextmanager
+def _ephemeral_proc(cwd: str):
+    """Spawn a short-lived ``agy acp`` child and always reap it."""
+    popen = None
+    client = None
+    proc: Proc | None = None
+    try:
+        popen = _spawn(None, [])
+        client = AcpClient(popen.stdin, popen.stdout, version=_CLIENT_VERSION)
+        warn_queue: queue.Queue = queue.Queue()
+        proc = Proc(
+            popen=popen,
+            client=client,
+            cwd=cwd,
+            dirs_fingerprint="",
+            warn_queue=warn_queue,
+            cli_fingerprint=resolve_cli_spawn_options().fingerprint(),
+        )
+        setter = getattr(client, "set_idle_handler", None)
+        if callable(setter):
+            setter(lambda kind, payload, bound=proc: _on_ephemeral_idle(bound, kind, payload))
+        # Idle mode, not the warning queue: a permission during resume/load/fork
+        # is cancelled by the non-blocking idle path instead of sitting unread.
+        client.register_queue(None)
+        _start_stderr(proc)
+        yield proc
+    finally:
+        if proc is not None:
+            with _GUARD:
+                if not proc.reaped:
+                    proc.reaped = True
+                    _DETACHED_PROCS.add(proc)
+            try:
+                _reap_proc(None, proc, claimed=True)
+            except Exception:
+                logger.debug("reaping ephemeral agy process failed", exc_info=True)
+        else:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    logger.debug("closing partial ephemeral client failed", exc_info=True)
+            if popen is not None:
+                _terminate_group(popen)
 
 
 def _note_compaction(agent: Any, outcome: dict) -> None:
@@ -1728,6 +2618,9 @@ def _start(
     forwarded: ForwardedMcpConfig,
     agy_bin: str | None,
     model_id: str | None,
+    *,
+    cli_fp: str = "",
+    cli_argv: list[str] | None = None,
 ) -> EnsureResult:
     att: Any = None
     proc: Proc | None = None
@@ -1743,10 +2636,12 @@ def _start(
         )
         prompt_fp = prompt_fingerprint(system_prompt)
         mcp_fp = str(att.get("mcp_fingerprint") or "")
-        popen = _spawn(agy_bin, att.get("add_dirs_argv") or [])
+        popen = _spawn(agy_bin, att.get("add_dirs_argv") or [], cli_argv=cli_argv)
         client = AcpClient(popen.stdin, popen.stdout, version=_CLIENT_VERSION)
+        startup = _OrderedIdleDelivery(client)
+        client.set_idle_handler(startup)
+        client.register_queue(None)
         warn_queue: queue.Queue = queue.Queue()
-        client.register_queue(warn_queue)
         proc = Proc(
             popen=popen,
             client=client,
@@ -1761,6 +2656,8 @@ def _start(
             starting=True,
             prompt_fingerprint=prompt_fp,
             mcp_fingerprint=mcp_fp,
+            cli_fingerprint=cli_fp,
+            idle_delivery=startup,
         )
         # Visible to cancel() before initialize/resume/load/new/set_model block.
         _procs_put(key, proc, start_epoch=start_epoch)
@@ -1780,6 +2677,7 @@ def _start(
         )
         _select_model(agent, proc, model_id)
         _apply_session_mode(agent, proc)
+        _arm_idle(proc)
         _raise_if_startup_cancelled(proc)
         was_reaped = False
         with _GUARD:
@@ -1819,6 +2717,7 @@ def _initialize(proc: Proc) -> None:
     proc.agy_version = version
     capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
     proc.supports_system_prompt_append = _system_prompt_append_supported(capabilities)
+    proc.tier_supported = _tier_advertised(capabilities)
 
 
 def _system_prompt_append_supported(capabilities: Any) -> bool:
@@ -1832,6 +2731,13 @@ def _system_prompt_append_supported(capabilities: Any) -> bool:
     prompt = antigravity.get("systemPrompt") if isinstance(antigravity, dict) else None
     flag = prompt.get("append") if isinstance(prompt, dict) else None
     return flag is True
+
+
+def _tier_advertised(capabilities: Any) -> bool:
+    """True only when initialize advertises ``_meta.antigravity.tier``."""
+    meta = capabilities.get("_meta") if isinstance(capabilities, dict) else None
+    antigravity = meta.get("antigravity") if isinstance(meta, dict) else None
+    return isinstance(antigravity, dict) and antigravity.get("tier") is True
 
 
 def _open_acp_session(
@@ -1937,6 +2843,7 @@ def _try_existing(
 
 def _record_session_models(proc: Proc, payload: Any) -> None:
     """Capture available model ids and per-family thought levels from ACP session state."""
+    _capture_session_config(proc, payload)
     if not isinstance(payload, dict):
         return
     models = payload.get("models")
@@ -1968,14 +2875,161 @@ def _record_session_models(proc: Proc, payload: Any) -> None:
     }
 
 
-def _supported_efforts_for(proc: Proc, family: str) -> tuple[str, ...] | None:
-    """Best-known offered thought levels for *family*: live session first, then cache."""
-    if not family:
+def _capture_session_config(proc: Proc, payload: Any) -> None:
+    """Fold configOptions, modes, currentModelId, and tier into the live proc."""
+    parsed = parse_session_config(payload)
+    previous_family = str(
+        getattr(proc, "reported_model_family", "") or getattr(proc, "current_family", "") or ""
+    ).casefold()
+    if parsed.has_model and parsed.model_id:
+        proc.reported_model_id = parsed.model_id
+        if parsed.family:
+            proc.current_family = parsed.family
+            proc.reported_model_family = parsed.family.casefold()
+    new_family = str(
+        getattr(proc, "reported_model_family", "") or getattr(proc, "current_family", "") or ""
+    ).casefold()
+    if parsed.has_thought_levels:
+        _bind_advertised_thought_levels(proc, parsed.thought_levels, parsed.family or new_family)
+    elif new_family and previous_family and new_family != previous_family:
+        proc.advertised_thought_levels = ()
+        proc.reported_thought_level = None
+    if parsed.has_thought and parsed.thought_level:
+        proc.reported_thought_level = parsed.thought_level
+        proc.applied_thought_level = parsed.thought_level
+    if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
+        proc.reported_mode = parsed.raw_mode
+        proc.applied_mode = None
+    elif parsed.has_mode and parsed.mode in ACP_MODES:
+        proc.reported_mode = parsed.mode
+        proc.applied_mode = parsed.mode
+    if proc.tier_supported and isinstance(payload, dict):
+        tier = _tier_from_payload(payload)
+        if tier is not None:
+            proc.tier = tier
+
+
+def _bind_advertised_thought_levels(
+    proc: Proc,
+    levels: tuple[str, ...],
+    family: str = "",
+) -> None:
+    """Remember thought levels only for the family that advertised them."""
+    family_key = (family or proc.reported_model_family or proc.current_family or "").casefold()
+    if family_key:
+        proc.advertised_thought_levels_by_family[family_key] = tuple(levels)
+        proc.reported_model_family = family_key
+        proc.advertised_thought_levels = tuple(levels)
+        return
+    proc.advertised_thought_levels = tuple(levels)
+
+
+def _note_applied_model(proc: Proc, wire_model_id: str, parsed: Any) -> None:
+    """Record a successful model change when the response omitted a fresh report."""
+    previous = (proc.reported_model_family or proc.current_family or "").casefold()
+    if getattr(parsed, "has_model", False) and getattr(parsed, "model_id", ""):
+        family = parsed.family or split_model_effort(parsed.model_id)[0]
+    else:
+        # An empty set_model result must not keep the previous id. Leaving it
+        # would suppress a later switch back; recording it as current would
+        # skip the next set_model and the thought override that follows it.
+        proc.reported_model_id = ""
+        family = split_model_effort(wire_model_id)[0] if wire_model_id else ""
+        if family:
+            proc.current_family = family
+    family_key = (family or "").casefold()
+    if family_key:
+        proc.reported_model_family = family_key
+    thought_updated = bool(getattr(parsed, "has_thought_levels", False))
+    if family_key and previous and family_key != previous and not thought_updated:
+        proc.advertised_thought_levels = ()
+        proc.reported_thought_level = None
+    elif not getattr(parsed, "has_thought", False):
+        proc.reported_thought_level = None
+
+
+def _acknowledge_applied_config(proc: Proc, config_id: str, value: str, result: Any) -> None:
+    """Update reported fields after a successful mutation with a partial response."""
+    parsed = parse_session_config(result)
+    _capture_session_config(proc, result)
+    if config_id == "mode":
+        if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
+            proc.reported_mode = parsed.raw_mode
+            proc.applied_mode = None
+        elif not parsed.has_mode and value in ACP_MODES:
+            proc.reported_mode = value
+    elif config_id == "thought_level":
+        if not parsed.has_thought and isinstance(value, str) and value:
+            proc.reported_thought_level = value
+    elif config_id == "model":
+        _note_applied_model(proc, value, parsed)
+
+
+def _tier_from_payload(payload: dict[str, Any]) -> dict[str, str] | None:
+    meta = payload.get("_meta")
+    antigravity = meta.get("antigravity") if isinstance(meta, dict) else None
+    raw = antigravity.get("tier") if isinstance(antigravity, dict) else None
+    if not isinstance(raw, dict):
         return None
-    family_key = family.casefold()
+    name = raw.get("name")
+    ident = raw.get("id")
+    if not isinstance(name, str) or not isinstance(ident, str):
+        return None
+    cleaned_name = " ".join(name.split())
+    cleaned_id = " ".join(ident.split())
+    if not cleaned_name or not cleaned_id:
+        return None
+    if any(ord(ch) < 32 for ch in cleaned_name + cleaned_id):
+        return None
+    return {"name": cleaned_name[:80], "id": cleaned_id[:80]}
+
+
+def _supported_efforts_for(proc: Proc, family: str) -> tuple[str, ...] | None:
+    """Best-known offered thought levels for *family*: that family's ladder only."""
+    family_key = family.casefold() if isinstance(family, str) and family else ""
+    by_family = getattr(proc, "advertised_thought_levels_by_family", None)
+    if isinstance(by_family, dict) and family_key and family_key in by_family:
+        levels = by_family[family_key]
+        if isinstance(levels, tuple):
+            return levels
+    reported = str(getattr(proc, "reported_model_family", "") or "").casefold()
+    advertised = getattr(proc, "advertised_thought_levels", None)
+    if (
+        family_key
+        and reported
+        and family_key == reported
+        and isinstance(advertised, tuple)
+        and advertised
+    ):
+        return advertised
+    if not family_key:
+        return None
     if family_key in proc.family_efforts:
         return proc.family_efforts[family_key]
     return supported_reasoning_efforts(family)
+
+
+def _model_already_current(proc: Proc, wire_model_id: str) -> bool:
+    reported = proc.reported_model_id
+    if not reported or not wire_model_id:
+        return False
+    return reported.casefold() == wire_model_id.casefold()
+
+
+def _thought_already_current(proc: Proc, level: str | None) -> bool:
+    if not isinstance(level, str) or not level:
+        return False
+    return proc.reported_thought_level == level
+
+
+def _apply_reported_thought(proc: Proc, level: str | None) -> None:
+    if not isinstance(level, str) or not level:
+        return
+    if _thought_already_current(proc, level):
+        proc.applied_thought_level = level
+        return
+    if level != proc.applied_thought_level and _set_config_option(proc, "thought_level", level):
+        proc.applied_thought_level = level
 
 
 def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
@@ -2011,9 +3065,14 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 if advertised is not None:
                     wire_model_id = advertised
 
+        if _model_already_current(proc, wire_model_id):
+            _apply_reported_thought(proc, target_effort)
+            return
+
         params = {"sessionId": proc.acp_session_id, "modelId": wire_model_id}
         try:
-            _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
+            result = _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
+            _acknowledge_applied_config(proc, "model", wire_model_id, result)
             _, wire_effort = split_model_effort(wire_model_id.casefold())
             if supported == ():
                 proc.applied_thought_level = None
@@ -2030,6 +3089,7 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
             elif (
                 target_effort is not None
                 and target_effort != proc.applied_thought_level
+                and not _thought_already_current(proc, target_effort)
                 and _set_config_option(proc, "thought_level", target_effort)
             ):
                 proc.applied_thought_level = target_effort
@@ -2044,14 +3104,16 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
             if not _alive(proc):
                 _raise_dead(proc)
             raise
-        _request(
+        model_value = family or model_id
+        result = _request(
             proc,
             "session/set_config_option",
-            {"sessionId": proc.acp_session_id, "configId": "model", "value": family or model_id},
+            {"sessionId": proc.acp_session_id, "configId": "model", "value": model_value},
             SET_MODEL_TIMEOUT,
         )
-        if target_effort:
-            _request(
+        _acknowledge_applied_config(proc, "model", str(model_value), result)
+        if target_effort and not _thought_already_current(proc, target_effort):
+            thought = _request(
                 proc,
                 "session/set_config_option",
                 {
@@ -2061,6 +3123,9 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 },
                 SET_MODEL_TIMEOUT,
             )
+            _acknowledge_applied_config(proc, "thought_level", target_effort, thought)
+            proc.applied_thought_level = target_effort
+        elif target_effort:
             proc.applied_thought_level = target_effort
         else:
             proc.applied_thought_level = None
@@ -2068,8 +3133,11 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
     if (
         override is not None
         and override != proc.applied_thought_level
+        and not _thought_already_current(proc, override)
         and _set_config_option(proc, "thought_level", override)
     ):
+        proc.applied_thought_level = override
+    elif _thought_already_current(proc, override):
         proc.applied_thought_level = override
 
 
@@ -2078,9 +3146,17 @@ def _apply_session_mode(agent: Any, proc: Proc) -> None:
     if proc.client is None or not proc.acp_session_id:
         return
     mode = resolve_acp_mode(agent)
-    if mode == proc.applied_mode:
+    if mode not in ACP_MODES:
+        mode = "default"
+    if proc.reported_mode not in ACP_MODES:
+        proc.applied_mode = None
+    if mode == proc.applied_mode and proc.reported_mode == mode:
+        return
+    if mode == proc.reported_mode and proc.reported_mode in ACP_MODES and proc.applied_mode == mode:
         return
     if _set_config_option(proc, "mode", mode):
+        if proc.reported_mode not in ACP_MODES:
+            proc.reported_mode = mode
         proc.applied_mode = mode
 
 
@@ -2092,7 +3168,13 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
     """
     params = {"sessionId": proc.acp_session_id, "configId": config_id, "value": value}
     try:
-        _request(proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False)
+        result = _request(proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False)
+        _acknowledge_applied_config(proc, config_id, value, result)
+        parsed = parse_session_config(result)
+        if config_id == "mode" and (
+            parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES)
+        ):
+            return False
         return True
     except AcpRpcError as exc:
         if not _alive(proc):
@@ -2422,7 +3504,11 @@ def _drain_turn(
     idle_deadline = min(started + idle, hard_deadline)
     attachment = proc.attachment if isinstance(proc.attachment, dict) else None
     extra_secrets = attachment_secrets(attachment) if attachment is not None else ()  # pyright: ignore[reportArgumentType] - TypedDict is a dict
-    projector = AcpTurnProjector(agent, extra_secrets=extra_secrets)
+    projector = AcpTurnProjector(
+        agent,
+        extra_secrets=extra_secrets,
+        initial_plan_revision=proc.plan_revision,
+    )
     state = proc.active_prompt
     usage_acc = _UsageAccumulator()
     undelivered_steers: list[tuple[int, str]] = []
@@ -2640,6 +3726,11 @@ def _drain_turn(
             "leading_steers": projected.leading_steers,
             "interrupted": stop_reason == "cancelled",
         }
+        if projected.available_commands:
+            proc.available_commands = _sanitize_commands(
+                projected.available_commands,
+                extra_secrets=_attachment_extra_secrets(proc),
+            )
         ordered = _ordered_undelivered_texts()
         if ordered:
             outcome["pending_steer"] = "\n\n".join(ordered)
@@ -2748,6 +3839,7 @@ def _drain_turn(
                 with state.lock:
                     state.activity_epoch += 1
                 _note_update(proc, params)
+                _apply_live_update(proc, params)
                 projector.on_update(params)
                 continue
             if ev_kind == "permission":
@@ -2948,6 +4040,7 @@ def _drain_turn(
                     kwargs={
                         "agent": agent,
                         "cancel_event": state.cancel_event if state is not None else None,
+                        "extra_secrets": extra_secrets,
                     },
                     name="agy-acp-permission",
                     daemon=True,
@@ -2959,6 +4052,7 @@ def _drain_turn(
                         state.activity_epoch += 1
                 params = event[1] if len(event) > 1 else {}
                 _note_update(proc, params)
+                _apply_live_update(proc, params)
                 projector.on_update(params)
                 continue
             if kind == "done":
@@ -3091,6 +4185,8 @@ def _drain_turn(
                 logger.debug("attaching pending_steer to failure failed", exc_info=True)
         _attach_partial_messages(exc, projector, extra_secrets)
         raise
+    finally:
+        proc.plan_revision = projector.plan_revision
 
 
 def _abandon_live_prompt(proc: Proc) -> None:
@@ -3137,6 +4233,7 @@ def _handle_permission(
     *,
     agent: Any = None,
     cancel_event: threading.Event | None = None,
+    extra_secrets: tuple[str, ...] | list[str] = (),
 ) -> None:
     """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
@@ -3155,6 +4252,8 @@ def _handle_permission(
             kind=tool.get("kind") if isinstance(tool.get("kind"), str) else None,
             raw_input=tool.get("rawInput"),
             args=tool.get("args"),
+            content=tool.get("content"),
+            extra_secrets=extra_secrets,
             **extra,
         )
     except Exception:
@@ -3172,7 +4271,12 @@ def _handle_permission(
         logger.debug("permission result was not written", exc_info=True)
 
 
-def _spawn(agy_bin: str | None, add_dirs_argv: list) -> subprocess.Popen:
+def _spawn(
+    agy_bin: str | None,
+    add_dirs_argv: list,
+    *,
+    cli_argv: list[str] | None = None,
+) -> subprocess.Popen:
     if agy_bin:
         agy = agy_bin
     else:
@@ -3180,7 +4284,8 @@ def _spawn(agy_bin: str | None, add_dirs_argv: list) -> subprocess.Popen:
         if not found:
             raise AgyNotFoundError()
         agy = found
-    argv = [agy, "acp", *[str(part) for part in add_dirs_argv]]
+    flags = list(cli_argv) if cli_argv is not None else list(resolve_cli_spawn_options().argv())
+    argv = [agy, "acp", *[str(part) for part in flags], *[str(part) for part in add_dirs_argv]]
     try:
         return subprocess.Popen(
             argv,
@@ -3251,7 +4356,9 @@ def _pull_warnings(proc: Proc, warn_queue: queue.Queue | None) -> None:
         except queue.Empty:
             return
         if event and event[0] == "update":
-            _note_update(proc, event[1] if len(event) > 1 else {})
+            params = event[1] if len(event) > 1 else {}
+            _note_update(proc, params)
+            _apply_live_update(proc, params)
 
 
 def _session_id_of(result: dict, fallback: str) -> str:

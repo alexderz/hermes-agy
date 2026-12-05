@@ -621,7 +621,8 @@ def test_late_args_fill_in_without_reemitting_started() -> None:
     )
 
     assert len(agent.starts) == 1
-    assert len(agent.progress) == 1
+    assert agent.progress[0][0] == "tool.started"
+    assert any(item[0] == "tool.progress" for item in agent.progress)
     assert agent.completions == []
 
     projector.on_update(

@@ -15,6 +15,7 @@ Only public Hermes surfaces are used here; agent attributes are reached through
 
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import time
@@ -23,6 +24,11 @@ from typing import Any, Sequence
 
 from agent.redact import redact_sensitive_text
 from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
+
+try:
+    from .session_config import parse_session_config
+except ImportError:
+    from session_config import parse_session_config
 
 try:
     from .turn_accounting import scrub_exact_text, scrub_structured_value
@@ -94,6 +100,99 @@ class _ToolState:
     started_monotonic: float = 0.0
     started_emitted: bool = False
     completed_emitted: bool = False
+    last_progress_at: float = 0.0
+    last_progress_msg: str = ""
+
+
+_PROGRESS_MIN_INTERVAL = 0.5
+_DIFF_MAX_LINES = 200
+_DIFF_MAX_CHARS = 8000
+_PLAN_STATUS = {
+    "pending": "pending",
+    "not_started": "pending",
+    "todo": "pending",
+    "in_progress": "in_progress",
+    "in-progress": "in_progress",
+    "running": "in_progress",
+    "active": "in_progress",
+    "completed": "completed",
+    "complete": "completed",
+    "done": "completed",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "failed": "cancelled",
+}
+
+
+def _single_line(text: str, limit: int = 160) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[: limit - 3].rstrip() + "..."
+
+
+def _scrub_block(text: str) -> str:
+    if not text:
+        return ""
+    try:
+        return redact_sensitive_text(text, force=True)
+    except Exception:
+        logger.debug("content scrub failed", exc_info=True)
+        return ""
+
+
+def format_diff_block(block: dict[str, Any], *, max_lines: int = _DIFF_MAX_LINES, max_chars: int = _DIFF_MAX_CHARS) -> str:
+    """Render one ACP ``diff`` block as a bounded unified diff.
+
+    Path and both text sides are scrubbed in full before line or character
+    truncation so a secret cannot be sliced into a prefix the later pass misses.
+    """
+    raw_path = block.get("path")
+    path_text = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else "file"
+    path = _single_line(_scrub_block(path_text), limit=180) or "file"
+    raw_old = block.get("oldText")
+    raw_new = block.get("newText")
+    old = _scrub_block(raw_old) if isinstance(raw_old, str) else ""
+    new = _scrub_block(raw_new) if isinstance(raw_new, str) else ""
+    old_lines = old.splitlines(keepends=True)[:max_lines]
+    new_lines = new.splitlines(keepends=True)[:max_lines]
+    rendered = "".join(
+        difflib.unified_diff(old_lines, new_lines, fromfile=path, tofile=path, n=3)
+    )
+    if not rendered:
+        rendered = f"--- {path}\n+++ {path}\n"
+    rendered = _scrub_block(rendered)
+    if len(rendered) > max_chars:
+        rendered = rendered[:max_chars].rstrip() + "\n... [diff truncated]"
+    return rendered
+
+
+def _format_non_text_block(block: dict[str, Any]) -> str:
+    kind = str(block.get("type") or "").strip().lower()
+    if kind == "diff":
+        return format_diff_block(block)
+    if kind == "resource_link":
+        raw_name = block.get("name")
+        raw_uri = block.get("uri")
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+        uri = raw_uri if isinstance(raw_uri, str) else ""
+        label = name or uri or "attachment"
+        return _scrub_block(f"[attachment: {_single_line(label, limit=120)}]")
+    if kind == "resource":
+        resource = block.get("resource") if isinstance(block.get("resource"), dict) else block
+        text = resource.get("text") if isinstance(resource, dict) else None
+        if isinstance(text, str) and text:
+            return _scrub_block(text)
+        uri = ""
+        if isinstance(resource, dict) and isinstance(resource.get("uri"), str):
+            uri = resource["uri"]
+        elif isinstance(block.get("uri"), str):
+            uri = block["uri"]
+        return _scrub_block(f"[resource: {_single_line(uri or 'resource', limit=120)}]")
+    if kind == "image":
+        mime = block.get("mimeType") if isinstance(block.get("mimeType"), str) else ""
+        return _scrub_block(f"[image: {_single_line(mime or 'image', limit=80)}]")
+    return ""
 
 
 def touch_activity(agent: Any, label: str) -> None:
@@ -293,6 +392,12 @@ def _block_text(block: Any) -> str | None:
             nested = _block_text(inner)
             if nested:
                 return nested
+        if block.get("type") == "diff":
+            rendered = format_diff_block(block)
+            return rendered or None
+        formatted = _format_non_text_block(block)
+        if formatted:
+            return formatted
         try:
             return json.dumps(block, ensure_ascii=False, default=str)
         except Exception:  # noqa: BLE001 - unserialisable block, skip it
@@ -302,18 +407,29 @@ def _block_text(block: Any) -> str | None:
 
 
 def _chunk_text(content: Any) -> str:
-    if isinstance(content, dict):
-        text = content.get("text")
-        return text if isinstance(text, str) else ""
     if isinstance(content, str):
         return content
+    if isinstance(content, list):
+        return "".join(_chunk_text(item) for item in content)
+    if isinstance(content, dict):
+        kind = content.get("type")
+        if kind in (None, "text"):
+            text = content.get("text")
+            return text if isinstance(text, str) else ""
+        return _format_non_text_block(content)
     return ""
 
 
 class AcpTurnProjector:
     """Turn-scoped consumer of ACP ``session/update`` notifications."""
 
-    def __init__(self, agent: Any, *, extra_secrets: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        agent: Any,
+        *,
+        extra_secrets: Sequence[str] = (),
+        initial_plan_revision: int = 0,
+    ) -> None:
         self._agent = agent
         if isinstance(extra_secrets, str):
             extra_secrets = (extra_secrets,)
@@ -334,8 +450,47 @@ class AcpTurnProjector:
         self._context_window: int | None = None
         self._session_title: str | None = None
         self._available_commands: list[dict[str, Any]] = []
+        if (
+            isinstance(initial_plan_revision, int)
+            and not isinstance(initial_plan_revision, bool)
+            and initial_plan_revision >= 0
+        ):
+            self._plan_revision = initial_plan_revision
+        else:
+            self._plan_revision = 0
+        self.current_family = ""
+        self.applied_thought_level: str | None = None
+        self.applied_mode: str | None = None
+        self.advertised_thought_levels: tuple[str, ...] | None = None
         self._synth_seq = 0
         self._finished: TurnProjection | None = None
+
+    @property
+    def plan_revision(self) -> int:
+        """Monotonic plan revision for this projector, including the session seed."""
+        return self._plan_revision
+
+    def _scrub_full(self, text: str) -> str:
+        """Generic redaction then exact-secret replacement. Fail closed to empty.
+
+        Both passes run on the complete original text, before whitespace
+        collapsing or length truncation, so a secret that crosses a display
+        limit is still replaced whole.
+        """
+        if not isinstance(text, str) or not text:
+            return ""
+        try:
+            cleaned = redact_sensitive_text(text, force=True)
+        except Exception:
+            logger.debug("content scrub failed", exc_info=True)
+            return ""
+        if not isinstance(cleaned, str) or not cleaned:
+            return ""
+        try:
+            return scrub_exact_text(cleaned, self._extra_secrets)
+        except Exception:
+            logger.debug("exact secret scrub failed", exc_info=True)
+            return ""
 
     @property
     def saw_tool_activity(self) -> bool:
@@ -370,6 +525,12 @@ class AcpTurnProjector:
             self._on_session_info_update(update)
         elif session_update == "available_commands_update":
             self._on_available_commands_update(update)
+        elif session_update == "plan":
+            self._on_plan(update)
+        elif session_update == "config_option_update":
+            self._on_config_option_update(update)
+        elif session_update == "current_mode_update":
+            self._on_current_mode_update(update)
 
     def on_permission_request(self, params: Any) -> None:
         """Mark the turn alive while ``agy`` waits on a permission answer."""
@@ -499,6 +660,7 @@ class AcpTurnProjector:
             self._tools[call_id] = active
             self._saw_tool_call = True
             active.display_args = self._display_args(name, args)
+            self._apply_locations(active, update)
             preview = self._scrub_display(tool_preview(name, active.display_args, title))
             self._emit("tool_progress_callback", "tool.started", name, preview, active.display_args)
             self._emit("tool_start_callback", call_id, name, active.display_args)
@@ -508,6 +670,15 @@ class AcpTurnProjector:
                 active.display_args = self._display_args(active.name, args)
         if not active.title and title:
             active.title = title
+        self._apply_locations(active, update)
+
+        status_key = status
+        if (
+            session_update == "tool_call_update"
+            and status_key == "in_progress"
+            and not active.completed_emitted
+        ):
+            self._emit_tool_progress(active, update)
 
         if status in TERMINAL_TOOL_STATUSES and not active.completed_emitted:
             self._complete_tool(active, update)
@@ -588,6 +759,131 @@ class AcpTurnProjector:
         commands = update.get("availableCommands")
         if isinstance(commands, list):
             self._available_commands = [dict(command) for command in commands if isinstance(command, dict)]
+
+    def _on_plan(self, update: dict[str, Any]) -> None:
+        entries = update.get("entries")
+        if not isinstance(entries, list):
+            return
+        todos: list[dict[str, Any]] = []
+        for index, entry in enumerate(entries, start=1):
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("content")
+            content = raw if isinstance(raw, str) else ""
+            content = self._scrub_full(content)
+            status = _PLAN_STATUS.get(str(entry.get("status") or "").strip().lower(), "pending")
+            todo: dict[str, Any] = {
+                "id": f"plan-{index}",
+                "content": content,
+                "status": status,
+            }
+            priority = entry.get("priority")
+            if isinstance(priority, str) and priority.strip():
+                scrubbed_priority = self._scrub_full(priority)
+                if scrubbed_priority:
+                    todo["priority"] = _single_line(scrubbed_priority, limit=32)
+            todos.append(todo)
+        self._plan_revision += 1
+        self._emit(
+            "tool_progress_callback",
+            "todo.updated",
+            "todo_list",
+            None,
+            None,
+            todos=todos,
+            revision=self._plan_revision,
+        )
+
+    def _on_config_option_update(self, update: dict[str, Any]) -> None:
+        parsed = parse_session_config(update)
+        self._apply_parsed_config(parsed)
+
+    def _on_current_mode_update(self, update: dict[str, Any]) -> None:
+        current = update.get("currentModeId")
+        if not isinstance(current, str):
+            return
+        mode = current.strip().lower()
+        if mode in {"default", "plan"}:
+            self.applied_mode = mode
+
+    def _apply_parsed_config(self, parsed: Any) -> None:
+        if getattr(parsed, "has_model", False) and parsed.family:
+            self.current_family = parsed.family
+        if getattr(parsed, "has_thought_levels", False):
+            self.advertised_thought_levels = tuple(parsed.thought_levels)
+        if getattr(parsed, "has_thought", False) and parsed.thought_level:
+            self.applied_thought_level = parsed.thought_level
+        if getattr(parsed, "has_mode", False) and parsed.mode:
+            self.applied_mode = parsed.mode
+
+    def _apply_locations(self, active: _ToolState, update: dict[str, Any]) -> None:
+        raw = update.get("locations")
+        if not isinstance(raw, list) or not raw:
+            return
+        locations: list[dict[str, Any]] = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            path = item.get("path")
+            if not isinstance(path, str) or not path.strip():
+                continue
+            cleaned = _single_line(self._scrub_full(path), limit=240)
+            if not cleaned:
+                continue
+            entry: dict[str, Any] = {"path": cleaned}
+            line = item.get("line")
+            if isinstance(line, int) and not isinstance(line, bool) and line >= 0:
+                entry["line"] = line
+            locations.append(entry)
+        if not locations:
+            return
+        display = dict(active.display_args)
+        first = locations[0]
+        if not display.get("path"):
+            display["path"] = first["path"]
+        if not display.get("file_path"):
+            display["file_path"] = first["path"]
+        if "line" not in display and "line" in first:
+            display["line"] = first["line"]
+        display["locations"] = locations
+        active.display_args = display
+
+    def _emit_tool_progress(self, active: _ToolState, update: dict[str, Any]) -> None:
+        message = self._progress_snippet(active, update)
+        if not message or message == active.last_progress_msg:
+            return
+        now = time.monotonic()
+        if active.last_progress_at and now - active.last_progress_at < _PROGRESS_MIN_INTERVAL:
+            return
+        active.last_progress_at = now
+        active.last_progress_msg = message
+        self._emit(
+            "tool_progress_callback",
+            "tool.progress",
+            active.name,
+            message,
+            None,
+            tool_call_id=active.call_id,
+            progress=0.0,
+            total=None,
+            percent=None,
+        )
+
+    def _progress_snippet(self, active: _ToolState, update: dict[str, Any]) -> str:
+        for key in ("content", "rawOutput", "title"):
+            raw = update.get(key)
+            text = _chunk_text(raw) if key != "title" else (raw if isinstance(raw, str) else "")
+            if text.strip():
+                line = _single_line(self._scrub_full(text), limit=160)
+                if line:
+                    return line
+        locations = active.display_args.get("locations") if isinstance(active.display_args, dict) else None
+        if isinstance(locations, list) and locations:
+            first = locations[0]
+            if isinstance(first, dict) and isinstance(first.get("path"), str):
+                suffix = f":{first['line']}" if isinstance(first.get("line"), int) else ""
+                return _single_line(f"{first['path']}{suffix}", limit=160)
+        return ""
 
     # -- turn completion -----------------------------------------------
 

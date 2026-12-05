@@ -5,6 +5,7 @@
 - Brief: Confirmed chunk brief (2026-12-01)
 - Date: 2026-12-01
 - LLD: docs/lld.md
+- Plugin version: 0.2.9
 - Trial: docs/poc/poc.md (frozen). Observed binary: `agy` 1.5.21. Planning floor: family 1.5.20. Spec does not pin a patch.
 
 `docs/poc/poc.md` listed eight missing `plugin_api.json` symbols. Spec adds `bridge_path`, `check_all_command_guards`, `propagate_context_to_thread`, and `finite_turn_required`. The fork companion is twelve symbols in six groups. The PoC file stays frozen.

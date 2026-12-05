@@ -237,7 +237,7 @@ def test_account_status_is_path_presence_only(monkeypatch) -> None:
     assert agy_account_status() == {
         "logged_in": False,
         "source": None,
-        "error": "Install the official agy CLI and sign in with `agy auth login`.",
+        "error": "Install the official agy CLI and sign in with `agy acp --login`.",
     }
     assert runs == []
     assert "agy_account_status" in model_catalog.__all__

@@ -87,6 +87,9 @@ try:
         close_session as close_proc,
         compact_session,
         ensure,
+        fork_session,
+        get_session_tier,
+        list_commands,
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
@@ -102,6 +105,9 @@ except ImportError:
         close_session as close_proc,
         compact_session,
         ensure,
+        fork_session,
+        get_session_tier,
+        list_commands,
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
@@ -138,6 +144,31 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+_STOP_NOTICES = {
+    "max_tokens": "Antigravity stopped this turn because it hit the output token limit.",
+    "max_turn_requests": "Antigravity stopped this turn because it hit the request limit.",
+    "refusal": "Antigravity refused to continue this turn.",
+}
+
+
+def _emit_public_warning(agent: Any, message: str) -> None:
+    """Surface a stop-reason notice through public callbacks only."""
+    if agent is None or not message:
+        return
+    callback = getattr(agent, "status_callback", None)
+    if callable(callback):
+        try:
+            callback("warn", message)
+            return
+        except Exception:
+            logger.debug("status callback did not accept the stop notice", exc_info=True)
+    notice = getattr(agent, "notice_callback", None)
+    if callable(notice):
+        try:
+            notice(message)
+        except Exception:
+            logger.debug("notice callback did not accept the stop notice", exc_info=True)
 
 _DEFAULT_CLOSE_PROC = close_proc
 _DEFAULT_PROMPT = prompt
@@ -378,6 +409,12 @@ def _success(
         result["session_title"] = session_title
     if pending_steer:
         result["pending_steer"] = pending_steer
+    if isinstance(stop_reason, str) and stop_reason:
+        result["stop_reason"] = stop_reason
+    notice = _STOP_NOTICES.get(stop_reason) if isinstance(stop_reason, str) else None
+    if notice:
+        result["partial"] = True
+        _emit_public_warning(agent, notice)
     return result
 
 
@@ -670,7 +707,7 @@ def _error_result(exc: BaseException, messages: list) -> dict:
             failure_retryable=False,
             final_response=(
                 "The `agy` CLI executable was not found on PATH. "
-                "Install the official Antigravity CLI (`agy`) and sign in with `agy auth login`."
+                "Install the official Antigravity CLI (`agy`) and sign in with `agy acp --login`."
             ),
         )
     if isinstance(exc, AuthRequiredError):

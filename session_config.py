@@ -47,7 +47,9 @@ __all__ = [
     "DEFAULT_THOUGHT_LEVEL",
     "ACP_MODES",
     "HERMES_TOOL_GUIDANCE",
+    "CliSpawnOptions",
     "ForwardedMcpConfig",
+    "ParsedSessionConfig",
     "compose_system_prompt",
     "prompt_fingerprint",
     "split_model_effort",
@@ -56,9 +58,11 @@ __all__ = [
     "resolve_acp_mode",
     "plugin_config_flag",
     "resolve_allowed_surfaces",
+    "resolve_cli_spawn_options",
     "resolve_env_passthrough",
     "resolve_prompt_timeout",
     "resolve_prompt_max_timeout",
+    "parse_session_config",
     "should_forward_mcp_servers",
     "should_include_project_dirs",
     "load_forwarded_mcp_servers",
@@ -561,17 +565,35 @@ def split_model_effort(model_id: str | None) -> tuple[str, str | None]:
     return (value, None)
 
 
+def _effort_token(value: Any) -> str:
+    """A single-line effort name, or empty when it is not a safe token."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().lower()
+    if not text or len(text) > 32 or text.startswith("-"):
+        return ""
+    if any(ord(ch) < 32 or ch in "\r\n\x00" for ch in text):
+        return ""
+    if not all(ch.isalnum() or ch in "-_" for ch in text):
+        return ""
+    return text
+
+
 def _allowed_thought_levels(
     supported_levels: Sequence[str] | None,
 ) -> tuple[str, ...]:
     if supported_levels is None:
         return ACP_THOUGHT_LEVELS
-    normalized = {
-        str(level).strip().lower()
-        for level in supported_levels
-        if isinstance(level, str) and level.strip()
-    }
-    return tuple(level for level in ACP_THOUGHT_LEVELS if level in normalized)
+    seen: list[str] = []
+    known: set[str] = set()
+    for level in supported_levels:
+        token = _effort_token(level)
+        if token and token not in known:
+            known.add(token)
+            seen.append(token)
+    ordered = [level for level in ACP_THOUGHT_LEVELS if level in known]
+    extras = [level for level in seen if level not in ACP_THOUGHT_LEVELS]
+    return tuple(ordered + extras)
 
 
 def default_thought_level(
@@ -1409,3 +1431,217 @@ def _shell_and_script(command: Any, args: Any) -> tuple[str | None, str]:
             continue
         break
     return None, ""
+
+
+@dataclass(frozen=True)
+class CliSpawnOptions:
+    """Opt-in ``agy acp`` spawn flags. Defaults add nothing to the argv."""
+
+    disable_telemetry: bool = False
+    sandbox: bool = False
+    log_file: str = ""
+
+    def argv(self) -> tuple[str, ...]:
+        parts: list[str] = []
+        if self.disable_telemetry:
+            parts.append("--disable-telemetry")
+        if self.sandbox:
+            parts.append("--sandbox")
+        if self.log_file:
+            parts.extend(("--log-file", self.log_file))
+        return tuple(parts)
+
+    def fingerprint(self) -> str:
+        payload = json.dumps(
+            {
+                "disable_telemetry": self.disable_telemetry,
+                "log_file": self.log_file,
+                "sandbox": self.sandbox,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class ParsedSessionConfig:
+    """Config, mode, and model fields observed on one ACP session payload."""
+
+    model_id: str = ""
+    family: str = ""
+    thought_level: str = ""
+    mode: str = ""
+    thought_levels: tuple[str, ...] = ()
+    has_model: bool = False
+    has_thought: bool = False
+    has_mode: bool = False
+    has_thought_levels: bool = False
+    # ``mode_present`` distinguishes an omitted mode field from a reported mode
+    # outside ``ACP_MODES``. ``raw_mode`` keeps that report even when unsafe.
+    raw_mode: str = ""
+    mode_present: bool = False
+    mode_unsafe: bool = False
+
+
+def _plugin_config_bool(key: str, *, default: bool = False, config: dict[str, Any] | None = None) -> bool:
+    """Read a boolean from every plugin-config location ``_plugin_config_lookup`` checks."""
+    status, value = _plugin_config_lookup(key, config=config)
+    if status != "present":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in _SAFE_MODE_VALUES:
+            return True
+        if lowered in _FALSY_FLAGS:
+            return False
+    return default
+
+
+def _valid_log_file(value: Any) -> str:
+    """A log path safe to pass as ``--log-file``, or empty when it must be ignored."""
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        logger.warning("ignoring invalid hermes-agy log_file setting")
+        return ""
+    text = value.strip()
+    if not text:
+        return ""
+    if text.startswith("-") or any(ord(ch) < 32 or ch == "\x7f" for ch in text):
+        logger.warning("ignoring invalid hermes-agy log_file setting")
+        return ""
+    return text
+
+
+def resolve_cli_spawn_options(config: dict[str, Any] | None = None) -> CliSpawnOptions:
+    """Opt-in ``agy acp`` flags from plugin config. Invalid ``log_file`` is dropped."""
+    return CliSpawnOptions(
+        disable_telemetry=_plugin_config_bool("disable_telemetry", config=config),
+        sandbox=_plugin_config_bool("sandbox", config=config),
+        log_file=_valid_log_file(
+            _plugin_config_lookup("log_file", config=config)[1]
+            if _plugin_config_lookup("log_file", config=config)[0] == "present"
+            else ""
+        ),
+    )
+
+
+def _option_id(entry: dict[str, Any]) -> str:
+    for key in ("id", "category", "configId"):
+        token = entry.get(key)
+        if isinstance(token, str) and token.strip():
+            return token.strip().lower()
+    return ""
+
+
+def _option_values(entry: dict[str, Any]) -> list[str]:
+    raw = entry.get("options")
+    if not isinstance(raw, list):
+        return []
+    values: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            token = _effort_token(item)
+        elif isinstance(item, dict):
+            token = _effort_token(item.get("value") or item.get("id") or item.get("name"))
+        else:
+            token = ""
+        if token and token not in values:
+            values.append(token)
+    return values
+
+
+def _note_reported_mode(value: Any, state: dict[str, Any]) -> None:
+    """Record one present mode field. A value outside ``ACP_MODES`` is unsafe."""
+    state["present"] = True
+    if not isinstance(value, str):
+        state["raw"] = ""
+        state["safe"] = ""
+        state["unsafe"] = True
+        return
+    raw = value.strip().lower()
+    state["raw"] = raw
+    if raw in ACP_MODES:
+        state["safe"] = raw
+        state["unsafe"] = False
+        return
+    state["safe"] = ""
+    state["unsafe"] = True
+
+
+def parse_session_config(payload: Any) -> ParsedSessionConfig:
+    """Read ``configOptions``, ``modes``, and ``models.currentModelId`` from one payload.
+
+    A missing mode field leaves ``mode_present`` false. A present mode outside
+    ``ACP_MODES`` (``auto``, ``accept-edits``, blank) sets ``mode_unsafe`` and
+    keeps the raw token in ``raw_mode`` so callers can invalidate a stale safe
+    cache instead of treating the omission as "still default".
+    """
+    if not isinstance(payload, dict):
+        return ParsedSessionConfig()
+    model_id = ""
+    family = ""
+    thought_level = ""
+    mode = ""
+    thought_levels: tuple[str, ...] = ()
+    has_model = False
+    has_thought = False
+    has_mode = False
+    has_thought_levels = False
+    mode_state: dict[str, Any] = {"present": False, "raw": "", "safe": "", "unsafe": False}
+    models = payload.get("models")
+    if isinstance(models, dict):
+        current = models.get("currentModelId")
+        if isinstance(current, str) and current.strip():
+            model_id = current.strip()
+            family, _effort = split_model_effort(model_id)
+            has_model = True
+    modes = payload.get("modes")
+    if isinstance(modes, dict) and "currentModeId" in modes:
+        _note_reported_mode(modes.get("currentModeId"), mode_state)
+    options = payload.get("configOptions")
+    if isinstance(options, list):
+        for entry in options:
+            if not isinstance(entry, dict):
+                continue
+            ident = _option_id(entry)
+            if ident not in {"model", "thought_level", "mode"}:
+                continue
+            current_value = entry.get("currentValue")
+            if ident == "model" and isinstance(current_value, str) and current_value.strip():
+                model_id = current_value.strip()
+                family, _effort = split_model_effort(model_id)
+                has_model = True
+            elif ident == "thought_level":
+                values = _option_values(entry)
+                if values:
+                    thought_levels = _allowed_thought_levels(values)
+                    has_thought_levels = True
+                token = _effort_token(current_value)
+                if token:
+                    thought_level = token
+                    has_thought = True
+            elif ident == "mode" and "currentValue" in entry:
+                _note_reported_mode(current_value, mode_state)
+    if mode_state["present"] and not mode_state["unsafe"] and mode_state["safe"] in ACP_MODES:
+        mode = str(mode_state["safe"])
+        has_mode = True
+    return ParsedSessionConfig(
+        model_id=model_id,
+        family=family,
+        thought_level=thought_level,
+        mode=mode,
+        thought_levels=thought_levels,
+        has_model=has_model,
+        has_thought=has_thought,
+        has_mode=has_mode,
+        has_thought_levels=has_thought_levels,
+        raw_mode=str(mode_state["raw"] or ""),
+        mode_present=bool(mode_state["present"]),
+        mode_unsafe=bool(mode_state["unsafe"]),
+    )

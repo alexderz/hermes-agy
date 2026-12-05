@@ -26,6 +26,11 @@ from tools.approval import (
 )
 
 try:
+    from .turn_accounting import scrub_exact_text
+except ImportError:
+    from turn_accounting import scrub_exact_text
+
+try:
     from .errors import CallerKindRefusedError
 except ImportError:
     from errors import CallerKindRefusedError
@@ -165,15 +170,18 @@ def decide(
     command: str | None = None,
     raw_input: Any = None,
     args: Any = None,
+    content: Any = None,
     cancel: Any = None,
     approval_callback: Any = None,
+    extra_secrets: tuple[str, ...] | list[str] | str = (),
 ) -> dict:
     """Return one ACP permission result. Never selects a standing allow option.
 
     ``reason`` is not sent to the approval gate. Non-shell calls build a
     redacted canonical JSON document from ``raw_input`` or ``args``. An explicit
     ``approval_callback`` is forwarded to both guards; ``None`` keeps the v0.1.2
-    behaviour of letting the propagated CLI callback decide.
+    behaviour of letting the propagated CLI callback decide. Model-supplied
+    titles are never used as the approval reason.
     """
     del reason
     if cancel is not None and callable(getattr(cancel, "is_set", None)) and cancel.is_set():
@@ -202,6 +210,10 @@ def decide(
             json.dumps(raw, sort_keys=True, default=str),
             force=True,
         )
+        canonical = _scrub_approval_text(canonical, extra_secrets)
+        preview = _diff_preview(content, extra_secrets)
+        if preview:
+            canonical = f"{canonical}\n{preview}"
         res = request_tool_approval(
             tool_name,
             canonical,
@@ -210,6 +222,62 @@ def decide(
         )
         approved = isinstance(res, dict) and res.get("approved") is True
     return _select_option(options, approved)
+
+
+def _secret_tuple(extra_secrets: tuple[str, ...] | list[str] | str) -> tuple[str, ...]:
+    if isinstance(extra_secrets, str):
+        return (extra_secrets,) if extra_secrets else ()
+    return tuple(secret for secret in extra_secrets if isinstance(secret, str) and secret)
+
+
+def _scrub_approval_text(text: str, extra_secrets: tuple[str, ...] | list[str] | str = ()) -> str:
+    """Generic redaction then exact replacement. Fail closed to empty."""
+    if not isinstance(text, str) or not text:
+        return ""
+    try:
+        cleaned = redact_sensitive_text(text, force=True)
+    except Exception:
+        return ""
+    if not isinstance(cleaned, str) or not cleaned:
+        return ""
+    try:
+        return scrub_exact_text(cleaned, _secret_tuple(extra_secrets))
+    except Exception:
+        return ""
+
+
+def _scrub_diff_block(block: dict[str, Any], extra_secrets: tuple[str, ...] | list[str] | str) -> dict[str, Any]:
+    """Scrub a diff block in full before ``format_diff_block`` truncates it."""
+    scrubbed = dict(block)
+    for key in ("path", "oldText", "newText"):
+        raw = block.get(key)
+        if isinstance(raw, str):
+            scrubbed[key] = _scrub_approval_text(raw, extra_secrets)
+    return scrubbed
+
+
+def _diff_preview(content: Any, extra_secrets: tuple[str, ...] | list[str] | str = ()) -> str:
+    """Compact scrubbed diff preview for a non-shell approval description."""
+    blocks = content if isinstance(content, list) else [content]
+    parts: list[str] = []
+    try:
+        from .event_projector import format_diff_block
+    except ImportError:
+        from event_projector import format_diff_block
+    for block in blocks:
+        if not isinstance(block, dict) or block.get("type") != "diff":
+            continue
+        rendered = format_diff_block(
+            _scrub_diff_block(block, extra_secrets), max_lines=40, max_chars=2000
+        )
+        rendered = _scrub_approval_text(rendered, extra_secrets)
+        if rendered:
+            parts.append(rendered)
+        if len(parts) >= 2:
+            break
+    if not parts:
+        return ""
+    return _scrub_approval_text("\n".join(parts), extra_secrets)
 
 
 def _is_shell(

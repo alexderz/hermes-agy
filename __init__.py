@@ -37,6 +37,8 @@ try:
         activate_fallback,
         close_session as runtime_close_session,
         compact_session,
+        fork_session,
+        list_commands,
         run_turn,
     )
 except ImportError:
@@ -44,6 +46,8 @@ except ImportError:
         activate_fallback,
         close_session as runtime_close_session,
         compact_session,
+        fork_session,
+        list_commands,
         run_turn,
     )
 
@@ -57,7 +61,7 @@ __all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "compact_session", "registe
 AGY_ACCOUNT_CARD = {
     "name": "Antigravity (ACP)",
     "flow": "external",
-    "cli_command": "agy auth login",
+    "cli_command": "agy acp --login",
 }
 
 _PROFILE: ProviderProfile | None = None
@@ -157,19 +161,25 @@ def register(ctx: Any) -> None:
     register_provider(profile)
     _PROFILE = profile
     try:
-        ctx.register_delegated_runtime(
-            DelegatedRuntimeSpec(
-                api_mode="agy_acp_delegated",
-                run_turn=run_turn,
-                activate_fallback=activate_fallback,
-                owns_authoritative_thread=True,
-                supports_hermes_compaction=False,
-                refuses_checkpoint_required=True,
-                background_review_fallback_mode=None,
-                lease_host_id=None,
-                close_session=runtime_close_session,
-            )
-        )
+        spec_kwargs: dict[str, Any] = {
+            "api_mode": "agy_acp_delegated",
+            "run_turn": run_turn,
+            "activate_fallback": activate_fallback,
+            "owns_authoritative_thread": True,
+            "supports_hermes_compaction": False,
+            "refuses_checkpoint_required": True,
+            "background_review_fallback_mode": None,
+            "lease_host_id": None,
+            "close_session": runtime_close_session,
+        }
+        spec_fields = {item.name for item in fields(DelegatedRuntimeSpec)}
+        if "compact_session" in spec_fields:
+            spec_kwargs["compact_session"] = compact_session
+        if "fork_session" in spec_fields:
+            spec_kwargs["fork_session"] = fork_session
+        if "list_commands" in spec_fields:
+            spec_kwargs["list_commands"] = list_commands
+        ctx.register_delegated_runtime(DelegatedRuntimeSpec(**spec_kwargs))
         ctx.on_unload(_unload)
     except Exception:
         _unregister_provider("hermes-agy", expected=profile)

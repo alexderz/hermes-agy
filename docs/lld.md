@@ -102,7 +102,7 @@ def register(ctx) -> None:
         supports_streaming=True,
         supports_health_check=False,
         supports_model_listing=True,
-        account_card={"name": "Antigravity (ACP)", "flow": "external", "cli_command": "agy auth login"},
+        account_card={"name": "Antigravity (ACP)", "flow": "external", "cli_command": "agy acp --login"},
         account_status=agy_account_status,      # reference only; register does not call it
         picker_catalog=fetch_picker_models,     # reference only; register does not call it
     )
@@ -149,7 +149,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.8"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.9"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -322,7 +322,7 @@ The worker's result is written only when `claim_permission(req_id)` returns true
 
 `list_models` runs `[agy, "models"]` with `env=child_env()`, which builds an allow-listed child environment: unlisted host variables (such as API keys and tokens) are not forwarded, while baseline OS, terminal, keyring/SSH-agent (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`), proxy, CA, XDG, and display vars plus `LC_*`, `AGY_*`, `HERMES_AGY_*` prefixes are permitted so `agy` can authenticate and operate normally, plus explicit opt-ins from `plugins.entries.hermes-agy.config.env_passthrough` / `plugins.hermes-agy.env_passthrough` and comma-separated `HERMES_AGY_ENV_ALLOWLIST`. `HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, and all `HERMES_DELEGATED_MCP_*` variables are unconditionally denied even over opt-in passthrough, scalar `str`/`bytes` `extra_allowlist` raises `TypeError`, and an empty resulting environment fails closed with `ChildEnvEmptyError` (subclass of `RuntimeError`). `os.environ` is not mutated. Real `HOME`. No ACP session. No credential read. Timeout 60s. Stdout is `<modelId>\t<Display Name>`. Suffixes `-xhigh`, `-high`, `-medium`, `-low`. Orchestrator ids may have no suffix.
 
-`agy_account_status()` is subprocess-free and network-free. It calls `shutil.which("agy")` and does not read a token, a keychain, or a home path. When the binary is on `PATH` it returns `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, `token_preview=""`, `expires_at=None`, `has_refresh_token=False`. Otherwise `logged_in=False`, `source=None`, and the error `Install the official agy CLI and sign in with `agy auth login`.`.
+`agy_account_status()` is subprocess-free and network-free. It calls `shutil.which("agy")` and does not read a token, a keychain, or a home path. When the binary is on `PATH` it returns `logged_in=True`, `source="agy_cli"`, `source_label="agy CLI (local)"`, `token_preview=""`, `expires_at=None`, `has_refresh_token=False`. Otherwise `logged_in=False`, `source=None`, and the error `Install the official agy CLI and sign in with `agy acp --login`.`.
 
 `fetch_picker_models(force_refresh=False)` ignores `force_refresh` (`del force_refresh`). It calls `list_models(timeout=15.0)` and returns `[row.model_id for row in rows] or None`. `AgyNotFoundError`, `ChildEnvEmptyError`, `OSError`, and `subprocess.SubprocessError` return `None` so the picker degrades instead of crashing. Hermes owns catalog cache invalidation.
 
@@ -435,11 +435,11 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.8"
+version: "0.2.9"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.8 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.9 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -454,9 +454,9 @@ capabilities:
   - delegated_runtime
 ```
 
-**Fork-only compatibility (`v0.2.8`).** `hermes-agy` `v0.2.8` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
+**Fork-only compatibility (`v0.2.9`).** `hermes-agy` `v0.2.9` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.8`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.8"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.9`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.9"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

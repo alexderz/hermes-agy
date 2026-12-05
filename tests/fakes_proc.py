@@ -364,9 +364,14 @@ class _Server:
             self._flush()
             if self.waiting is not None and message.get("id") in self.waiting["pending"]:
                 self.waiting["pending"].discard(message.get("id"))
+                self._flush()
                 if not self.waiting["pending"]:
-                    self._finish_prompt()
-            return
+                    spec = self.waiting.get("spec") or {}
+                    if isinstance(spec, dict) and spec.get("startup_gate"):
+                        self._finish_startup_gate()
+                    else:
+                        self._finish_prompt()
+                return
         method = message.get("method")
         if not isinstance(method, str):
             return
@@ -400,7 +405,40 @@ class _Server:
         if method == "session/prompt":
             self._begin_prompt(message["id"])
             return
+        if method in {"session/new", "session/resume", "session/load"}:
+            self._raw_updates(self.cfg.get("startup_updates"))
+        if self._open_startup_permission_gate(method, message, params):
+            return
         self._send_result(message["id"], self._success(method, params))
+
+    def _open_startup_permission_gate(self, method: str, message: dict, params: dict) -> bool:
+        """Hold one startup RPC until its permission is cancelled, emitting updates first."""
+        gate = self.cfg.get("startup_permission")
+        if not isinstance(gate, dict):
+            return False
+        methods = gate.get("methods")
+        if not isinstance(methods, list) or method not in methods:
+            return False
+        self._raw_updates(gate.get("updates"))
+        perm = gate.get("permission") if isinstance(gate.get("permission"), dict) else {}
+        perm_id = perm.get("id", gate.get("id", 8801))
+        self._send_permission(perm_id, perm or {"id": perm_id, "toolCall": {"name": "shell"}})
+        self.waiting = {
+            "msg_id": message.get("id"),
+            "spec": {"startup_gate": True, "method": method, "params": params},
+            "pending": {perm_id},
+        }
+        return True
+
+    def _finish_startup_gate(self) -> None:
+        if self.waiting is None:
+            return
+        spec = self.waiting.get("spec") if isinstance(self.waiting.get("spec"), dict) else {}
+        msg_id = self.waiting.get("msg_id")
+        self.waiting = None
+        method = str(spec.get("method") or "")
+        params = spec.get("params") if isinstance(spec.get("params"), dict) else {}
+        self._send_result(msg_id, self._success(method, params))
 
     def _begin_prompt(self, msg_id: Any) -> None:
         spec = self._next_prompt()
@@ -499,17 +537,40 @@ class _Server:
             session_id = self.cfg.get("session_id")
             if not isinstance(session_id, str):
                 session_id = "acp-new"
-            result: dict[str, Any] = {"sessionId": session_id}
-            if isinstance(self.cfg.get("session_models"), dict):
-                result["models"] = self.cfg["session_models"]
-            return result
+            return self._session_payload(session_id)
         if method in {"session/resume", "session/load"}:
             session_id = params.get("sessionId")
-            result = {"sessionId": session_id} if isinstance(session_id, str) else {}
-            if result and isinstance(self.cfg.get("session_models"), dict):
-                result["models"] = self.cfg["session_models"]
-            return result
+            if not isinstance(session_id, str):
+                return {}
+            return self._session_payload(session_id)
+        if method == "session/fork":
+            forked = self.cfg.get("fork_session_id")
+            if not isinstance(forked, str) or not forked:
+                forked = "acp-forked"
+            return {"sessionId": forked}
+        if method == "session/close":
+            return {}
         return {}
+
+    def _session_payload(self, session_id: str) -> dict:
+        result: dict[str, Any] = {"sessionId": session_id}
+        models = self.cfg.get("session_models")
+        if isinstance(models, dict):
+            result["models"] = dict(models)
+        current = self.cfg.get("current_model_id")
+        if isinstance(current, str) and current:
+            models_map = result.get("models")
+            if not isinstance(models_map, dict):
+                models_map = {}
+                result["models"] = models_map
+            models_map.setdefault("currentModelId", current)
+        if isinstance(self.cfg.get("config_options"), list):
+            result["configOptions"] = self.cfg["config_options"]
+        if isinstance(self.cfg.get("modes"), dict):
+            result["modes"] = self.cfg["modes"]
+        if isinstance(self.cfg.get("tier"), dict):
+            result["_meta"] = {"antigravity": {"tier": self.cfg["tier"]}}
+        return result
 
     def _send_permission(self, perm_id: Any, perm: dict) -> None:
         tool = perm.get("toolCall") if isinstance(perm.get("toolCall"), dict) else {}

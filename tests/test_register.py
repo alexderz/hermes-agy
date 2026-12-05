@@ -155,7 +155,7 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert profile.account_card == {
             "name": "Antigravity (ACP)",
             "flow": "external",
-            "cli_command": "agy auth login",
+            "cli_command": "agy acp --login",
         }
         assert profile.account_card == module.AGY_ACCOUNT_CARD
         assert profile.account_card is not module.AGY_ACCOUNT_CARD
@@ -305,7 +305,7 @@ def test_account_status_and_picker_do_not_spawn_from_register(monkeypatch) -> No
         assert profile.account_status() == {
             "logged_in": False,
             "source": None,
-            "error": "Install the official agy CLI and sign in with `agy auth login`.",
+            "error": "Install the official agy CLI and sign in with `agy acp --login`.",
         }
 
         timeouts: list[float] = []

@@ -212,7 +212,7 @@ def agy_account_status() -> dict[str, Any]:
     return {
         "logged_in": False,
         "source": None,
-        "error": "Install the official agy CLI and sign in with `agy auth login`.",
+        "error": "Install the official agy CLI and sign in with `agy acp --login`.",
     }
 
 
