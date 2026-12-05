@@ -208,7 +208,7 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.9"
+_CLIENT_VERSION = "0.2.10"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -1720,12 +1720,31 @@ def _scrub_outbound_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
         return ""
 
 
+def _accepted_stop_reason(stop_reason: Any, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Keep a known stop reason; scrub any other peer-controlled text.
+
+    Unknown values are pattern-redacted and then exact-replaced so a secret
+    smuggled in ``stopReason`` cannot reach the caller-visible result.
+    """
+    if isinstance(stop_reason, str):
+        text = stop_reason
+    elif stop_reason is None:
+        text = ""
+    else:
+        text = str(stop_reason)
+    if text in _KNOWN_STOP_REASONS:
+        return text
+    return _scrub_outbound_text(text, extra_secrets)
+
+
 def _compact_summary(outcome: dict[str, Any], *, agent: Any = None, proc: Proc | None = None) -> dict[str, Any]:
-    stop_reason = outcome.get("stop_reason") or ""
-    if not isinstance(stop_reason, str):
-        stop_reason = str(stop_reason)
+    raw_stop = outcome.get("stop_reason") or ""
+    if not isinstance(raw_stop, str):
+        raw_stop = str(raw_stop)
+    secrets = _attachment_extra_secrets(proc)
+    stop_reason = _accepted_stop_reason(raw_stop, secrets)
     failed = (
-        stop_reason in _UNSUCCESSFUL_COMPACT_REASONS
+        raw_stop in _UNSUCCESSFUL_COMPACT_REASONS
         or bool(outcome.get("interrupted"))
         or bool(outcome.get("error"))
     )
@@ -1734,9 +1753,6 @@ def _compact_summary(outcome: dict[str, Any], *, agent: Any = None, proc: Proc |
     reply = outcome.get("final_response") or outcome.get("reply_text") or ""
     if not isinstance(reply, str):
         reply = ""
-    secrets = _attachment_extra_secrets(proc)
-    if stop_reason not in _KNOWN_STOP_REASONS:
-        stop_reason = _scrub_outbound_text(stop_reason, extra_secrets=secrets)
     if failed:
         headline = "Antigravity compaction did not complete."
         note = f"Compaction stopped: {stop_reason or 'error'}."
@@ -1812,6 +1828,19 @@ def _lookup_compact_binding(
 
 
 def _read_named_binding(session_id: str, *, persistence: Any = None, agent: Any = None) -> dict | None:
+    """Read one session binding, refusing another live agent's session.
+
+    An in-process caller that passes an active ``agent`` with a non-empty
+    ``session_id`` may read only that exact session id. Comparison uses the
+    same untrimmed key as the persistence lookup, so whitespace cannot make
+    distinct keys authorization-equivalent. Cold calls (``agent=None``) and a
+    fork whose ``parent_session_id`` equals ``agent.session_id`` still read.
+    """
+    if agent is not None:
+        agent_sid = getattr(agent, "session_id", None)
+        if isinstance(agent_sid, str) and agent_sid.strip():
+            if session_id != agent_sid:
+                return None
     if agent is not None:
         agent_id = getattr(agent, "session_id", None)
         if not session_id or (isinstance(agent_id, str) and agent_id == session_id):
@@ -2380,11 +2409,14 @@ def _drain_ephemeral_prompt(
     if not isinstance(result, dict):
         result = {}
     stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
+    if not isinstance(stop_reason, str):
+        stop_reason = str(stop_reason)
+    accepted_stop = _accepted_stop_reason(stop_reason, _attachment_secret_tuple(proc))
     usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
     reply = _scrub_outbound_text("".join(reply_parts), _attachment_secret_tuple(proc))
     return {
         "final_response": reply,
-        "stop_reason": stop_reason if isinstance(stop_reason, str) else str(stop_reason),
+        "stop_reason": accepted_stop,
         "usage": usage,
         "context_used": context_used if context_used is not None else proc.last_context_used,
         "context_window": context_window if context_window is not None else proc.last_context_window,
@@ -3454,13 +3486,18 @@ def _drain_leftover_steer_text(agent: Any) -> str | None:
     return None
 
 
-def _scrub_log_text(text: str, extra_secrets: tuple[str, ...]) -> str:
-    if not extra_secrets or not text:
+def _scrub_log_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
+    """Pattern-redact then exact-replace before a debug log line.
+
+    Generic redaction runs even when ``extra_secrets`` is empty, so a pattern
+    credential in a child error string does not reach the log just because the
+    ephemeral proc has no attachment.
+    """
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    if not text:
         return text
-    try:
-        return scrub_exact_text(text, extra_secrets)
-    except Exception:
-        return "<REDACTED>"
+    return _scrub_outbound_text(text, extra_secrets)
 
 
 def _requeue_undelivered_steers(agent: Any, steers: Sequence[str]) -> list[str]:
@@ -3708,6 +3745,7 @@ def _drain_turn(
         stop_reason = result.get("stopReason") or result.get("stop_reason") or ""
         if not isinstance(stop_reason, str):
             stop_reason = str(stop_reason)
+        accepted_stop = _accepted_stop_reason(stop_reason, _attachment_extra_secrets(proc))
         projected = projector.finish(interrupted=(stop_reason == "cancelled"))
         final_usage = usage_acc.build()
         leftover = _drain_leftover_steer_text(agent)
@@ -3717,7 +3755,7 @@ def _drain_turn(
             "final_response": projected.final_response,
             "projected_messages": projected.projected_messages,
             "tool_iterations": projected.tool_iterations,
-            "stop_reason": stop_reason,
+            "stop_reason": accepted_stop,
             "usage": final_usage,
             "context_used": projected.context_used,
             "context_window": projected.context_window,
@@ -4041,6 +4079,7 @@ def _drain_turn(
                         "agent": agent,
                         "cancel_event": state.cancel_event if state is not None else None,
                         "extra_secrets": extra_secrets,
+                        "session_cwd": proc.cwd,
                     },
                     name="agy-acp-permission",
                     daemon=True,
@@ -4234,6 +4273,7 @@ def _handle_permission(
     agent: Any = None,
     cancel_event: threading.Event | None = None,
     extra_secrets: tuple[str, ...] | list[str] = (),
+    session_cwd: str | None = None,
 ) -> None:
     """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
@@ -4254,6 +4294,7 @@ def _handle_permission(
             args=tool.get("args"),
             content=tool.get("content"),
             extra_secrets=extra_secrets,
+            session_cwd=session_cwd,
             **extra,
         )
     except Exception:

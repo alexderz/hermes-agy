@@ -174,14 +174,21 @@ def decide(
     cancel: Any = None,
     approval_callback: Any = None,
     extra_secrets: tuple[str, ...] | list[str] | str = (),
+    session_cwd: str | None = None,
 ) -> dict:
     """Return one ACP permission result. Never selects a standing allow option.
 
     ``reason`` is not sent to the approval gate. Non-shell calls build a
-    redacted canonical JSON document from ``raw_input`` or ``args``. An explicit
-    ``approval_callback`` is forwarded to both guards; ``None`` keeps the v0.1.2
-    behaviour of letting the propagated CLI callback decide. Model-supplied
-    titles are never used as the approval reason.
+    redacted canonical JSON document from ``raw_input`` or ``args``. A diff
+    preview is appended only as untrusted metadata, and only for blocks whose
+    path is exactly a target path named in that document. If no supported
+    target can be extracted, the preview is omitted. Relative and absolute
+    spellings match only when ``session_cwd`` is the tool's clean absolute
+    working directory. Basename matches, ``..`` spellings, and the plugin
+    process cwd never establish identity. An explicit ``approval_callback``
+    is forwarded to both guards; ``None`` keeps the v0.1.2 behaviour of
+    letting the propagated CLI callback decide. Model-supplied titles are
+    never used as the approval reason.
     """
     del reason
     if cancel is not None and callable(getattr(cancel, "is_set", None)) and cancel.is_set():
@@ -211,7 +218,12 @@ def decide(
             force=True,
         )
         canonical = _scrub_approval_text(canonical, extra_secrets)
-        preview = _diff_preview(content, extra_secrets)
+        preview = _diff_preview(
+            content,
+            extra_secrets,
+            target_paths=_approval_target_paths(raw),
+            session_cwd=session_cwd,
+        )
         if preview:
             canonical = f"{canonical}\n{preview}"
         res = request_tool_approval(
@@ -256,8 +268,116 @@ def _scrub_diff_block(block: dict[str, Any], extra_secrets: tuple[str, ...] | li
     return scrubbed
 
 
-def _diff_preview(content: Any, extra_secrets: tuple[str, ...] | list[str] | str = ()) -> str:
-    """Compact scrubbed diff preview for a non-shell approval description."""
+_TARGET_PATH_KEYS = (
+    "path",
+    "file_path",
+    "target_file",
+    "TargetFile",
+    "filename",
+    "file",
+)
+
+
+def _approval_target_paths(raw: Any) -> tuple[str, ...]:
+    """Non-empty string paths named by supported keys, in key order.
+
+    Lists, numbers, nested objects, blank strings, and unrecognized keys are
+    not targets. A caller must omit the diff preview when this is empty.
+    """
+    if not isinstance(raw, dict):
+        return ()
+    found: list[str] = []
+    for key in _TARGET_PATH_KEYS:
+        if key not in raw:
+            continue
+        value = raw.get(key)
+        if not isinstance(value, str):
+            continue
+        if value and value == value.strip():
+            found.append(value)
+    return tuple(found)
+
+
+def _clean_exact_path(raw: str) -> tuple[bool, str] | None:
+    """Return ``(is_absolute, cleaned)`` or ``None`` if the path is unsafe.
+
+    Rejects non-strings, empty text, leading or trailing whitespace, NUL bytes,
+    and any ``..`` segment after splitting on ``/`` and ``\\``. Collapses only
+    ``.`` segments and repeated ``/`` separators, preserving a leading ``/``
+    for absolute paths. Never trims whitespace and never calls ``normpath`` or
+    ``abspath``, so distinct filenames are never conflated, ``..`` is not
+    lexically collapsed, and the plugin process cwd is never consulted.
+    """
+    if not isinstance(raw, str):
+        return None
+    if not raw or raw != raw.strip() or "\x00" in raw:
+        return None
+    if any(part == ".." or part.strip() == ".." for part in raw.replace("\\", "/").split("/")):
+        return None
+    is_abs = raw.startswith("/")
+    kept = [part for part in raw.split("/") if part not in ("", ".")]
+    if is_abs:
+        return (True, "/" + "/".join(kept) if kept else "/")
+    if not kept:
+        return None
+    return (False, "/".join(kept))
+
+
+def _diff_path_matches(
+    diff_path: str,
+    targets: tuple[str, ...],
+    *,
+    session_cwd: str | None = None,
+) -> bool:
+    """True only when a diff path is exactly a named target.
+
+    Basename matches are never accepted. A diff path with ``..`` or any other
+    unsafe spelling does not match. Relative and absolute spellings match
+    only when ``session_cwd`` cleans to an absolute path and joining each
+    relative spelling onto that cwd is string-equal to the other absolute
+    spelling. If that cwd is missing, relative, or invalid, a relative path
+    does not match an absolute path.
+    """
+    diff_clean = _clean_exact_path(diff_path)
+    if diff_clean is None:
+        return False
+    d_abs, d_clean = diff_clean
+    parsed_cwd = _clean_exact_path(session_cwd) if isinstance(session_cwd, str) else None
+    cwd_clean = parsed_cwd[1] if parsed_cwd is not None and parsed_cwd[0] is True else None
+    for target in targets:
+        target_clean = _clean_exact_path(target)
+        if target_clean is None:
+            continue
+        t_abs, t_clean = target_clean
+        if (d_abs, d_clean) == (t_abs, t_clean):
+            return True
+        if cwd_clean is None:
+            continue
+        d_bound = d_clean if d_abs else cwd_clean.rstrip("/") + "/" + d_clean
+        t_bound = t_clean if t_abs else cwd_clean.rstrip("/") + "/" + t_clean
+        if d_bound == t_bound:
+            return True
+    return False
+
+
+def _diff_preview(
+    content: Any,
+    extra_secrets: tuple[str, ...] | list[str] | str = (),
+    target_paths: tuple[str, ...] | list[str] = (),
+    session_cwd: str | None = None,
+) -> str:
+    """Compact scrubbed diff preview for a non-shell approval description.
+
+    Returns ``""`` immediately when no supported target path was extracted.
+    Every rendered block must carry a non-empty string ``path`` that matches
+    one of those targets. The rendered section is labeled untrusted; the
+    canonical redacted rawInput JSON stays the primary approval text.
+    """
+    targets = tuple(
+        path for path in target_paths if isinstance(path, str) and path and path == path.strip()
+    )
+    if not targets:
+        return ""
     blocks = content if isinstance(content, list) else [content]
     parts: list[str] = []
     try:
@@ -266,6 +386,11 @@ def _diff_preview(content: Any, extra_secrets: tuple[str, ...] | list[str] | str
         from event_projector import format_diff_block
     for block in blocks:
         if not isinstance(block, dict) or block.get("type") != "diff":
+            continue
+        raw_path = block.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        if not _diff_path_matches(raw_path, targets, session_cwd=session_cwd):
             continue
         rendered = format_diff_block(
             _scrub_diff_block(block, extra_secrets), max_lines=40, max_chars=2000
@@ -277,7 +402,7 @@ def _diff_preview(content: Any, extra_secrets: tuple[str, ...] | list[str] | str
             break
     if not parts:
         return ""
-    return _scrub_approval_text("\n".join(parts), extra_secrets)
+    return _scrub_approval_text("untrusted diff preview:\n" + "\n".join(parts), extra_secrets)
 
 
 def _is_shell(

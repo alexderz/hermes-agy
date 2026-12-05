@@ -1,10 +1,10 @@
 name: hermes-agy
 manifest_version: 2
-version: "0.2.9"
+version: "0.2.10"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.9 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.10 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.

@@ -94,6 +94,7 @@ try:
         prompt,
         resolve_configured_max_timeout,
         steer as steer_proc,
+        _accepted_stop_reason,
     )
 except ImportError:
     from session_proc import (
@@ -112,6 +113,7 @@ except ImportError:
         prompt,
         resolve_configured_max_timeout,
         steer as steer_proc,
+        _accepted_stop_reason,
     )
 
 try:
@@ -409,9 +411,10 @@ def _success(
         result["session_title"] = session_title
     if pending_steer:
         result["pending_steer"] = pending_steer
-    if isinstance(stop_reason, str) and stop_reason:
-        result["stop_reason"] = stop_reason
-    notice = _STOP_NOTICES.get(stop_reason) if isinstance(stop_reason, str) else None
+    accepted_stop = _accepted_stop_reason(stop_reason, secrets)
+    if accepted_stop:
+        result["stop_reason"] = accepted_stop
+    notice = _STOP_NOTICES.get(accepted_stop) if accepted_stop else None
     if notice:
         result["partial"] = True
         _emit_public_warning(agent, notice)

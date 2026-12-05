@@ -149,7 +149,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.9"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.10"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -334,7 +334,7 @@ Binding `{session_id, cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint
 
 `persist_binding(agent, proc)` writes all six keys and returns true only when a read-back matches the five identity keys. A v0.1.2 row without fingerprints matches when both are `""`. `clear_binding(agent)` writes `None` through the same writers. Neither is called from `ensure`: the runtime writes the binding after `_persist_turn` succeeds, so a turn that fails to commit is never resumed. Any retire path (`cwd`, dirs, prompt, MCP mismatch, stale, dead) clears the binding before the replacement child opens a session.
 
-`Popen(..., env=child_env(), start_new_session=True, bufsize=0)`. `agy acp` and `agy models` share `model_catalog.child_env()`, which applies the strict allow-list + opt-in passthrough + hard denylist (`HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, `HERMES_DELEGATED_MCP_*`) and raises `RuntimeError` if the resulting environment is empty.
+`Popen(..., env=child_env(), start_new_session=True, bufsize=0)`. `agy acp` and `agy models` share `model_catalog.child_env()`, which applies the strict allow-list + opt-in passthrough + hard denylist (`HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, `HERMES_DELEGATED_MCP_*`) and raises `RuntimeError` if the resulting environment is empty. Opt-in spawn flags from plugin config (`disable_telemetry`, `sandbox`, `log_file`) are appended only when valid. **`log_file` warning:** `agy`'s debug log may record prompts and file contents and is not path-confined. `log_file` is operator config only; the plugin does not confine the path and does not redact the file `agy` writes.
 
 `Proc.listener_acquired` copies `attachment["listener_acquired"]`. Close and reap call `release_acquired` once for that flag, then `release_child_registration` when a child was registered. Child registrations are reference-counted per `agent` identity under a process-shared coordinator module (`_hermes_agy_child_registrations` in `sys.modules`) whose lock serializes `register_child` and `unregister_child` across overlapping replacements and `PluginManager` package reloads, so reaping an older child never revokes a newer replacement's MCP bootstrap before the last child for that agent is reaped. `SIGTERM`, wait 3s, `SIGKILL` the process group. The binding stays. The map entry goes.
 
@@ -435,11 +435,11 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.9"
+version: "0.2.10"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.9 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.10 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -454,9 +454,9 @@ capabilities:
   - delegated_runtime
 ```
 
-**Fork-only compatibility (`v0.2.9`).** `hermes-agy` `v0.2.9` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
+**Fork-only compatibility (`v0.2.10`).** `hermes-agy` `v0.2.10` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.9`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.9"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.10`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.10"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 
@@ -494,7 +494,7 @@ Twelve symbols, six groups:
 
 ### Credentials, secrets, and process env
 
-Never open Antigravity token files or keychains. Both `agy acp` and `agy models` use `model_catalog.child_env()`, which builds an allow-listed environment: unlisted host variables (such as API keys and tokens) are not forwarded, while baseline OS/terminal/keyring/SSH-agent (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`)/proxy/CA/XDG/display vars and `LC_*`/`AGY_*`/`HERMES_AGY_*` prefixes are permitted so `agy` can authenticate and operate normally, plus explicit operator opt-in via `env_passthrough` or `HERMES_AGY_ENV_ALLOWLIST`. `HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, and all `HERMES_DELEGATED_MCP_*` variables are unconditionally blocked and never forwarded. An empty resulting environment fails closed with `ChildEnvEmptyError`. The parent environment is unchanged. Bridge variables exist only in full-mode `mcpServers[0].env`. Degraded mode sends neither.
+Never open Antigravity token files or keychains. Both `agy acp` and `agy models` use `model_catalog.child_env()`, which builds an allow-listed environment: unlisted host variables (such as API keys and tokens) are not forwarded, while baseline OS/terminal/keyring/SSH-agent (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`)/proxy/CA/XDG/display vars and `LC_*`/`AGY_*`/`HERMES_AGY_*` prefixes are permitted so `agy` can authenticate and operate normally, plus explicit operator opt-in via `env_passthrough` or `HERMES_AGY_ENV_ALLOWLIST`. `HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, and all `HERMES_DELEGATED_MCP_*` variables are unconditionally blocked and never forwarded. An empty resulting environment fails closed with `ChildEnvEmptyError`. The parent environment is unchanged. Bridge variables exist only in full-mode `mcpServers[0].env`. Degraded mode sends neither. **`log_file` warning:** when the operator sets `log_file`, `agy`'s debug log may record prompts and file contents and is not path-confined. That setting is operator config only.
 
 ### Section 6
 

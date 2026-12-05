@@ -1641,7 +1641,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.9"
+    assert session_proc._CLIENT_VERSION == "0.2.10"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
