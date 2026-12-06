@@ -52,9 +52,9 @@ except ImportError:
     )
 
 try:
-    from .session_proc import close_all
+    from .session_proc import clear_viewer_prompts, close_all, note_viewer_prompt_opened, note_viewer_prompt_settled
 except ImportError:
-    from session_proc import close_all
+    from session_proc import clear_viewer_prompts, close_all, note_viewer_prompt_opened, note_viewer_prompt_settled
 
 __all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "compact_session", "register"]
 
@@ -111,6 +111,34 @@ def _unregister_provider(name: str, *, expected: Any = None) -> None:
         unregister_provider(name, expected=expected)
 
 
+def _on_viewer_prompt_opened(**kwargs: Any) -> None:
+    """Pause this session's prompt idle timeout while a person-answered prompt is open."""
+    session_id = kwargs.get("session_id")
+    prompt_id = kwargs.get("prompt_id")
+    kind = kwargs.get("kind")
+    if not isinstance(session_id, str) or not isinstance(prompt_id, str):
+        return
+    note_viewer_prompt_opened(session_id, prompt_id, kind if isinstance(kind, str) else None)
+
+
+def _on_viewer_prompt_settled(**kwargs: Any) -> None:
+    """Release the idle pause for one settled viewer prompt."""
+    session_id = kwargs.get("session_id")
+    prompt_id = kwargs.get("prompt_id")
+    if not isinstance(session_id, str) or not isinstance(prompt_id, str):
+        return
+    note_viewer_prompt_settled(session_id, prompt_id)
+
+
+def _register_viewer_prompt_hooks(ctx: Any) -> None:
+    """Register viewer-prompt observers when the host context can host hooks."""
+    register_hook = getattr(ctx, "register_hook", None)
+    if not callable(register_hook):
+        return
+    register_hook("on_session_prompt", _on_viewer_prompt_opened)
+    register_hook("on_session_prompt_settled", _on_viewer_prompt_settled)
+
+
 def register(ctx: Any) -> None:
     """Publish the provider and delegated runtime when the capability is granted.
 
@@ -120,7 +148,14 @@ def register(ctx: Any) -> None:
     is stored and not called. Unload reaps children and unregisters this profile.
     """
     global _PROFILE
-    if not ctx.has_capability("delegated_runtime"):
+    granted = ctx.has_capability("delegated_runtime")
+    # A capability probe exposes register_hook but a no-op has_capability that
+    # returns None. Record the observer hooks there so validation sees them,
+    # without publishing a provider. An explicit False still skips hooks.
+    if granted is None:
+        _register_viewer_prompt_hooks(ctx)
+        return
+    if not granted:
         return
     if not callable(unregister_provider):
         raise RuntimeError(
@@ -181,6 +216,7 @@ def register(ctx: Any) -> None:
             spec_kwargs["list_commands"] = list_commands
         ctx.register_delegated_runtime(DelegatedRuntimeSpec(**spec_kwargs))
         ctx.on_unload(_unload)
+        _register_viewer_prompt_hooks(ctx)
     except Exception:
         _unregister_provider("hermes-agy", expected=profile)
         _PROFILE = None
@@ -190,6 +226,7 @@ def register(ctx: Any) -> None:
 
 def _unload() -> None:
     global _PROFILE
+    clear_viewer_prompts()
     close_all(defer_active=True)
     set_surface_fn(None)
     profile = _PROFILE

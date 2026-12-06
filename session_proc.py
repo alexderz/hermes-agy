@@ -208,7 +208,7 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.10"
+_CLIENT_VERSION = "0.2.11"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -220,6 +220,22 @@ _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 _RESUME_FALLBACK_NOTICE = "Antigravity session could not be resumed; starting a new one."
 
 _GUARD = threading.Lock()
+# Open viewer prompts (approval, clarify, secret, vault) keyed by Hermes session
+# id. ``_GUARD`` is a leaf lock: these helpers never take ``state.lock`` or do I/O.
+# Tracked ids are capped per session; further ids stay open via an overflow count
+# so settling a tracked id cannot pretend an unanswered prompt settled. Session
+# entries are capped too, but an open prompt, an in-flight ``_drain_turn``, or a
+# live ``_PROCS`` child is never evicted and may exceed the cap. Only settled
+# inactive epochs are evicted down to the cap. ``_VIEWER_PROMPT_EPOCH`` increments
+# when that accounting changes, so a prompt that opens and settles between polls
+# still refreshes idle. Dropping the last live child evicts those epochs too.
+_MAX_VIEWER_PROMPTS = 32
+_MAX_VIEWER_SESSIONS = 128
+_VIEWER_PROMPTS: dict[str, dict[str, str | None]] = {}
+_VIEWER_PROMPT_OVERFLOW: dict[str, int] = {}
+_VIEWER_PROMPT_EPOCH: dict[str, int] = {}
+_ACTIVE_DRAIN_SESSIONS: dict[str, int] = {}
+_ACTIVE_DRAIN_GEN: int = 0
 _PROCS: dict[tuple[str, str], "Proc"] = {}
 _DETACHED_PROCS: set["Proc"] = set()
 _DETACHED_BY_KEY: dict[tuple[str, str], set["Proc"]] = {}
@@ -536,8 +552,7 @@ def _exit_turn_frame(agent: Any, frames: list[_TurnFrame], frame: _TurnFrame) ->
                 and not p.starting
                 and not p.reaped
             ):
-                if _PROCS.get(key) is p:
-                    _PROCS.pop(key, None)
+                _pop_proc_locked(key, p)
                 _discard_detached_by_key_locked(key, p)
                 _DETACHED_PROCS.add(p)
                 p.reaped = True
@@ -551,7 +566,7 @@ def _exit_turn_frame(agent: Any, frames: list[_TurnFrame], frame: _TurnFrame) ->
                 and not cur.starting
                 and not cur.reaped
             ):
-                _PROCS.pop(key, None)
+                _pop_proc_locked(key)
                 _discard_detached_by_key_locked(key, cur)
                 _DETACHED_PROCS.add(cur)
                 cur.reaped = True
@@ -712,8 +727,7 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                             and not current.starting
                             and not current.reaped
                         ):
-                            if _PROCS.get(key) is current:
-                                _PROCS.pop(key, None)
+                            _pop_proc_locked(key, current)
                             _discard_detached_by_key_locked(key, current)
                             _DETACHED_PROCS.add(current)
                             current.reaped = True
@@ -738,10 +752,8 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                 elif pinned_frame is not None:
                     _unpin_proc_from_frame_locked(pinned_frame, current)
                     pinned_frame = None
-            existing = _PROCS.get(key)
-            if existing is not None:
-                _PROCS.pop(key, None)
-                popped = existing
+            popped = _pop_proc_locked(key)
+            if popped is not None:
                 if popped.active_turns > 0 or popped.starting:
                     popped.retire_on_idle = True
                     _DETACHED_PROCS.add(popped)
@@ -2522,6 +2534,252 @@ def _positive_int(value: Any) -> int | None:
     return value if value > 0 else None
 
 
+def _viewer_session_key(session_id: Any) -> str:
+    if isinstance(session_id, str):
+        return session_id.strip()
+    return ""
+
+
+def _bump_viewer_epoch_locked(sid: str) -> None:
+    # Pop then insert so iteration order is recency. Eviction drops the oldest
+    # inactive epoch-only sessions from the front.
+    current = _VIEWER_PROMPT_EPOCH.pop(sid, 0)
+    _VIEWER_PROMPT_EPOCH[sid] = current + 1
+    _evict_inactive_viewer_epochs_locked()
+
+
+def _viewer_session_open_locked(sid: str) -> bool:
+    if _VIEWER_PROMPTS.get(sid):
+        return True
+    return _VIEWER_PROMPT_OVERFLOW.get(sid, 0) > 0
+
+
+def _forget_viewer_session_locked(sid: str) -> None:
+    _VIEWER_PROMPTS.pop(sid, None)
+    _VIEWER_PROMPT_OVERFLOW.pop(sid, None)
+    _VIEWER_PROMPT_EPOCH.pop(sid, None)
+
+
+def _release_empty_viewer_session_locked(sid: str) -> None:
+    """Drop a session's prompt bucket only after every id has settled.
+
+    The epoch stays so an in-flight drain can still see a between-poll settle.
+    ``_evict_inactive_viewer_epochs_locked`` bounds those leftover entries.
+    """
+    overflow = _VIEWER_PROMPT_OVERFLOW.get(sid, 0)
+    if overflow > 0:
+        if sid not in _VIEWER_PROMPTS:
+            _VIEWER_PROMPTS[sid] = {}
+        return
+    bucket = _VIEWER_PROMPTS.get(sid)
+    if bucket:
+        return
+    _VIEWER_PROMPTS.pop(sid, None)
+
+
+def _protected_viewer_sids_locked() -> set[str]:
+    protected = {sid for sid, count in _ACTIVE_DRAIN_SESSIONS.items() if count > 0 and sid}
+    for key, proc in _PROCS.items():
+        sid = key[1] if len(key) > 1 else ""
+        if isinstance(sid, str) and sid:
+            protected.add(sid)
+        proc_sid = getattr(proc, "hermes_session_id", None)
+        if isinstance(proc_sid, str) and proc_sid.strip():
+            protected.add(proc_sid.strip())
+    return protected
+
+
+def _evict_inactive_viewer_sessions_locked() -> None:
+    """Drop oldest settled inactive sessions once a map exceeds the cap.
+
+    Must be called with ``_GUARD`` held. An open tracked or overflow prompt, an
+    in-flight drain, or a live child is never evicted and may exceed
+    ``_MAX_VIEWER_SESSIONS``. Only settled inactive epochs — not draining, not
+    in ``_PROCS``, and with zero open tracked or overflow prompts — are eligible.
+    """
+    _evict_inactive_viewer_epochs_locked()
+    if len(_VIEWER_PROMPTS) < _MAX_VIEWER_SESSIONS:
+        return
+    retained = _epoch_retained_sids_locked()
+    while len(_VIEWER_PROMPTS) >= _MAX_VIEWER_SESSIONS:
+        victim = next((sid for sid in _VIEWER_PROMPTS if sid not in retained), None)
+        if victim is None:
+            return
+        _forget_viewer_session_locked(victim)
+
+
+def _epoch_retained_sids_locked() -> set[str]:
+    """Sessions whose epoch must survive cap eviction.
+
+    Must be called with ``_GUARD`` held. Keeps in-flight drains, live children,
+    and sessions that still have an open prompt.
+    """
+    retained = _protected_viewer_sids_locked()
+    for sid, bucket in _VIEWER_PROMPTS.items():
+        if bucket:
+            retained.add(sid)
+    for sid, count in _VIEWER_PROMPT_OVERFLOW.items():
+        if count > 0 and sid:
+            retained.add(sid)
+    return retained
+
+
+def _evict_inactive_viewer_epochs_locked() -> None:
+    """Drop oldest inactive epoch-only sessions once the map exceeds the cap.
+
+    Must be called with ``_GUARD`` held. Never evicts a session in
+    ``_ACTIVE_DRAIN_SESSIONS``, a live ``_PROCS`` child, or a session that still
+    has an open prompt. If every epoch is retained, the map may exceed
+    ``_MAX_VIEWER_SESSIONS``.
+    """
+    if len(_VIEWER_PROMPT_EPOCH) <= _MAX_VIEWER_SESSIONS:
+        return
+    retained = _epoch_retained_sids_locked()
+    while len(_VIEWER_PROMPT_EPOCH) > _MAX_VIEWER_SESSIONS:
+        victim = next(
+            (sid for sid in _VIEWER_PROMPT_EPOCH if sid not in retained),
+            None,
+        )
+        if victim is None:
+            return
+        _VIEWER_PROMPT_EPOCH.pop(victim, None)
+
+
+def _pop_proc_locked(key: tuple[str, str], expected: Proc | None = None) -> Proc | None:
+    """Pop one ``_PROCS`` entry and evict epochs that lost their last child.
+
+    Must be called with ``_GUARD`` held. This only mutates in-memory maps:
+    ``_GUARD`` stays a leaf lock. When ``expected`` is set, a different mapped
+    child is left in place and no eviction runs.
+    """
+    current = _PROCS.get(key)
+    if current is None:
+        return None
+    if expected is not None and current is not expected:
+        return None
+    _PROCS.pop(key, None)
+    _evict_inactive_viewer_epochs_locked()
+    return current
+
+
+def _enter_active_drain(session_id: str) -> int:
+    """Reference-count one in-flight ``_drain_turn`` for ``session_id``.
+
+    Returns the generation ``_leave_active_drain`` must present. ``close_all``
+    bumps that generation so a late leave cannot clear a newer drain.
+    """
+    if not session_id:
+        return -1
+    with _GUARD:
+        _ACTIVE_DRAIN_SESSIONS[session_id] = _ACTIVE_DRAIN_SESSIONS.get(session_id, 0) + 1
+        return _ACTIVE_DRAIN_GEN
+
+
+def _leave_active_drain(session_id: str, generation: int) -> None:
+    if not session_id or generation < 0:
+        return
+    with _GUARD:
+        if generation != _ACTIVE_DRAIN_GEN:
+            return
+        count = _ACTIVE_DRAIN_SESSIONS.get(session_id, 0) - 1
+        if count <= 0:
+            _ACTIVE_DRAIN_SESSIONS.pop(session_id, None)
+            _evict_inactive_viewer_epochs_locked()
+        else:
+            _ACTIVE_DRAIN_SESSIONS[session_id] = count
+
+
+def _reset_active_drains() -> None:
+    global _ACTIVE_DRAIN_GEN
+    with _GUARD:
+        _ACTIVE_DRAIN_GEN += 1
+        _ACTIVE_DRAIN_SESSIONS.clear()
+
+
+def viewer_prompt_state(session_id: str) -> tuple[bool, int]:
+    """Return ``(is_open, epoch)`` for one Hermes session, under ``_GUARD``."""
+    sid = _viewer_session_key(session_id)
+    if not sid:
+        return False, 0
+    with _GUARD:
+        return _viewer_session_open_locked(sid), _VIEWER_PROMPT_EPOCH.get(sid, 0)
+
+
+def note_viewer_prompt_opened(session_id: str, prompt_id: str, kind: str | None = None) -> None:
+    """Record one open viewer prompt so its session's idle timeout can pause.
+
+    Unknown or blank ids are ignored. Re-opening a tracked id is idempotent.
+    Past the per-session id cap, further distinct ids increment an overflow
+    count and stay open until each one settles or the session is cleared.
+    New sessions evict only settled inactive epochs. An open prompt, an
+    in-flight drain, or a live child is kept and may exceed the session cap.
+    """
+    sid = _viewer_session_key(session_id)
+    if not sid or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    stored_kind = kind if isinstance(kind, str) else None
+    with _GUARD:
+        if sid not in _VIEWER_PROMPTS:
+            _evict_inactive_viewer_sessions_locked()
+        bucket = _VIEWER_PROMPTS.setdefault(sid, {})
+        if prompt_id in bucket:
+            bucket[prompt_id] = stored_kind
+            return
+        if len(bucket) >= _MAX_VIEWER_PROMPTS:
+            _VIEWER_PROMPT_OVERFLOW[sid] = _VIEWER_PROMPT_OVERFLOW.get(sid, 0) + 1
+            _bump_viewer_epoch_locked(sid)
+            return
+        bucket[prompt_id] = stored_kind
+        _bump_viewer_epoch_locked(sid)
+
+
+def note_viewer_prompt_settled(session_id: str, prompt_id: str) -> None:
+    """Drop one open viewer prompt.
+
+    An unknown id decrements that session's overflow count when one is
+    outstanding. Settling an unknown id with no overflow is a no-op.
+    """
+    sid = _viewer_session_key(session_id)
+    if not sid or not isinstance(prompt_id, str) or not prompt_id:
+        return
+    with _GUARD:
+        bucket = _VIEWER_PROMPTS.get(sid)
+        if bucket is not None and prompt_id in bucket:
+            bucket.pop(prompt_id, None)
+            _bump_viewer_epoch_locked(sid)
+            _release_empty_viewer_session_locked(sid)
+            return
+        overflow = _VIEWER_PROMPT_OVERFLOW.get(sid, 0)
+        if overflow <= 0:
+            return
+        overflow -= 1
+        if overflow > 0:
+            _VIEWER_PROMPT_OVERFLOW[sid] = overflow
+        else:
+            _VIEWER_PROMPT_OVERFLOW.pop(sid, None)
+        _bump_viewer_epoch_locked(sid)
+        _release_empty_viewer_session_locked(sid)
+
+
+def has_open_viewer_prompt(session_id: str) -> bool:
+    """True when this Hermes session still has an unanswered viewer prompt."""
+    open_now, _epoch = viewer_prompt_state(session_id)
+    return open_now
+
+
+def clear_viewer_prompts(session_id: str | None = None) -> None:
+    """Drop tracked viewer prompts for one session, or every session."""
+    with _GUARD:
+        if session_id is None:
+            _VIEWER_PROMPTS.clear()
+            _VIEWER_PROMPT_OVERFLOW.clear()
+            _VIEWER_PROMPT_EPOCH.clear()
+            return
+        sid = _viewer_session_key(session_id)
+        if sid:
+            _forget_viewer_session_locked(sid)
+
+
 def close_all(*, defer_active: bool = False) -> None:
     """Reap mapped children. Safe to call more than once, including at exit.
 
@@ -2532,7 +2790,11 @@ def close_all(*, defer_active: bool = False) -> None:
     progress are marked to retire on idle and stay reachable for cancellation.
     When false (default, used at process exit), every mapped and detached child
     is force-reaped synchronously and any already-running reaps are awaited.
+    Tracked viewer prompts are cleared on every call so an unload or process
+    exit cannot leave an idle pause behind.
     """
+    clear_viewer_prompts()
+    _reset_active_drains()
     global _UNLOAD_EPOCH
     if defer_active:
         idle_to_reap: list[tuple[tuple[str, str], Proc]] = []
@@ -2542,7 +2804,7 @@ def close_all(*, defer_active: bool = False) -> None:
                 if _ACTIVE_KEYS.get(key, 0) > 0 or proc.active_turns > 0 or proc.starting:
                     proc.retire_on_idle = True
                 else:
-                    _PROCS.pop(key, None)
+                    _pop_proc_locked(key)
                     _discard_detached_by_key_locked(key, proc)
                     proc.retire_on_idle = True
                     if not proc.reaped:
@@ -2566,7 +2828,7 @@ def close_all(*, defer_active: bool = False) -> None:
     seen_reap: set[int] = set()
     with _GUARD:
         for key, proc in list(_PROCS.items()):
-            _PROCS.pop(key, None)
+            _pop_proc_locked(key)
             _discard_detached_by_key_locked(key, proc)
             if proc.reaped:
                 if not proc.reap_done.is_set() and all(
@@ -2725,8 +2987,8 @@ def _start(
         should_reap = False
         if proc is not None:
             with _GUARD:
-                if published and _PROCS.get(key) is proc:
-                    _PROCS.pop(key, None)
+                if published:
+                    _pop_proc_locked(key, proc)
                 _discard_detached_by_key_locked(key, proc)
                 if not proc.reaped:
                     proc.reaped = True
@@ -3963,18 +4225,85 @@ def _drain_turn(
             undelivered_steers.append((_alloc_steer_seq(), cleaned))
 
     def _expired() -> None:
+        # A prompt may have opened, or opened and settled, since the caller
+        # sampled the deadline. Refresh once before raising. Never extend past
+        # ``hard_deadline``. Returning lets the caller resample remaining time.
+        # A hard-ceiling hit must raise instead: if the refreshed idle deadline
+        # is clamped to that ceiling, returning would spin on ``continue``.
+        _sync_viewer_idle()
+        now = time.monotonic()
+        hit_hard = now >= hard_deadline
+        if not hit_hard and idle_deadline > now:
+            return
         if _alive(proc):
             _abandon_live_prompt(proc)
             raise AgyPromptTimeoutError(
                 idle_timeout=idle,
                 hard_timeout=hard,
-                hit_hard=(time.monotonic() >= hard_deadline),
+                hit_hard=hit_hard,
             )
         try:
             client.fail_unclaimed("cancelled")
         except Exception:
             logger.debug("fail_unclaimed after prompt exit failed", exc_info=True)
         _raise_dead(proc)
+
+    session_id = _hermes_session_id(agent)
+    if not session_id:
+        proc_sid = getattr(proc, "hermes_session_id", None)
+        if isinstance(proc_sid, str):
+            session_id = proc_sid.strip()
+    drain_gen = -1
+
+    def _viewer_cancel_requested() -> bool:
+        if state is None:
+            return False
+        if state.cancel_event.is_set():
+            return True
+        with state.lock:
+            return bool(state.cancelled)
+
+    def _sync_viewer_idle() -> bool:
+        """Refresh idle while this session's viewer prompt is open.
+
+        Also refreshes once when a prompt opened and settled between polls
+        (the epoch moved while the prompt is already closed). The refresh
+        never passes ``hard_deadline``. Cancel does not extend idle.
+        Returns whether a viewer prompt is currently open.
+        """
+        nonlocal idle_deadline, last_viewer_epoch
+        if not session_id:
+            return False
+        viewer_open, cur_epoch = viewer_prompt_state(session_id)
+        if _viewer_cancel_requested():
+            last_viewer_epoch = cur_epoch
+            return viewer_open
+        if viewer_open or cur_epoch != last_viewer_epoch:
+            last_viewer_epoch = cur_epoch
+            idle_deadline = min(time.monotonic() + idle, hard_deadline)
+        return viewer_open
+
+    def _finish_viewer_cancel() -> dict[str, Any]:
+        """End the turn before the terminal ``session/prompt`` response arrives.
+
+        The child is still running that prompt. Mark it stale and reap it
+        before returning so ``ensure()`` cannot reuse it. Late
+        ``session/update`` notifications are not correlated with the prompt id,
+        and ``session/cancel`` may still be queued on the writer; retiring the
+        child keeps both off the next turn. Reap also fails unclaimed
+        permissions.
+        """
+        _raise_if_uncertain()
+        proc.stale = True
+        if state is not None:
+            with state.lock:
+                state.closing = True
+        _await_active_writers(_compute_settle_deadline(idle_deadline))
+        try:
+            _reap_if_same(agent, proc)
+        except Exception:
+            logger.debug("reap after viewer cancel failed", exc_info=True)
+        return _finish_turn({"stopReason": "cancelled"})
 
     # Steer delivery semantics:
     # - Locally undelivered steers (refused before write / drained at exit) and
@@ -3988,22 +4317,43 @@ def _drain_turn(
     #   (``AcpWriteUncertainError``), ambiguous transport EOF, or prompt timeout
     #   after a steer write are intentionally NOT auto-replayed.
     try:
+        drain_gen = _enter_active_drain(session_id)
+        _, last_viewer_epoch = viewer_prompt_state(session_id)
         while True:
+            viewer_open = _sync_viewer_idle()
+            if viewer_open and _viewer_cancel_requested():
+                return _finish_viewer_cancel()
             remaining = idle_deadline - time.monotonic()
             if remaining <= 0:
+                # A refresh inside _expired() leaves this remaining stale.
+                # Resample before the steer poll or Queue.get.
                 _expired()
+                continue
             _poll_agent_steer(remaining)
+            viewer_open = _sync_viewer_idle()
+            if viewer_open and _viewer_cancel_requested():
+                return _finish_viewer_cancel()
             remaining = idle_deadline - time.monotonic()
             if remaining <= 0:
                 _expired()
+                continue
             drain_fn = getattr(agent, "_drain_pending_steer", None)
             max_wait = _STEER_POLL_WAIT if callable(drain_fn) else _MAX_QUEUE_WAIT
+            # Short waits so an open or settle is noticed without blocking the
+            # queue read. A prompt that opens and settles inside one wait is
+            # still noticed via the viewer epoch before idle expiry. Production
+            # turns already poll this fast when steering.
+            if viewer_open or session_id:
+                max_wait = min(max_wait, _STEER_POLL_WAIT)
             wait = min(remaining, max_wait)
             try:
                 event = turn_queue.get(timeout=wait)
             except queue.Empty:
+                if _sync_viewer_idle() and _viewer_cancel_requested():
+                    return _finish_viewer_cancel()
                 if idle_deadline - time.monotonic() <= 0:
                     _expired()
+                    continue
                 continue
             kind = event[0] if event else ""
             if kind in {"permission", "update", "steer", "steer_boundary"}:
@@ -4225,6 +4575,7 @@ def _drain_turn(
         _attach_partial_messages(exc, projector, extra_secrets)
         raise
     finally:
+        _leave_active_drain(session_id, drain_gen)
         proc.plan_revision = projector.plan_revision
 
 
@@ -4742,8 +5093,7 @@ def _reap_if_same(agent: Any, proc: Proc) -> None:
     key = _map_key(agent)
     claimed_here = False
     with _GUARD:
-        if _PROCS.get(key) is proc:
-            _PROCS.pop(key, None)
+        _pop_proc_locked(key, proc)
         _discard_detached_by_key_locked(key, proc)
         if not proc.reaped:
             proc.reaped = True
@@ -4757,7 +5107,7 @@ def _reap_if_same(agent: Any, proc: Proc) -> None:
 
 def _pop_for_reap(key: tuple[str, str]) -> Proc | None:
     with _GUARD:
-        proc = _PROCS.pop(key, None)
+        proc = _pop_proc_locked(key)
         if proc is None or proc.reaped:
             return None
         _discard_detached_by_key_locked(key, proc)
@@ -4895,7 +5245,7 @@ def _procs_get(key: tuple[str, str]) -> Proc | None:
 
 def _procs_pop(key: tuple[str, str]) -> Proc | None:
     with _GUARD:
-        return _PROCS.pop(key, None)
+        return _pop_proc_locked(key)
 
 
 def _procs_put(key: tuple[str, str], proc: Proc, *, start_epoch: int | None = None) -> None:
@@ -4907,8 +5257,7 @@ def _procs_put(key: tuple[str, str], proc: Proc, *, start_epoch: int | None = No
 
 def _procs_discard(key: tuple[str, str], proc: Proc) -> None:
     with _GUARD:
-        if _PROCS.get(key) is proc:
-            _PROCS.pop(key, None)
+        _pop_proc_locked(key, proc)
 
 
 def _procs_keys() -> list[tuple[str, str]]:

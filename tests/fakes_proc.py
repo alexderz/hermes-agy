@@ -320,6 +320,10 @@ class _Server:
         self.prompt_index = 0
         self.waiting: dict | None = None
         self.hung: dict | None = None
+        # Opt-in: hold the terminal prompt result until a later session/prompt
+        # so a reused child can emit a late update into the next turn.
+        self._held_prompt: dict | None = None
+        self._held_cancelled = False
         self._out = sys.stdout.buffer
 
     def run(self) -> None:
@@ -379,6 +383,11 @@ class _Server:
         if "id" not in message or message.get("id") is None:
             self.state["notifications"].append({"method": method, "params": params})
             self._flush()
+            if method == "session/cancel" and self._held_prompt is not None:
+                self._held_cancelled = True
+                self.state["held_cancelled"] = True
+                self._flush()
+                return
             if method == "session/cancel" and self.hung is not None and self.hung.get("method") != "session/prompt":
                 hung = self.hung
                 self.hung = None
@@ -441,7 +450,15 @@ class _Server:
         self._send_result(msg_id, self._success(method, params))
 
     def _begin_prompt(self, msg_id: Any) -> None:
+        self._emit_held_reuse_update()
         spec = self._next_prompt()
+        late = spec.get("late_update_on_reuse")
+        if isinstance(late, str) and late:
+            self._held_prompt = {"msg_id": msg_id, "spec": spec}
+            self._held_cancelled = False
+            self.state["held_prompt"] = True
+            self._flush()
+            return
         cold = spec.get("cold_stderr")
         if isinstance(cold, str) and cold:
             sys.stderr.write(cold)
@@ -484,6 +501,26 @@ class _Server:
             self._send_error(msg_id, error_after)
             return
         self._send_result(msg_id, _prompt_result(spec))
+
+    def _emit_held_reuse_update(self) -> None:
+        """If a cancelled prompt was held, leak its update into the next prompt.
+
+        Only a reused child sees the next ``session/prompt``. A reaped child
+        never reaches this, so the replacement turn stays clean.
+        """
+        held = self._held_prompt
+        if not isinstance(held, dict) or not self._held_cancelled:
+            return
+        raw_spec = held.get("spec")
+        spec = raw_spec if isinstance(raw_spec, dict) else {}
+        late = spec.get("late_update_on_reuse")
+        if isinstance(late, str) and late:
+            self._update(late)
+        self._send_result(held.get("msg_id"), {"stopReason": "cancelled"})
+        self._held_prompt = None
+        self._held_cancelled = False
+        self.state["held_prompt"] = False
+        self._flush()
 
     def _finish_prompt(self) -> None:
         if self.waiting is None:

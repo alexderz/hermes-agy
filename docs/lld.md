@@ -149,7 +149,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.10"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.11"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -167,7 +167,7 @@ Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCap
 
 `session/request_permission` params: `sessionId`, `toolCall` (`name`, `kind`, `title`, `args`, `rawInput`, `status`, `toolCallId`), `options` of `{optionId, name, kind}`. Trial options: `allow`/`allow_once` and `deny`/`reject_once`. Native shell is `run_command`, `kind: "execute"`, with `CommandLine`. MCP tools are `kind: "other"` and names `mcp_hermes-tools_*`. `agy` may add `toolSummary`. The Hermes MCP server tolerates it. This plugin does not use `title` or `toolSummary` as the approval reason.
 
-Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s. Prompt idle defaults to 300s (`PROMPT_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_timeout`) and resets on each `session/update` or permission request. The hard ceiling defaults to 1800s (`PROMPT_MAX_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_max_timeout`). Both config overrides require a positive finite number, fall back to the defaults when absent, invalid, or overflowing `float()`, and clamp to a safe 86400s ceiling; effective hard timeout ordering is `hard = max(idle, configured_max)` (including when configured `prompt_timeout < 10s`), while direct short-timeout test callers without an explicit `max_timeout` keep `max(idle * 4.0, idle)` and `_drain_turn` chunks `turn_queue.get()` waits so large finite floats cannot overflow `time_t`. Reader is unbuffered.
+Timeouts: initialize 45s, session/new 45s, resume and load 40s, set_model and set_config_option 30s. Prompt idle defaults to 300s (`PROMPT_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_timeout`) and resets on each `session/update` or permission request. An open viewer prompt for this Hermes session (`on_session_prompt` until every matching `on_session_prompt_settled`) keeps refreshing that idle deadline, and the turn queue is polled so the open and the settle are noticed promptly. Settling the last open prompt grants one fresh idle window, including when that prompt opens and settles between polls. The prompt map stays bounded without dropping an in-flight drain, a live child, or an unanswered id past the per-session cap. The refresh never passes the hard ceiling. `session/cancel` still ends the turn without waiting for the prompt. The hard ceiling defaults to 1800s (`PROMPT_MAX_TIMEOUT`, configurable via `plugins.entries.hermes-agy.config.prompt_max_timeout`). Both config overrides require a positive finite number, fall back to the defaults when absent, invalid, or overflowing `float()`, and clamp to a safe 86400s ceiling; effective hard timeout ordering is `hard = max(idle, configured_max)` (including when configured `prompt_timeout < 10s`), while direct short-timeout test callers without an explicit `max_timeout` keep `max(idle * 4.0, idle)` and `_drain_turn` chunks `turn_queue.get()` waits so large finite floats cannot overflow `time_t`. Reader is unbuffered.
 
 **Permission id lock (one mutex).** `acp_client` holds one `threading.Lock` over `_claimed_permission_ids: set` and `_stdin_open: bool`. Shared by the stdout reader, permission workers, `session/cancel`, process EOF, and `close_session`.
 
@@ -435,11 +435,11 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.10"
+version: "0.2.11"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.10 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.11 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -452,11 +452,14 @@ external_dependencies:
   - command: agy
 capabilities:
   - delegated_runtime
+provides_hooks:
+  - on_session_prompt
+  - on_session_prompt_settled
 ```
 
-**Fork-only compatibility (`v0.2.10`).** `hermes-agy` `v0.2.10` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
+**Fork-only compatibility (`v0.2.11`).** `hermes-agy` `v0.2.11` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.10`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.10"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.11`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.11"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

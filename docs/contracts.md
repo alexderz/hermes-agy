@@ -224,7 +224,7 @@ Provider of the wire is unmodified `agy acp` 1.5.x (observed 1.5.21). Consumer i
 
 | RPC | Direction | Params | Result |
 | --- | --- | --- | --- |
-| `initialize` | client request | `protocolVersion: 1` (int), `clientCapabilities: {}`, `clientInfo` `{name: hermes-agy, version: 0.2.10}` | `protocolVersion`, `agentInfo`, `agentCapabilities`, `authMethods` |
+| `initialize` | client request | `protocolVersion: 1` (int), `clientCapabilities: {}`, `clientInfo` `{name: hermes-agy, version: 0.2.11}` | `protocolVersion`, `agentInfo`, `agentCapabilities`, `authMethods` |
 | `session/new` | client request | `cwd`, `mcpServers` list (always one `hermes-tools` entry), optional `additionalDirectories` | `sessionId`, `models`, `modes`, `configOptions`, `_meta` |
 | `session/resume` | client request | `sessionId`, `cwd`, `mcpServers` | same result keys as `session/new` |
 | `session/load` | client request | same as resume | same. Sent only after resume fails |
