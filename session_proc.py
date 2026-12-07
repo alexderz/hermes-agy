@@ -18,6 +18,7 @@ import atexit
 import inspect
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -198,7 +199,10 @@ RESUME_TIMEOUT = 40.0
 LOAD_TIMEOUT = 40.0
 SET_MODEL_TIMEOUT = 30.0
 PROMPT_TIMEOUT = 300.0
-PROMPT_MAX_TIMEOUT = 1800.0
+# 0.0 = no hard ceiling, matching Hermes core's `agent.stream_max_lifetime`
+# default. The idle timeout still ends an inactive turn; a positive
+# `prompt_max_timeout` opts back in to a hard cap.
+PROMPT_MAX_TIMEOUT = 0.0
 _DEFAULT_PROMPT_TIMEOUT = PROMPT_TIMEOUT
 _DEFAULT_PROMPT_MAX_TIMEOUT = PROMPT_MAX_TIMEOUT
 _MAX_QUEUE_WAIT = 60.0
@@ -208,7 +212,7 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.11"
+_CLIENT_VERSION = "0.2.12"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -829,9 +833,19 @@ def _reuse_prompt_fingerprint(
 
 
 def resolve_configured_max_timeout() -> float:
-    """Resolve the prompt hard ceiling, honoring monkeypatches on ``PROMPT_MAX_TIMEOUT``."""
-    if PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT:
-        return float(PROMPT_MAX_TIMEOUT)
+    """Resolve the prompt hard ceiling; ``0.0`` disables it.
+
+    A monkeypatched ``PROMPT_MAX_TIMEOUT`` wins over plugin config. A boolean
+    patch disables the ceiling (``False`` equals ``0.0``, so it must not fall
+    through to plugin config), and a non-positive, boolean, or non-finite patch
+    likewise disables the ceiling rather than producing an unusable deadline.
+    """
+    if (
+        isinstance(PROMPT_MAX_TIMEOUT, bool)
+        or PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT
+    ):
+        patched = _positive_ceiling(PROMPT_MAX_TIMEOUT, 0.0)
+        return 0.0 if patched is None else patched
     return resolve_prompt_max_timeout(default=PROMPT_MAX_TIMEOUT)
 
 
@@ -3556,34 +3570,61 @@ def _raise_dead(proc: Proc) -> None:
     raise AgyExitedError(_exit_code(proc))
 
 
+def _positive_ceiling(value: Any, idle: float) -> float | None:
+    """Hard ceiling from one configured value, or ``None`` when disabled.
+
+    Booleans, ``None``, non-numeric text, ``NaN``/``inf``, overflow, and values
+    ``<= 0`` all mean "no ceiling". A usable ceiling is never shorter than one
+    idle window.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return max(idle, parsed)
+
+
 def _activity_bounds(
     timeout: float,
     max_timeout: float | None = None,
     *,
     allow_short_shortcut: bool = True,
-) -> tuple[float, float]:
+) -> tuple[float, float | None]:
     """Return ``(idle, hard)`` deadlines for one prompt wait.
 
-    Ordering policy: ``hard = max(idle, ceiling)``, so the hard turn ceiling is
-    never shorter than one idle window.
+    ``hard`` is ``None`` when no hard ceiling applies: the prompt then ends only
+    on inactivity, progress, cancel, or the child exiting. That is the default
+    (``PROMPT_MAX_TIMEOUT = 0.0``, matching Hermes core).
+
+    Ordering policy: ``hard = max(idle, ceiling)``, so a hard ceiling is never
+    shorter than one idle window.
 
     When ``max_timeout`` is passed explicitly or ``PROMPT_MAX_TIMEOUT`` has been
-    monkeypatched, that ceiling is used directly (including when ``idle < 10s``).
-    Direct short-timeout callers with ``allow_short_shortcut=True`` and no
-    explicit ceiling keep the legacy ``max(idle * 4.0, idle)`` ceiling so hang
-    tests finish promptly without consulting plugin config. Production config
-    callers set ``allow_short_shortcut=False`` or pass ``max_timeout`` so valid
-    configured ``prompt_timeout < 10s`` honors ``prompt_max_timeout``.
+    monkeypatched (including a boolean such as ``False``, which equals ``0.0``
+    but must still beat plugin config), that ceiling is used directly
+    (including when ``idle < 10s``); a non-positive or unusable value disables
+    the ceiling. Direct short-timeout callers with ``allow_short_shortcut=True``
+    and no explicit ceiling keep the legacy ``max(idle * 4.0, idle)`` ceiling so
+    hang tests finish promptly without consulting plugin config. Production
+    config callers set ``allow_short_shortcut=False`` or pass ``max_timeout`` so
+    valid configured ``prompt_timeout < 10s`` honors ``prompt_max_timeout``.
     """
     idle = float(timeout)
     if max_timeout is not None:
-        return idle, max(idle, float(max_timeout))
-    if PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT:
-        return idle, max(idle, float(PROMPT_MAX_TIMEOUT))
+        return idle, _positive_ceiling(max_timeout, idle)
+    if (
+        isinstance(PROMPT_MAX_TIMEOUT, bool)
+        or PROMPT_MAX_TIMEOUT != _DEFAULT_PROMPT_MAX_TIMEOUT
+    ):
+        return idle, _positive_ceiling(PROMPT_MAX_TIMEOUT, idle)
     if allow_short_shortcut and idle < 10.0:
         return idle, max(idle * 4.0, idle)
     ceiling = resolve_prompt_max_timeout(default=PROMPT_MAX_TIMEOUT)
-    return idle, max(idle, ceiling)
+    return idle, _positive_ceiling(ceiling, idle)
 
 
 def _fail_closed_partial_row(row: dict[str, Any]) -> dict[str, Any] | None:
@@ -3799,8 +3840,18 @@ def _drain_turn(
         timeout, max_timeout=max_timeout, allow_short_shortcut=allow_short_shortcut
     )
     started = time.monotonic()
-    hard_deadline = started + hard
-    idle_deadline = min(started + idle, hard_deadline)
+    hard_deadline: float | None = started + hard if hard is not None else None
+    idle_deadline = started + idle
+    if hard_deadline is not None:
+        idle_deadline = min(idle_deadline, hard_deadline)
+
+    def _next_idle_deadline() -> float:
+        """One fresh idle window, never past a configured hard ceiling."""
+        deadline = time.monotonic() + idle
+        if hard_deadline is None:
+            return deadline
+        return min(deadline, hard_deadline)
+
     attachment = proc.attachment if isinstance(proc.attachment, dict) else None
     extra_secrets = attachment_secrets(attachment) if attachment is not None else ()  # pyright: ignore[reportArgumentType] - TypedDict is a dict
     projector = AcpTurnProjector(
@@ -4227,12 +4278,13 @@ def _drain_turn(
     def _expired() -> None:
         # A prompt may have opened, or opened and settled, since the caller
         # sampled the deadline. Refresh once before raising. Never extend past
-        # ``hard_deadline``. Returning lets the caller resample remaining time.
-        # A hard-ceiling hit must raise instead: if the refreshed idle deadline
-        # is clamped to that ceiling, returning would spin on ``continue``.
+        # ``hard_deadline`` when one is configured. Returning lets the caller
+        # resample remaining time. A hard-ceiling hit must raise instead: if the
+        # refreshed idle deadline is clamped to that ceiling, returning would
+        # spin on ``continue``.
         _sync_viewer_idle()
         now = time.monotonic()
-        hit_hard = now >= hard_deadline
+        hit_hard = hard_deadline is not None and now >= hard_deadline
         if not hit_hard and idle_deadline > now:
             return
         if _alive(proc):
@@ -4268,7 +4320,8 @@ def _drain_turn(
 
         Also refreshes once when a prompt opened and settled between polls
         (the epoch moved while the prompt is already closed). The refresh
-        never passes ``hard_deadline``. Cancel does not extend idle.
+        never passes ``hard_deadline`` when one is configured. Cancel does not
+        extend idle.
         Returns whether a viewer prompt is currently open.
         """
         nonlocal idle_deadline, last_viewer_epoch
@@ -4280,7 +4333,7 @@ def _drain_turn(
             return viewer_open
         if viewer_open or cur_epoch != last_viewer_epoch:
             last_viewer_epoch = cur_epoch
-            idle_deadline = min(time.monotonic() + idle, hard_deadline)
+            idle_deadline = _next_idle_deadline()
         return viewer_open
 
     def _finish_viewer_cancel() -> dict[str, Any]:
@@ -4357,7 +4410,7 @@ def _drain_turn(
                 continue
             kind = event[0] if event else ""
             if kind in {"permission", "update", "steer", "steer_boundary"}:
-                idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                idle_deadline = _next_idle_deadline()
             if kind == "steer_boundary":
                 boundary_id = event[1] if len(event) > 1 else None
                 _handle_steer_boundary(boundary_id)
@@ -4482,7 +4535,7 @@ def _drain_turn(
                 if superseded:
                     _flush_pending_steer_projections(up_to_submit_index=done_submit_idx)
                     usage_acc.add(result.get("usage"))
-                    idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                    idle_deadline = _next_idle_deadline()
                     continue
                 _flush_pending_steer_projections()
                 usage_acc.add(result.get("usage"))
@@ -4522,7 +4575,7 @@ def _drain_turn(
                             disp.resumed_id,
                             _scrub_log_text(str(exc), extra_secrets),
                         )
-                        idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                        idle_deadline = _next_idle_deadline()
                         continue
                     _flush_pending_steer_projections()
                     if isinstance(exc, AcpRpcError):
@@ -4535,7 +4588,7 @@ def _drain_turn(
                         msg_id,
                         _scrub_log_text(str(exc), extra_secrets),
                     )
-                    idle_deadline = min(time.monotonic() + idle, hard_deadline)
+                    idle_deadline = _next_idle_deadline()
                     continue
                 _flush_pending_steer_projections()
                 if isinstance(exc, AcpRpcError):

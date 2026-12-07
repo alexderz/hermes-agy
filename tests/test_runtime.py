@@ -916,6 +916,31 @@ def test_failure_preserves_scrubbed_partial_messages_and_never_persists_binding(
     assert "1800s" in silent_res["final_response"]
 
 
+def test_timeout_final_response_omits_disabled_hard_limit() -> None:
+    none_exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=None, hit_hard=False)
+    assert runtime._timeout_final_response(none_exc) == (
+        "Antigravity ACP timed out waiting for progress after 300s of inactivity."
+    )
+    zero_exc = AgyPromptTimeoutError(idle_timeout=0.5, hard_timeout=0.0, hit_hard=False)
+    assert runtime._timeout_final_response(zero_exc) == (
+        "Antigravity ACP timed out waiting for progress after 0.5s of inactivity."
+    )
+    negative_exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=-1.0, hit_hard=True)
+    negative_text = runtime._timeout_final_response(negative_exc)
+    assert negative_text == (
+        "Antigravity ACP timed out waiting for progress after 300s of inactivity."
+    )
+    assert "maximum turn limit" not in negative_text
+    nan_exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=float("nan"), hit_hard=False)
+    assert "maximum turn limit" not in runtime._timeout_final_response(nan_exc)
+    # A positive ceiling keeps the explicit hard-limit wording.
+    hard_exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=1800.0, hit_hard=True)
+    assert "1800s maximum turn limit" in runtime._timeout_final_response(hard_exc)
+    idle_exc = AgyPromptTimeoutError(idle_timeout=300.0, hard_timeout=1800.0, hit_hard=False)
+    assert "waiting for progress after 300s" in runtime._timeout_final_response(idle_exc)
+    assert "maximum turn limit 1800s" in runtime._timeout_final_response(idle_exc)
+
+
 def test_run_turn_honors_configured_prompt_timeout_when_constant_not_patched(monkeypatch) -> None:
     seen: dict = {}
 
@@ -1144,7 +1169,7 @@ def test_run_turn_passes_configured_sub_10s_idle_and_max_timeout(monkeypatch) ->
     monkeypatch.setattr(runtime, "admit", lambda *_a, **_k: None)
     monkeypatch.setattr(runtime, "ensure", lambda *_a, **_k: type("_E", (), {"proc": proc, "is_new_session": False})())
     monkeypatch.setattr(runtime, "resolve_prompt_timeout", lambda *, default=300.0: 5.0)
-    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 600.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 600.0)
     monkeypatch.setattr(session_proc, "_drain_turn", _capture_drain)
 
     res = runtime.run_turn(Agent(session_id="sess-sub10-rt"), user_message="hi", messages=[])

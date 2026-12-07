@@ -1076,10 +1076,11 @@ def test_activity_bounds_keep_short_timeouts_exact() -> None:
     idle, hard = session_proc._activity_bounds(0.3)
     assert idle == 0.3
     assert hard == max(0.3 * 4.0, 0.3)
-    assert session_proc._activity_bounds(300.0) == (300.0, 1800.0)
-    assert session_proc._activity_bounds(2000.0) == (2000.0, 2000.0)
+    # Default is no hard ceiling; only inactivity bounds the wait.
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+    assert session_proc._activity_bounds(2000.0) == (2000.0, None)
     assert session_proc.PROMPT_TIMEOUT == 300.0
-    assert session_proc.PROMPT_MAX_TIMEOUT == 1800.0
+    assert session_proc.PROMPT_MAX_TIMEOUT == 0.0
 
 
 def test_prompt_sends_acp_blocks(monkeypatch, tmp_path: Path) -> None:
@@ -1641,7 +1642,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.11"
+    assert session_proc._CLIENT_VERSION == "0.2.12"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -2715,7 +2716,7 @@ def test_close_session_proc_argument_targets_exact_identity_only(
 
 
 def test_activity_bounds_and_prompt_honor_configured_timeouts(monkeypatch) -> None:
-    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 2700.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 2700.0)
     assert session_proc._activity_bounds(300.0) == (300.0, 2700.0)
     assert session_proc._activity_bounds(3600.0) == (3600.0, 3600.0)
     # Direct short test timeouts still keep exact idle * 4.0 ceiling when allow_short_shortcut=True.
@@ -2724,12 +2725,153 @@ def test_activity_bounds_and_prompt_honor_configured_timeouts(monkeypatch) -> No
     assert session_proc._activity_bounds(5.0, max_timeout=600.0) == (5.0, 600.0)
     assert session_proc._activity_bounds(5.0, max_timeout=1.0) == (5.0, 5.0)
     assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, 2700.0)
-    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=1800.0: 1.0)
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 1.0)
     assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, 5.0)
     # Monkeypatching PROMPT_MAX_TIMEOUT takes precedence over plugin config and applies even <10s.
     monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", 900.0)
     assert session_proc._activity_bounds(300.0) == (300.0, 900.0)
     assert session_proc._activity_bounds(5.0) == (5.0, 900.0)
+
+
+def test_activity_bounds_treat_zero_and_unusable_ceilings_as_off(monkeypatch) -> None:
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 0.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+    assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, None)
+    assert session_proc._activity_bounds(300.0, max_timeout=0.0) == (300.0, None)
+    assert session_proc._activity_bounds(5.0, max_timeout=0.0) == (5.0, None)
+    for off in (0, 0.0, "0", "0.0", -1.0, float("nan"), float("inf"), True, False, "", None):
+        assert session_proc._activity_bounds(300.0, max_timeout=off) == (300.0, None)  # pyright: ignore[reportArgumentType]
+    # A patched constant that differs from the default is honored directly; a
+    # non-positive or non-finite patch disables the ceiling entirely.
+    monkeypatch.setattr(session_proc, "_DEFAULT_PROMPT_MAX_TIMEOUT", 1800.0)
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", 0.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", float("nan"))
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", -30.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+
+
+def test_resolve_configured_max_timeout_off_and_patched(monkeypatch) -> None:
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 0.0)
+    assert session_proc.resolve_configured_max_timeout() == 0.0
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", 600.0)
+    assert session_proc.resolve_configured_max_timeout() == 600.0
+    for unusable in (0.0, -5.0, float("nan"), float("inf"), True, None, "abc"):
+        monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", unusable)
+        assert session_proc.resolve_configured_max_timeout() == 0.0
+
+
+def test_false_prompt_max_timeout_patch_beats_positive_plugin_config(monkeypatch) -> None:
+    """``PROMPT_MAX_TIMEOUT = False`` equals 0.0 but must disable, not fall through."""
+
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 2700.0)
+    assert session_proc._activity_bounds(300.0) == (300.0, 2700.0)
+    assert session_proc.resolve_configured_max_timeout() == 2700.0
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", False)
+    assert session_proc.resolve_configured_max_timeout() == 0.0
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+    # ``idle < 10s`` must not fall back to the legacy idle * 4.0 shortcut either.
+    assert session_proc._activity_bounds(5.0) == (5.0, None)
+    assert session_proc._activity_bounds(5.0, allow_short_shortcut=False) == (5.0, None)
+    # ``True`` is equally boolean and equally unusable as a ceiling.
+    monkeypatch.setattr(session_proc, "PROMPT_MAX_TIMEOUT", True)
+    assert session_proc.resolve_configured_max_timeout() == 0.0
+    assert session_proc._activity_bounds(300.0) == (300.0, None)
+
+
+def test_drain_without_hard_ceiling_survives_many_idle_windows(monkeypatch) -> None:
+    import queue
+
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 0.0)
+    idle = 0.15
+    agent = type("NoHardUpdates", (), {"session_id": "sess-no-hard-updates"})()
+    turn_queue: queue.Queue = queue.Queue()
+    sent = {"updates": 0}
+
+    def _keep_updating() -> None:
+        deadline = time.monotonic() + 0.9
+        while time.monotonic() < deadline:
+            turn_queue.put(
+                (
+                    "update",
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "x"}}},
+                )
+            )
+            sent["updates"] += 1
+            time.sleep(0.03)
+        turn_queue.put(("done", {"stopReason": "end_turn"}))
+
+    threading.Thread(target=_keep_updating, daemon=True).start()
+    started = time.monotonic()
+    result = session_proc._drain_turn(
+        agent,
+        _turn_proc(),
+        None,  # pyright: ignore[reportArgumentType]
+        turn_queue,
+        idle,
+        allow_short_shortcut=False,
+    )
+    elapsed = time.monotonic() - started
+    assert result["stop_reason"] == "end_turn"
+    assert sent["updates"] > 5
+    # Ran for several idle windows without a hard ceiling cutting the turn.
+    assert elapsed >= 0.75
+    assert elapsed < 3.0
+
+
+def test_drain_without_hard_ceiling_times_out_idle_only(monkeypatch) -> None:
+    import queue
+
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 0.0)
+    started = time.monotonic()
+    with pytest.raises(AgyPromptTimeoutError) as raised:
+        session_proc._drain_turn(
+            type("NoHardSilent", (), {"session_id": "sess-no-hard-silent"})(),
+            _turn_proc(),
+            None,  # pyright: ignore[reportArgumentType]
+            queue.Queue(),
+            0.15,
+            allow_short_shortcut=False,
+        )
+    assert raised.value.hit_hard is False
+    assert raised.value.hard_timeout is None
+    assert raised.value.idle_timeout == 0.15
+    assert time.monotonic() - started < 2.0
+
+
+def test_drain_with_opt_in_hard_ceiling_still_cuts() -> None:
+    import queue
+
+    turn_queue: queue.Queue = queue.Queue()
+
+    def _keep_updating() -> None:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            turn_queue.put(
+                (
+                    "update",
+                    {"update": {"sessionUpdate": "agent_message_chunk", "content": {"text": "x"}}},
+                )
+            )
+            time.sleep(0.03)
+
+    threading.Thread(target=_keep_updating, daemon=True).start()
+    started = time.monotonic()
+    with pytest.raises(AgyPromptTimeoutError) as raised:
+        session_proc._drain_turn(
+            type("OptInHard", (), {"session_id": "sess-opt-in-hard"})(),
+            _turn_proc(),
+            None,  # pyright: ignore[reportArgumentType]
+            turn_queue,
+            0.15,
+            max_timeout=0.45,
+            allow_short_shortcut=False,
+        )
+    elapsed = time.monotonic() - started
+    assert raised.value.hit_hard is True
+    assert raised.value.hard_timeout == 0.45
+    assert 0.4 <= elapsed < 2.0
 
 
 def test_prompt_config_sub_10s_and_drain_turn_huge_finite_timeout(monkeypatch) -> None:
@@ -4027,7 +4169,16 @@ def test_rejected_steer_rpc_error_preserves_steer_and_keeps_earlier_prompt_alive
         worker.start()
 
         id1 = json.loads(peer.queue.get(timeout=2.0))["id"]
-        assert session_proc.steer(agent, "rejected mid-turn steer") is True
+        # The peer can see the prompt frame before the writer publishes
+        # ``initial_written``; retry briefly so the steer is not refused by that
+        # benign publication race under load.
+        steer_deadline = time.monotonic() + 2.0
+        steered = False
+        while not steered and time.monotonic() < steer_deadline:
+            steered = session_proc.steer(agent, "rejected mid-turn steer")
+            if not steered:
+                time.sleep(0.01)
+        assert steered is True
         id2 = json.loads(peer.queue.get(timeout=2.0))["id"]
 
         # Server definitively rejects steer id2 while id1 is still running.

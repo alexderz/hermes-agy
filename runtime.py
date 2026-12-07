@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 from contextlib import suppress
 from typing import Any
 
@@ -651,11 +652,28 @@ def _failure(
     return result
 
 
+def _usable_seconds(value: Any) -> float | None:
+    """A finite non-negative number of seconds, or ``None`` when not usable."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
 def _timeout_final_response(exc: AgyPromptTimeoutError) -> str:
-    idle = getattr(exc, "idle_timeout", None)
-    hard = getattr(exc, "hard_timeout", None)
+    idle = _usable_seconds(getattr(exc, "idle_timeout", None))
+    hard = _usable_seconds(getattr(exc, "hard_timeout", None))
     hit_hard = bool(getattr(exc, "hit_hard", False))
-    if isinstance(idle, (int, float)) and isinstance(hard, (int, float)):
+    # A disabled ceiling (0.0, ``None``, or an unusable value) must never be
+    # reported as a "0s maximum turn limit".
+    if hard is not None and hard <= 0.0:
+        hard = None
+    if idle is not None and hard is not None:
         if hit_hard:
             return (
                 f"Antigravity ACP timed out after reaching the {hard:g}s maximum turn limit "
@@ -665,9 +683,9 @@ def _timeout_final_response(exc: AgyPromptTimeoutError) -> str:
             f"Antigravity ACP timed out waiting for progress after {idle:g}s of inactivity "
             f"(maximum turn limit {hard:g}s)."
         )
-    if isinstance(idle, (int, float)):
+    if idle is not None:
         return f"Antigravity ACP timed out waiting for progress after {idle:g}s of inactivity."
-    if isinstance(hard, (int, float)):
+    if hard is not None:
         return f"Antigravity ACP timed out after reaching the {hard:g}s maximum turn limit."
     return "Antigravity ACP timed out waiting for progress."
 

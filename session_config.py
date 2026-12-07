@@ -989,8 +989,19 @@ def should_include_project_dirs(config: dict[str, Any] | None = None) -> bool:
 _MAX_CONFIGURED_TIMEOUT = 86400.0
 
 
-def _positive_finite_float(value: Any) -> float | None:
-    """Parse ``value`` as a positive finite float capped at 86400s, or ``None`` when invalid."""
+def _configured_timeout_float(value: Any, *, allow_zero: bool) -> float | None:
+    """Parse one configured timeout, capped at ``_MAX_CONFIGURED_TIMEOUT``.
+
+    Returns ``None`` for anything that is not a usable number of seconds:
+    booleans, ``None``, non-numeric text, empty text, ``NaN``/``inf``,
+    overflowing ints and negatives. Zero parses only when ``allow_zero`` is
+    true, which is how a hard ceiling is switched off, and an accepted zero is
+    always returned canonically as ``+0.0``. A negative zero (``-0.0``,
+    ``"-0"``) is rejected as invalid, and text whose magnitude underflows to
+    zero (``"1e-9999"``) is treated as invalid rather than as an explicit zero,
+    because the caller asked for a tiny positive timeout, not for "off".
+    """
+    mantissa = ""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
@@ -1002,15 +1013,28 @@ def _positive_finite_float(value: Any) -> float | None:
         text = value.strip()
         if not text:
             return None
+        mantissa = text.split("e")[0].split("E")[0]
         try:
             parsed = float(text)
         except (OverflowError, ValueError):
             return None
     else:
         return None
-    if not math.isfinite(parsed) or parsed <= 0.0:
+    if not math.isfinite(parsed) or parsed < 0.0:
         return None
+    if parsed == 0.0:
+        if math.copysign(1.0, parsed) < 0:
+            return None
+        if any(ch.isdecimal() and int(ch) != 0 for ch in mantissa):
+            # "1e-9999" (including Unicode decimal digits) underflows to 0.0; that is not an explicit zero.
+            return None
+        return 0.0 if allow_zero else None
     return min(parsed, _MAX_CONFIGURED_TIMEOUT)
+
+
+def _positive_finite_float(value: Any) -> float | None:
+    """Parse ``value`` as a positive finite float capped at 86400s, or ``None`` when invalid."""
+    return _configured_timeout_float(value, allow_zero=False)
 
 
 def _plugin_config_positive_float(
@@ -1046,10 +1070,24 @@ def resolve_prompt_timeout(
 
 
 def resolve_prompt_max_timeout(
-    *, default: float = 1800.0, config: dict[str, Any] | None = None
+    *, default: float = 0.0, config: dict[str, Any] | None = None
 ) -> float:
-    """Resolve the prompt hard ceiling from plugin config, defaulting to ``default``."""
-    return _plugin_config_positive_float("prompt_max_timeout", default=default, config=config)
+    """Resolve the prompt hard ceiling in seconds; ``0.0`` means no ceiling.
+
+    An explicit ``0``/``0.0``/``"0"``/``"0.0"`` turns the ceiling off even when
+    the caller passed a positive ``default``, matching Hermes core's
+    ``agent.stream_max_lifetime`` (default ``0`` = off). A positive finite value
+    is clamped to ``_MAX_CONFIGURED_TIMEOUT`` (86400s). Anything invalid -
+    booleans, negatives, ``NaN``/``inf``, empty or non-numeric text, ``None``,
+    overflow - falls back to ``float(default)``.
+    """
+    entry = _plugin_config_entry(config)
+    for container in (entry.get("config"), entry, entry.get("settings")):
+        if not isinstance(container, dict) or "prompt_max_timeout" not in container:
+            continue
+        parsed = _configured_timeout_float(container.get("prompt_max_timeout"), allow_zero=True)
+        return parsed if parsed is not None else float(default)
+    return float(default)
 
 
 def _plugin_config_lookup(

@@ -457,6 +457,38 @@ def test_hard_deadline_still_fires_while_viewer_prompt_is_open() -> None:
     assert session_proc.has_open_viewer_prompt("sess-hard") is True
 
 
+def test_no_hard_ceiling_keeps_open_viewer_prompt_alive_past_many_idle_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = "sess-no-hard-viewer"
+    monkeypatch.setattr(session_proc, "resolve_prompt_max_timeout", lambda *, default=0.0: 0.0)
+    agent = _agent(sid)
+    session_proc.note_viewer_prompt_opened(sid, "secret-1", "secret")
+    turn_queue: queue.Queue = queue.Queue()
+
+    def _settle_then_finish() -> None:
+        time.sleep(0.8)  # more than four 0.15s idle windows
+        session_proc.note_viewer_prompt_settled(sid, "secret-1")
+        time.sleep(0.05)
+        turn_queue.put(("done", {"stopReason": "end_turn"}))
+
+    threading.Thread(target=_settle_then_finish, daemon=True).start()
+    started = time.monotonic()
+    result = session_proc._drain_turn(
+        agent,
+        _turn_proc(),
+        None,  # pyright: ignore[reportArgumentType]
+        turn_queue,
+        0.15,
+        allow_short_shortcut=False,
+    )
+    elapsed = time.monotonic() - started
+    assert result["stop_reason"] == "end_turn"
+    assert elapsed >= 0.7
+    assert elapsed < 2.0
+    assert session_proc.has_open_viewer_prompt(sid) is False
+
+
 def test_cancel_during_open_viewer_prompt_exits_without_waiting() -> None:
     agent = _agent("sess-cancel")
     notices: list[tuple[str, dict]] = []

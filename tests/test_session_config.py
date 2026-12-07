@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -1158,10 +1159,11 @@ def test_hermes_tool_guidance_warns_against_background_run_command() -> None:
     assert "delegate_task" in HERMES_TOOL_GUIDANCE
 
 
-def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -> None:
+def test_resolve_prompt_timeouts_validates_config(monkeypatch) -> None:
     monkeypatch.setattr(session_config, "load_config_readonly", lambda: {})
     assert resolve_prompt_timeout() == 300.0
-    assert resolve_prompt_max_timeout() == 1800.0
+    # No hard ceiling unless configured, matching Hermes core (0 = off).
+    assert resolve_prompt_max_timeout() == 0.0
     assert resolve_prompt_timeout(default=42.5) == 42.5
     assert resolve_prompt_max_timeout(default=90.0) == 90.0
 
@@ -1170,7 +1172,7 @@ def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -
 
     monkeypatch.setattr(session_config, "load_config_readonly", _boom)
     assert resolve_prompt_timeout() == 300.0
-    assert resolve_prompt_max_timeout() == 1800.0
+    assert resolve_prompt_max_timeout() == 0.0
 
     # Preferred location: plugins.entries.hermes-agy.config
     cfg_nested = {
@@ -1193,6 +1195,17 @@ def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -
         "plugins": {"entries": {"hermes-agy": {"settings": {"prompt_max_timeout": 3600}}}}
     }
     assert resolve_prompt_max_timeout(config=cfg_settings) == 3600.0
+
+    # An explicit zero disables the ceiling even when the caller passed a
+    # positive default; prompt_timeout still requires a positive value.
+    for zero in (0, 0.0, "0", "0.0", " 0 "):
+        for key_path in (
+            {"config": {"prompt_max_timeout": zero}},
+            {"prompt_max_timeout": zero},
+            {"settings": {"prompt_max_timeout": zero}},
+        ):
+            cfg_zero = {"plugins": {"entries": {"hermes-agy": key_path}}}
+            assert resolve_prompt_max_timeout(default=1800.0, config=cfg_zero) == 0.0
 
     # Invalid, non-positive, non-finite, overflowing int/str, and boolean values fall back safely
     for bad in (
@@ -1224,7 +1237,14 @@ def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -
             }
         }
         assert resolve_prompt_timeout(config=cfg_bad) == 300.0
-        assert resolve_prompt_max_timeout(config=cfg_bad) == 1800.0
+        if isinstance(bad, (int, float)) and not isinstance(bad, bool) and bad == 0:
+            # Zero is a valid "off" for the ceiling, not an invalid value.
+            assert resolve_prompt_max_timeout(config=cfg_bad) == 0.0
+            assert resolve_prompt_max_timeout(default=7200.0, config=cfg_bad) == 0.0
+        else:
+            assert resolve_prompt_max_timeout(config=cfg_bad) == 0.0
+            # Invalid config never overrides a caller-provided default.
+            assert resolve_prompt_max_timeout(default=7200.0, config=cfg_bad) == 7200.0
 
     # Huge finite floats clamp cleanly to the safe 86400s ceiling (never overflowing platform time_t).
     for huge in (1e100, "1e100", 1000000):
@@ -1252,6 +1272,36 @@ def test_resolve_prompt_timeouts_validates_positive_finite_config(monkeypatch) -
     }
     assert resolve_prompt_timeout(config=cfg_short) == 5.0
     assert resolve_prompt_max_timeout(config=cfg_short) == 600.0
+
+
+def test_prompt_max_timeout_underflow_is_not_an_explicit_zero() -> None:
+    """Tiny nonzero text must fall back to the default, not switch the ceiling off."""
+
+    def cfg(value: object) -> dict:
+        entry = {"config": {"prompt_max_timeout": value}}
+        return {"plugins": {"entries": {"hermes-agy": entry}}}
+
+    # These strings parse to +/-0.0 because the magnitude underflows; the caller
+    # asked for a tiny positive timeout, so the value is invalid and the
+    # caller-provided default survives.
+    for underflow in (
+        "-1e-9999",
+        "1e-9999",
+        "-1E-9999",
+        "2e-400",
+        "1e-400",
+        "\u0661e-9999",
+        "\uff11e-9999",
+    ):
+        assert resolve_prompt_max_timeout(default=7200.0, config=cfg(underflow)) == 7200.0
+    # A negative zero (textual or numeric) is likewise not a usable "off".
+    for negative_zero in ("-0", "-0.0", -0.0):
+        assert resolve_prompt_max_timeout(default=7200.0, config=cfg(negative_zero)) == 7200.0
+    # Real zeros (including Unicode zero digits) stay a valid "off" and are canonicalized to +0.0.
+    for zero in (0, 0.0, "0", "0.0", " 0 ", "\uff10", "\u0660.0"):
+        resolved = resolve_prompt_max_timeout(default=7200.0, config=cfg(zero))
+        assert resolved == 0.0
+        assert math.copysign(1.0, resolved) > 0.0
 
 
 def test_resolve_env_passthrough_and_allowed_surfaces(monkeypatch) -> None:

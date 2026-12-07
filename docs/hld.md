@@ -5,7 +5,7 @@
 - Brief: Confirmed chunk brief (2026-12-01)
 - Date: 2026-12-01
 - LLD: docs/lld.md
-- Plugin version: 0.2.11
+- Plugin version: 0.2.12
 - Trial: docs/poc/poc.md (frozen). Observed binary: `agy` 1.5.21. Planning floor: family 1.5.20. Spec does not pin a patch.
 
 `docs/poc/poc.md` listed eight missing `plugin_api.json` symbols. Spec adds `bridge_path`, `check_all_command_guards`, `propagate_context_to_thread`, and `finite_turn_required`. The fork companion is twelve symbols in six groups. The PoC file stays frozen.
@@ -160,7 +160,7 @@ One box, one writer. The plugin does not sit on the credential path and does not
 
 ### Flows
 
-**Turn.** `has_capability` was true at load. `admit` allows only a local interactive `operator`. `resolve_agent_cwd` picks cwd. `additional_directories` returns that project's safe siblings or `[]`. `ensure` spawns `[agy, acp, --add-dir, ...]` from a copied env. `initialize` uses integer `protocolVersion` 1. `session/resume`, else `session/load`, else `session/new` plus a turn-1 seed. `session/set_model` with the effort-suffixed id, else `session/set_config_option` for `model` and `thought_level`. `session/prompt` content blocks. `session/update` projects message, thought, and tool frames. `usage` on the prompt result is copied into the return dict (`input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`). That is turn-stream accounting. It is not `/usage` quota polling, which stays out of scope. `messages` is the caller's list with the assistant reply appended. Prompt idle is 300s and resets when an update or a permission request arrives. The hard ceiling is 1800s. Image and cache-file blocks are sent natively. Message chunks stream through `stream_callback`. Observed `agy` is 1.5.21. The planning floor remains 1.5.20.
+**Turn.** `has_capability` was true at load. `admit` allows only a local interactive `operator`. `resolve_agent_cwd` picks cwd. `additional_directories` returns that project's safe siblings or `[]`. `ensure` spawns `[agy, acp, --add-dir, ...]` from a copied env. `initialize` uses integer `protocolVersion` 1. `session/resume`, else `session/load`, else `session/new` plus a turn-1 seed. `session/set_model` with the effort-suffixed id, else `session/set_config_option` for `model` and `thought_level`. `session/prompt` content blocks. `session/update` projects message, thought, and tool frames. `usage` on the prompt result is copied into the return dict (`input_tokens`, `output_tokens`, `cached_read_tokens`, `cached_write_tokens`, `thought_tokens`, `total_tokens`). That is turn-stream accounting. It is not `/usage` quota polling, which stays out of scope. `messages` is the caller's list with the assistant reply appended. Prompt idle is 300s and resets when an update or a permission request arrives. The hard ceiling is off by default (`PROMPT_MAX_TIMEOUT` 0s); a positive `prompt_max_timeout` opts back in. Image and cache-file blocks are sent natively. Message chunks stream through `stream_callback`. Observed `agy` is 1.5.21. The planning floor remains 1.5.20.
 
 **Model list.** `agy models` in the real `HOME`, copied env, no ACP session, no credential read. Rows are `<modelId>\t<Display Name>`. Effort suffixes are `-low`, `-medium`, `-high`, `-xhigh`. Some orchestrator ids have no suffix.
 
