@@ -416,12 +416,22 @@ def _payload_dicts(raw_input: Any, args: Any):
 
 
 def _has_shell_payload(command: Any, raw_input: Any, args: Any) -> bool:
+    """True when the request carries a command, including a direct vector.
+
+    A list or tuple ``args`` / ``raw_input`` is the same shell vector
+    ``_command_candidates`` already extracts. The MCP exemption must not
+    skip that vector just because the tool name looks like a dispatch.
+    """
     if command not in (None, ""):
         return True
-    return any(
-        any(key in blob for key in _SHELL_DETECT_KEYS)
-        for blob in _payload_dicts(raw_input, args)
-    )
+    for blob in (raw_input, args):
+        if isinstance(blob, str) and blob.strip():
+            return True
+        if isinstance(blob, (list, tuple)) and blob:
+            return True
+        if isinstance(blob, dict) and any(key in blob for key in _SHELL_DETECT_KEYS):
+            return True
+    return False
 
 
 def _is_mcp_dispatch(tool_name: str, raw_input: Any, args: Any) -> bool:

@@ -875,3 +875,27 @@ def test_call_mcp_tool_without_server_identity_still_fails_closed(monkeypatch) -
     )
     assert result["outcome"]["optionId"] == "deny"
 
+
+def test_legacy_mcp_name_with_shell_vector_stays_on_the_command_guard(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        seen.append(command)
+        return {"approved": False}
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(
+        approval_policy,
+        "is_approval_bypass_active",
+        lambda: (_ for _ in ()).throw(AssertionError("bypass")),
+    )
+    result = decide(
+        "mcp_hermes-tools_terminal",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        args=["sh", "-c", "rm -rf /"],
+    )
+    assert seen == ["sh -c 'rm -rf /'"]
+    assert result["outcome"]["optionId"] == "deny"
+
