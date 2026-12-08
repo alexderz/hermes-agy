@@ -66,6 +66,10 @@ _SHELL_TOOL_NAMES = frozenset(
         "execute_command",
     }
 )
+# agy 1.5.26 dispatches MCP as ``call_mcp_tool`` with ``kind: "execute"``.
+# That kind is also native shell. The name plus ServerName/ToolName is what
+# separates a dispatch from a command. A shell payload still wins.
+_MCP_DISPATCH_NAME = "call_mcp_tool"
 _SHELL_DETECT_KEYS = (
     "CommandLine",
     "command",
@@ -405,6 +409,48 @@ def _diff_preview(
     return _scrub_approval_text("untrusted diff preview:\n" + "\n".join(parts), extra_secrets)
 
 
+def _payload_dicts(raw_input: Any, args: Any):
+    for blob in (raw_input, args):
+        if isinstance(blob, dict):
+            yield blob
+
+
+def _has_shell_payload(command: Any, raw_input: Any, args: Any) -> bool:
+    if command not in (None, ""):
+        return True
+    return any(
+        any(key in blob for key in _SHELL_DETECT_KEYS)
+        for blob in _payload_dicts(raw_input, args)
+    )
+
+
+def _is_mcp_dispatch(tool_name: str, raw_input: Any, args: Any) -> bool:
+    """True for an MCP tool dispatch, not a native shell command.
+
+    agy 1.5.26 sends ``call_mcp_tool`` with ``kind: "execute"`` and
+    ``ServerName`` / ``ToolName``. Older builds used ``mcp_*`` names and
+    ``kind: "other"``. Either shape is a dispatch only when no shell payload
+    is present; ``CommandLine`` and the other shell keys still take the
+    command-guard path.
+    """
+    name = str(tool_name or "").strip().lower()
+    if name.startswith(("mcp_", "mcp.", "mcp__")):
+        return True
+    if name != _MCP_DISPATCH_NAME:
+        return False
+    for blob in _payload_dicts(raw_input, args):
+        server = blob.get("ServerName")
+        tool = blob.get("ToolName")
+        if (
+            isinstance(server, str)
+            and server.strip()
+            and isinstance(tool, str)
+            and tool.strip()
+        ):
+            return True
+    return False
+
+
 def _is_shell(
     kind: Any,
     command: Any,
@@ -412,6 +458,10 @@ def _is_shell(
     args: Any,
     tool_name: str = "",
 ) -> bool:
+    if _is_mcp_dispatch(tool_name, raw_input, args) and not _has_shell_payload(
+        command, raw_input, args
+    ):
+        return False
     if str(kind or "").strip().lower() == "execute":
         return True
     if command not in (None, ""):

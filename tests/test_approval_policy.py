@@ -771,3 +771,107 @@ def test_admit_fails_closed_when_config_loader_raises_or_malformed(monkeypatch) 
         admit(agent, on_refuse_close=closed.append)
     assert closed == [agent]
 
+
+_MCP_PING = {
+    "Arguments": {"note": "probe"},
+    "ServerName": "ping-mcp",
+    "ToolName": "ping",
+}
+
+
+def test_agy_1526_mcp_execute_kind_is_not_a_shell(monkeypatch) -> None:
+    """agy 1.5.26 marks call_mcp_tool kind=execute. That must not fail closed."""
+    guarded: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        guarded.append(command)
+        return {"approved": True}
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: True)
+    monkeypatch.setattr(
+        approval_policy,
+        "request_tool_approval",
+        lambda *_a, **_k: {"approved": False},
+    )
+    result = decide(
+        "call_mcp_tool",
+        "MCP Tool ping",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input=dict(_MCP_PING),
+        args=dict(_MCP_PING),
+    )
+    assert guarded == []
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+def test_mcp_execute_kind_still_asks_when_bypass_is_off(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def ask(tool_name, reason, rule_key="", approval_callback=None):
+        seen.append(tool_name)
+        assert rule_key == ""
+        assert "ping-mcp" in reason
+        return {"approved": True}
+
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", ask)
+    monkeypatch.setattr(
+        approval_policy,
+        "check_all_command_guards",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("shell guard")),
+    )
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input=dict(_MCP_PING),
+    )
+    assert seen == ["call_mcp_tool"]
+    assert result["outcome"]["optionId"] == "allow"
+
+
+def test_mcp_dispatch_with_shell_payload_stays_on_the_command_guard(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        seen.append(command)
+        return {"approved": False}
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(
+        approval_policy,
+        "is_approval_bypass_active",
+        lambda: (_ for _ in ()).throw(AssertionError("bypass")),
+    )
+    raw = dict(_MCP_PING)
+    raw["CommandLine"] = "rm -rf /"
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input=raw,
+    )
+    assert seen == ["rm -rf /"]
+    assert result["outcome"]["optionId"] == "deny"
+
+
+def test_call_mcp_tool_without_server_identity_still_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: True)
+    monkeypatch.setattr(
+        approval_policy,
+        "check_all_command_guards",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("guard")),
+    )
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input={"Arguments": {"note": "probe"}},
+    )
+    assert result["outcome"]["optionId"] == "deny"
+
