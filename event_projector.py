@@ -994,8 +994,9 @@ class AcpTurnProjector:
                         if isinstance(existing, str) and existing
                         else merged_steer
                     )
+                    rows[-1].setdefault("display_kind", "steer")
                 else:
-                    rows.append({"role": "user", "content": merged_steer})
+                    rows.append({"role": "user", "content": merged_steer, "display_kind": "steer"})
             else:
                 self._leading_steers.extend(self._deferred_steers)
             self._deferred_steers.clear()
@@ -1146,10 +1147,12 @@ class AcpTurnProjector:
                 self._user_steer_segments[id(last)] = row_segments
             row_segments.extend(segments)
             last["content"] = "\n\n".join(text for _sid, text in row_segments)
+            last.setdefault("display_kind", "steer")
             return True
         row: dict[str, Any] = {
             "role": "user",
             "content": "\n\n".join(text for _sid, text in segments),
+            "display_kind": "steer",
         }
         self._projected_messages.append(row)
         self._user_steer_segments[id(row)] = list(segments)

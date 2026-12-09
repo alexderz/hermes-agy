@@ -588,5 +588,5 @@ def test_spec_registration_passes_new_hooks_only_when_present() -> None:
 
 def test_login_copy_and_client_version() -> None:
     assert acp_client.__doc__
-    assert session_proc._CLIENT_VERSION == "0.2.13"
+    assert session_proc._CLIENT_VERSION == "0.2.14"
     assert "agy acp --login" in runtime._error_result(runtime.AgyNotFoundError(), []).get("final_response", "")

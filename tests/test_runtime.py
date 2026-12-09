@@ -1309,6 +1309,14 @@ def test_run_turn_merges_scrubbed_leading_steers_into_string_and_content_list_us
     ]
     assert secret not in str(res_parts["messages"])
 
+    # 3. Standalone append when messages_out does not end with a user prompt row.
+    res_empty = runtime.run_turn(Agent(), user_message="Original question", messages=[])
+    assert res_empty["messages"][0] == {
+        "role": "user",
+        "content": "Early tweak <REDACTED>\n\nSecond tweak",
+        "display_kind": "steer",
+    }
+
 
 def test_run_turn_failure_merges_scrubbed_leading_steers_with_partial_rows(monkeypatch) -> None:
     secret = "fail-leading-secret-44"

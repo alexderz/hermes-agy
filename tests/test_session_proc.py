@@ -1642,7 +1642,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.13"
+    assert session_proc._CLIENT_VERSION == "0.2.14"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -3343,7 +3343,7 @@ def test_mid_turn_steer_supersedes_prompt_and_sums_usage() -> None:
         }
         assert outcome["projected_messages"] == [
             {"role": "assistant", "content": "Starting initial task..."},
-            {"role": "user", "content": "pivot to plan B"},
+            {"role": "user", "content": "pivot to plan B", "display_kind": "steer"},
             {"role": "assistant", "content": "Completed plan B."},
         ]
         assert proc.active_prompt is None
@@ -3650,7 +3650,7 @@ def test_superseded_done_already_queued_before_steer_event_still_drains_active_p
     assert outcome["usage"] == {"inputTokens": 40, "outputTokens": 10}
     assert outcome["projected_messages"] == [
         {"role": "assistant", "content": "Part 1"},
-        {"role": "user", "content": "change direction"},
+        {"role": "user", "content": "change direction", "display_kind": "steer"},
         {"role": "assistant", "content": "Part 2"},
     ]
     assert state.closing is True
@@ -4055,7 +4055,7 @@ def test_steer_fast_terminal_response_before_send_request_returns_preserves_orde
         assert outcome["final_response"] == "Fast steered answer."
         assert outcome["projected_messages"] == [
             {"role": "assistant", "content": "Initial progress."},
-            {"role": "user", "content": "fast steer pivot"},
+            {"role": "user", "content": "fast steer pivot", "display_kind": "steer"},
             {"role": "assistant", "content": "Fast steered answer."},
         ]
     finally:
@@ -5061,7 +5061,7 @@ def test_r4_1_settled_predecessor_definitive_steer_rejection_preserves_and_retra
         assert "S1 rejected steer" not in str(outcome["leading_steers"])
         assert outcome["projected_messages"] == [
             {"role": "assistant", "content": "Initial work."},
-            {"role": "user", "content": "S2 accepted steer"},
+            {"role": "user", "content": "S2 accepted steer", "display_kind": "steer"},
             {"role": "assistant", "content": ""},
         ]
     finally:
@@ -5243,7 +5243,7 @@ def test_r4_3_steer_boundary_precedes_fast_post_steer_update_over_real_acp_clien
         assert outcome["final_response"] == "Post-steer fast chunk."
         assert outcome["projected_messages"] == [
             {"role": "assistant", "content": "Before steer."},
-            {"role": "user", "content": "Fast boundary steer"},
+            {"role": "user", "content": "Fast boundary steer", "display_kind": "steer"},
             {"role": "assistant", "content": "Post-steer fast chunk."},
         ]
     finally:

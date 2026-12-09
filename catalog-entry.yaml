@@ -3,7 +3,7 @@ repo: https://github.com/alexderz/hermes-agy
 sha: "a6db2daa98ad6f2c03dd6bd480561fd125f996e2"
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.13 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.14 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -16,7 +16,7 @@ tier: community
 category: models
 requires_hermes: ">=0.23.4"
 docs_url: https://github.com/alexderz/hermes-agy#readme
-version: "0.2.13"
+version: "0.2.14"
 readme: true
 platforms: [linux, macos]
 capabilities:

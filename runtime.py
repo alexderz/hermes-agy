@@ -469,7 +469,7 @@ def _merge_leading_steers(
         messages_out[-1] = existing
         return
     if allow_append:
-        messages_out.append({"role": "user", "content": merged_text})
+        messages_out.append({"role": "user", "content": merged_text, "display_kind": "steer"})
 
 
 def _projected_rows(projected: Any, raw_text: str) -> list[dict[str, Any]]:

@@ -149,7 +149,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.13"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.14"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -435,11 +435,11 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.13"
+version: "0.2.14"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.13 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.14 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -457,9 +457,9 @@ provides_hooks:
   - on_session_prompt_settled
 ```
 
-**Fork-only compatibility (`v0.2.13`).** `hermes-agy` `v0.2.13` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
+**Fork-only compatibility (`v0.2.14`).** `hermes-agy` `v0.2.14` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned.
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.13`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.13"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.14`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.14"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

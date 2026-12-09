@@ -1263,7 +1263,11 @@ def test_on_user_steer_flushes_interim_scrubs_and_preserves_role_alternation() -
     assert projection.leading_steers == ("early steer before output",)
     assert projection.projected_messages == [
         {"role": "assistant", "content": "Working on step 1..."},
-        {"role": "user", "content": "Actually switch to step 2 with <REDACTED>\n\nAnd skip step 3"},
+        {
+            "role": "user",
+            "content": "Actually switch to step 2 with <REDACTED>\n\nAnd skip step 3",
+            "display_kind": "steer",
+        },
         {"role": "assistant", "content": "Done with step 2."},
     ]
     assert secret not in str(projection.projected_messages)
@@ -1293,7 +1297,11 @@ def test_on_user_steer_after_tool_round_appends_user_row() -> None:
         "user",
         "assistant",
     ]
-    assert projection.projected_messages[2] == {"role": "user", "content": "Pivot to tests now"}
+    assert projection.projected_messages[2] == {
+        "role": "user",
+        "content": "Pivot to tests now",
+        "display_kind": "steer",
+    }
     assert projection.final_response == "Running tests."
 
 
@@ -1313,6 +1321,7 @@ def test_on_user_steer_during_inflight_tool_buffers_and_emits_after_completion()
     assert proj._projected_messages[2] == {
         "role": "user",
         "content": "Cancel Step 2 using <REDACTED>",
+        "display_kind": "steer",
     }
 
     proj.on_update(_chunk("agent_message_chunk", "LIVE_STEER_OK"))
@@ -1349,7 +1358,11 @@ def test_on_user_steer_during_inflight_tool_with_interim_text_does_not_misorder(
         "user",
         "assistant",
     ]
-    assert projection.projected_messages[3] == {"role": "user", "content": "Skip Step 2"}
+    assert projection.projected_messages[3] == {
+        "role": "user",
+        "content": "Skip Step 2",
+        "display_kind": "steer",
+    }
 
 
 def test_multiple_steers_during_inflight_tools_merge_into_single_user_row() -> None:
@@ -1381,6 +1394,7 @@ def test_multiple_steers_during_inflight_tools_merge_into_single_user_row() -> N
     assert projection.projected_messages[4] == {
         "role": "user",
         "content": "First steer\n\nSecond steer",
+        "display_kind": "steer",
     }
 
 
@@ -1407,7 +1421,11 @@ def test_steer_during_incomplete_tool_before_interrupted_finish_and_partial_stay
         "user",
         "assistant",
     ]
-    assert out2.projected_messages[2] == {"role": "user", "content": "Abort step 2"}
+    assert out2.projected_messages[2] == {
+        "role": "user",
+        "content": "Abort step 2",
+        "display_kind": "steer",
+    }
     assert out2.leading_steers == ()
 
     # Case 3: partial_messages() preserves deferred steer after synthetic incomplete tool row.
@@ -1416,7 +1434,11 @@ def test_steer_during_incomplete_tool_before_interrupted_finish_and_partial_stay
     proj3.on_user_steer("Steer during failing tool")
     partial = proj3.partial_messages()
     assert [row["role"] for row in partial] == ["assistant", "tool", "user"]
-    assert partial[2] == {"role": "user", "content": "Steer during failing tool"}
+    assert partial[2] == {
+        "role": "user",
+        "content": "Steer during failing tool",
+        "display_kind": "steer",
+    }
 
 
 def test_rapid_double_steer_without_assistant_output_merges_both_texts() -> None:
@@ -1431,7 +1453,11 @@ def test_rapid_double_steer_without_assistant_output_merges_both_texts() -> None
     assert out.leading_steers == ()
     assert out.projected_messages == [
         {"role": "assistant", "content": "First draft."},
-        {"role": "user", "content": "Correction one <REDACTED>\n\nCorrection two"},
+        {
+            "role": "user",
+            "content": "Correction one <REDACTED>\n\nCorrection two",
+            "display_kind": "steer",
+        },
         {"role": "assistant", "content": "Final draft."},
     ]
     assert secret not in str(out.projected_messages)
@@ -1487,7 +1513,11 @@ def test_retract_user_steer_removes_from_leading_deferred_and_projected_rows() -
         "user",
         "assistant",
     ]
-    assert out_def.projected_messages[2] == {"role": "user", "content": "Deferred kept"}
+    assert out_def.projected_messages[2] == {
+        "role": "user",
+        "content": "Deferred kept",
+        "display_kind": "steer",
+    }
 
     # 3. Retracting one segment of a merged user row rebuilds content with remaining segment.
     proj_merge = AcpTurnProjector(RecordingAgent())
@@ -1499,7 +1529,7 @@ def test_retract_user_steer_removes_from_leading_deferred_and_projected_rows() -
     out_merge = proj_merge.finish()
     assert out_merge.projected_messages == [
         {"role": "assistant", "content": "Step 1."},
-        {"role": "user", "content": "Steer B kept"},
+        {"role": "user", "content": "Steer B kept", "display_kind": "steer"},
         {"role": "assistant", "content": "Step 2."},
     ]
 
