@@ -1642,7 +1642,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.14"
+    assert session_proc._CLIENT_VERSION == "0.2.15"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -6559,3 +6559,617 @@ def test_r7_1_fallback_stalled_permission_flush_during_predecessor_settling() ->
 
 
 
+
+
+# --- v0.2.15: close/cancel are owned by the agent that started the child -----
+
+
+def test_foreign_agent_close_session_leaves_the_owner_child_running(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-close")
+    world.write({"session_id": "acp-owned-close"})
+    proc = ensure(world.agent).proc
+    # A /btw or background-review fork reuses the parent's session id.
+    fork = Agent(session_id=world.agent.session_id)
+    close_session(fork)
+    assert proc.reaped is False
+    assert proc.popen.poll() is None
+    assert session_proc._lookup(world.agent) is proc
+    assert session_proc._lookup(fork) is proc
+    assert has_live(world.agent) is True
+    assert "session/close" not in _methods(world.report())
+    # The owner's own close still reaps the child it started.
+    close_session(world.agent)
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert has_live(world.agent) is False
+
+
+def test_foreign_agent_close_session_mid_turn_lets_the_turn_finish(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-midturn")
+    world.write({
+        "session_id": "acp-owned-midturn",
+        "prompts": [
+            {
+                "updates_during": ["working"],
+                "permission": {
+                    "id": 9001,
+                    "toolCall": {"name": "read", "kind": "read"},
+                    "options": PERMISSION_OPTIONS,
+                },
+                "stopReason": "end_turn",
+            }
+        ],
+    })
+    proc = ensure(world.agent).proc
+    fork = Agent(session_id=world.agent.session_id)
+    at_permission = threading.Event()
+    release = threading.Event()
+
+    def hold_permission(*_args, **_kwargs):
+        at_permission.set()
+        release.wait(timeout=10)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", hold_permission)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = prompt(world.agent, proc, "hi", timeout=10)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertions
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert at_permission.wait(timeout=10)
+        assert proc.active_prompt is not None
+        # The fork finishes its shared-session review while the owner is mid-turn.
+        close_session(fork)
+        assert proc.reaped is False
+        assert proc.popen.poll() is None
+        assert has_live(world.agent) is True
+        assert "session/close" not in _methods(world.report())
+        release.set()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert "exc" not in holder, holder.get("exc")
+        assert holder["result"]["stop_reason"] == "end_turn"
+        assert "session/close" not in _methods(world.report())
+    finally:
+        release.set()
+        if thread.is_alive():
+            thread.join(timeout=5)
+    close_session(world.agent)
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+
+
+def test_foreign_agent_cancel_does_not_reach_the_owner_child(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-cancel")
+    world.write({"session_id": "acp-owned-cancel"})
+    proc = ensure(world.agent).proc
+    fork = Agent(session_id=world.agent.session_id)
+    session_proc.cancel(fork)
+    assert [item for item in world.report().get("notifications") or []] == []
+    assert proc.cancel_epoch == 0
+    assert proc.popen.poll() is None
+    # The owner's interrupt is unchanged.
+    session_proc.cancel(world.agent)
+    notes = world.wait(
+        lambda report: any(
+            item.get("method") == "session/cancel" for item in report.get("notifications") or []
+        )
+    )
+    assert [item["method"] for item in notes.get("notifications") or []] == ["session/cancel"]
+    assert proc.cancel_epoch == 1
+    assert proc.popen.poll() is None
+    close_session(world.agent)
+    assert proc.popen.poll() is not None
+
+
+class _LivePopen:
+    """Minimal live ``Popen`` stand-in for unit-level ``Proc`` fixtures."""
+
+    returncode = None
+    pid = None
+
+    def __init__(self) -> None:
+        self.terminated = False
+        self.killed = False
+
+    def poll(self):
+        return 0 if (self.terminated or self.killed) else None
+
+    def wait(self, timeout=None):
+        return 0
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def _rebuilt_agent(old_agent: Agent) -> Agent:
+    """A second agent object for the same Hermes session, as Hermes rebuilds."""
+    rebuilt = Agent(session_id=old_agent.session_id, platform=old_agent.platform)
+    rebuilt.session_db = old_agent.session_db
+    return rebuilt
+
+
+def test_rebuilt_agent_takeover_retires_the_old_child_and_resumes_the_session(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-takeover-idle")
+    world.write({"session_id": "acp-takeover-idle"})
+    old_agent = world.agent
+    first = ensure(old_agent)
+    assert session_proc.persist_binding(old_agent, first.proc) is True
+    binding = dict(old_agent.session_db.values[(old_agent.session_id, "hermes_agy_acp")])
+    rebuilt = _rebuilt_agent(old_agent)
+    resumed = ensure(rebuilt)
+    # A child started by another agent object is never adopted: it is retired
+    # under its own owner, so the UDS registration identity stays consistent.
+    assert resumed.proc is not first.proc
+    assert first.proc.popen.poll() is not None
+    # Registration identity survives the reap, so the old agent is the one
+    # unregistered from the UDS bridge rather than the rebuilt agent.
+    assert world.mcp.unregisters == [old_agent]
+    # The rebuilt agent registers its own child and resumes the ACP thread.
+    assert world.mcp.registers == [old_agent, rebuilt]
+    assert resumed.is_new_session is False
+    assert "session/resume" in _methods(world.report())
+    assert resumed.proc.agent_ref is rebuilt
+    assert old_agent.session_db.values[(old_agent.session_id, "hermes_agy_acp")] == binding
+    # The retired agent's late close is a no-op; the new owner reaps cleanly.
+    close_session(old_agent)
+    assert resumed.proc.reaped is False
+    assert resumed.proc.popen.poll() is None
+    assert world.mcp.unregisters == [old_agent]
+    close_session(rebuilt)
+    assert resumed.proc.reaped is True
+    assert resumed.proc.popen.poll() is not None
+    assert world.mcp.unregisters == [old_agent, rebuilt]
+
+
+def test_rebuilt_agent_takeover_drops_a_stale_childs_binding(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-takeover-stale")
+    world.write({"session_id": "acp-takeover-stale"})
+    old_agent = world.agent
+    first = ensure(old_agent)
+    assert session_proc.persist_binding(old_agent, first.proc) is True
+    first.proc.stale = True
+    rebuilt = _rebuilt_agent(old_agent)
+    resumed = ensure(rebuilt)
+    # A stale child's ACP session cannot be resumed, so the binding goes too.
+    assert resumed.proc is not first.proc
+    assert resumed.is_new_session is True
+    assert "session/resume" not in _methods(world.report())
+    assert old_agent.session_db.values.get((old_agent.session_id, "hermes_agy_acp")) is None
+    assert world.mcp.unregisters == [old_agent]
+    assert world.mcp.registers == [old_agent, rebuilt]
+    close_session(rebuilt)
+    assert world.mcp.unregisters == [old_agent, rebuilt]
+
+
+def test_rebuilt_agent_takeover_drops_a_dead_childs_binding(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-takeover-dead")
+    world.write({"session_id": "acp-takeover-dead"})
+    old_agent = world.agent
+    first = ensure(old_agent)
+    assert session_proc.persist_binding(old_agent, first.proc) is True
+    first.proc.popen.kill()
+    first.proc.popen.wait()
+    assert first.proc.popen.poll() is not None
+    rebuilt = _rebuilt_agent(old_agent)
+    resumed = ensure(rebuilt)
+    assert resumed.proc is not first.proc
+    assert resumed.is_new_session is True
+    assert "session/resume" not in _methods(world.report())
+    assert old_agent.session_db.values.get((old_agent.session_id, "hermes_agy_acp")) is None
+    assert world.mcp.unregisters == [old_agent]
+    close_session(rebuilt)
+    assert world.mcp.unregisters == [old_agent, rebuilt]
+
+
+def test_foreign_agent_steer_does_not_reach_the_owner_prompt(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-steer")
+    world.write({
+        "session_id": "acp-owned-steer",
+        "prompts": [
+            {
+                "permission": {
+                    "id": 9101,
+                    "toolCall": {"name": "read", "kind": "read"},
+                    "options": PERMISSION_OPTIONS,
+                },
+                "stopReason": "end_turn",
+            }
+        ],
+    })
+    proc = ensure(world.agent).proc
+    fork = Agent(session_id=world.agent.session_id)
+    at_permission = threading.Event()
+    release = threading.Event()
+
+    def hold_permission(*_args, **_kwargs):
+        at_permission.set()
+        release.wait(timeout=10)
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", hold_permission)
+    holder: dict = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = prompt(world.agent, proc, "hi", timeout=10)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertions
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert at_permission.wait(timeout=10)
+        assert proc.active_prompt is not None
+        assert session_proc.steer(fork, "sneaky steer") is False
+        release.set()
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert "exc" not in holder, holder.get("exc")
+        assert holder["result"]["stop_reason"] == "end_turn"
+        assert _methods(world.report()).count("session/prompt") == 1
+        # The owner's own steer still reaches its running prompt.
+        assert "sneaky steer" not in _prompt_text(world.report())
+    finally:
+        release.set()
+        if thread.is_alive():
+            thread.join(timeout=5)
+    close_session(world.agent)
+    assert proc.reaped is True
+
+
+def test_rebuilt_agent_takeover_mid_turn_detaches_the_old_child(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-takeover-midturn")
+    world.write({"session_id": "acp-takeover-midturn"})
+    old_agent = world.agent
+    with session_proc.active_turn(old_agent):
+        first = ensure(old_agent)
+        assert first.proc.active_turns == 1
+        assert session_proc.persist_binding(old_agent, first.proc) is True
+        rebuilt = _rebuilt_agent(old_agent)
+        resumed = ensure(rebuilt)
+        # The in-flight child is detached to retire on idle, never clobbered.
+        assert first.proc.retire_on_idle is True
+        assert first.proc.reaped is False
+        assert first.proc.popen.poll() is None
+        assert first.proc.agent_ref is old_agent
+        key = session_proc._map_key(old_agent)
+        with session_proc._GUARD:
+            assert first.proc in session_proc._DETACHED_BY_KEY.get(key, set())
+        assert resumed.proc is not first.proc
+        assert resumed.is_new_session is False
+        assert resumed.proc.agent_ref is rebuilt
+        # The old owner can still cancel its own draining child.
+        session_proc.cancel(old_agent)
+        assert first.proc.cancel_epoch == 1
+        report = world.wait(
+            lambda item: any(
+                note.get("method") == "session/cancel"
+                for note in item.get("notifications") or []
+            )
+        )
+        notes = [
+            item
+            for item in report.get("notifications") or []
+            if item.get("method") == "session/cancel"
+        ]
+        assert notes and notes[0]["params"]["sessionId"] == "acp-takeover-midturn"
+    # Turn exit reaps the drained child and unregisters only its own owner.
+    assert first.proc.popen.poll() is not None
+    assert world.mcp.unregisters == [old_agent]
+    assert resumed.proc.popen.poll() is None
+    assert resumed.proc.reaped is False
+    close_session(rebuilt)
+    assert resumed.proc.popen.poll() is not None
+    assert world.mcp.unregisters == [old_agent, rebuilt]
+
+
+def test_ensure_reuse_inside_active_turn_pins_the_frame(monkeypatch, tmp_path: Path) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-reuse-frame")
+    world.write({"session_id": "acp-reuse-frame"})
+    first = ensure(world.agent)
+    assert first.proc.active_turns == 0
+    with session_proc.active_turn(world.agent):
+        again = ensure(world.agent)
+        assert again.proc is first.proc
+        assert again.is_new_session is False
+        assert first.proc.active_turns == 1
+    assert first.proc.active_turns == 0
+    assert first.proc.popen.poll() is None
+    close_session(world.agent)
+    assert first.proc.popen.poll() is not None
+
+
+def test_foreign_close_session_cannot_pop_a_child_published_after_its_fast_path(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-pop-race")
+    del world.agent
+    owner = Agent(session_id="sess-pop-race")
+    fork = Agent(session_id="sess-pop-race")
+    key = session_proc._map_key(owner)
+    seen: list[Any] = []
+    real_pop = session_proc._pop_for_reap
+
+    def spy(key_arg, *, owner=None):
+        seen.append(owner)
+        return real_pop(key_arg, owner=owner)
+
+    monkeypatch.setattr(session_proc, "_pop_for_reap", spy)
+    popen = _LivePopen()
+    proc = session_proc.Proc(
+        popen=popen,
+        client=None,
+        cwd=str(world.work),
+        dirs_fingerprint="fp",
+        acp_session_id="acp-pop-race",
+        hermes_session_id="sess-pop-race",
+        agent_ref=owner,
+    )
+    holding = threading.Event()
+    release_key = threading.Event()
+    holder_exit = threading.Event()
+
+    def hold_key() -> None:
+        with session_proc._hold_key(key):
+            holding.set()
+            release_key.wait(timeout=10)
+        holder_exit.set()
+
+    holder = threading.Thread(target=hold_key)
+    holder.start()
+    closer: dict = {}
+    try:
+        assert holding.wait(timeout=5)
+        # The fork's fast path sees an empty map and blocks on the key lock.
+        closer["thread"] = threading.Thread(
+            target=lambda: session_proc.close_session(fork)
+        )
+        closer["thread"].start()
+        time.sleep(0.05)
+        session_proc._procs_put(key, proc)
+        assert session_proc._lookup(owner) is proc
+        release_key.set()
+        holder.join(timeout=5)
+        assert holder_exit.is_set()
+        closer["thread"].join(timeout=5)
+        assert not closer["thread"].is_alive()
+        # The locked re-check ran and refused the foreign pop.
+        assert seen == [fork]
+        assert proc.reaped is False
+        assert popen.poll() is None
+        assert session_proc._lookup(owner) is proc
+    finally:
+        release_key.set()
+        holder.join(timeout=5)
+        thread = closer.get("thread")
+        if thread is not None:
+            thread.join(timeout=5)
+        close_session(owner)
+    assert proc.reaped is True
+    assert popen.poll() is not None
+
+
+def test_agy_exited_stderr_tail_scrubs_before_it_bounds(monkeypatch) -> None:
+    secret = "boundary-secret-9f3c2a1b7d4e0c5f8a6b3"  # 40 chars
+    filler = "x" * 350
+    tail = "q" * 380
+    raw = f"{filler}{secret}{tail}"
+    # The old slice point landed inside the secret, so half of it survived.
+    cut = len(raw) - session_proc._AGY_EXITED_STDERR_CHARS
+    assert len(filler) < cut < len(filler) + len(secret)
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        stderr_parts=[raw],
+    )
+    monkeypatch.setattr(
+        session_proc, "_attachment_secret_tuple", lambda _p, *, strict=False: (secret,)
+    )
+    out = session_proc._agy_exited_stderr_tail(proc)
+    assert secret[20:] not in out
+    assert secret not in out
+    assert len(out) <= session_proc._AGY_EXITED_STDERR_CHARS
+    assert "\n" not in out
+
+
+def test_agy_exited_stderr_tail_scrubs_pattern_credentials_and_newlines(monkeypatch) -> None:
+    bearer = "opaque-bearer-9x7z2k"
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        stderr_parts=[f"transport closed\nAuthorization: Bearer {bearer}\n"],
+    )
+    monkeypatch.setattr(
+        session_proc, "_attachment_secret_tuple", lambda _p, *, strict=False: ()
+    )
+    out = session_proc._agy_exited_stderr_tail(proc)
+    assert bearer not in out
+    assert "transport closed" in out
+    assert "\n" not in out
+
+
+def test_agy_exited_stderr_tail_fails_closed_when_secrets_are_unavailable(
+    monkeypatch,
+) -> None:
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        stderr_parts=["child died holding a secret"],
+    )
+
+    def boom(_proc, *, strict=False):
+        raise RuntimeError("attachment unavailable")
+
+    monkeypatch.setattr(session_proc, "_attachment_secret_tuple", boom)
+    assert session_proc._agy_exited_stderr_tail(proc) == "<unavailable>"
+
+
+def test_agy_exited_stderr_tail_fails_closed_when_attachment_secrets_raise(
+    monkeypatch,
+) -> None:
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        attachment={"entry": {"env": []}, "forwarded_secrets": ["raw-secret-value"]},
+        stderr_parts=["child died holding raw-secret-value"],
+    )
+
+    def boom(_attachment):
+        raise RuntimeError("secret extraction failed")
+
+    monkeypatch.setattr(session_proc, "attachment_secrets", boom)
+    assert session_proc._agy_exited_stderr_tail(proc) == "<unavailable>"
+
+
+def test_agy_exited_stderr_tail_fails_closed_on_a_malformed_attachment() -> None:
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        attachment="not-a-mapping",
+        stderr_parts=["child died holding raw-secret-value"],
+    )
+    assert session_proc._agy_exited_stderr_tail(proc) == "<unavailable>"
+
+
+def test_agy_exited_warning_sanitizes_the_child_supplied_version(caplog) -> None:
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+        agy_version="1.0.0\nFORGED where=evil code=99",
+    )
+    caplog.set_level(logging.WARNING, logger="session_proc")
+    error = session_proc._agy_exited(proc, where="startup")
+    assert error.code == "agy_exited:0"
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if "agy exited:" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    message = lines[0]
+    assert "\n" not in message
+    assert "where=startup" in message
+    assert "agy_version=1.0.0 FORGED where=evil code=99" in message
+
+
+def test_agy_exited_error_survives_a_failing_log(monkeypatch) -> None:
+    proc = session_proc.Proc(
+        popen=_LivePopen(),
+        client=None,
+        cwd="/tmp",
+        dirs_fingerprint="fp",
+    )
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("log handler exploded")
+
+    monkeypatch.setattr(session_proc.logger, "warning", boom)
+    error = session_proc._agy_exited(proc, where="prompt")
+    assert error.code == "agy_exited:0"
+
+
+def test_owner_close_session_reaps_after_a_same_agent_model_switch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-switch", model="gemini-4-neon")
+    world.write({"session_id": "acp-owned-switch", "session_models": _sample_session_models()})
+    proc = ensure(world.agent).proc
+    world.agent.model = "claude-sonnet-5-5"
+    switched = ensure(world.agent)
+    assert switched.proc is proc
+    assert switched.is_new_session is False
+    assert proc.agent_ref is world.agent
+    close_session(world.agent)
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+    assert has_live(world.agent) is False
+
+
+def test_close_session_still_reaps_a_child_with_no_recorded_owner(
+    monkeypatch, tmp_path: Path
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-owned-synthetic")
+    world.write({"session_id": "acp-owned-synthetic"})
+    proc = ensure(world.agent).proc
+    proc.agent_ref = None
+    fork = Agent(session_id=world.agent.session_id)
+    close_session(fork)
+    assert proc.reaped is True
+    assert proc.popen.poll() is not None
+
+
+def test_agy_exited_warning_records_state_and_scrubs_the_stderr_tail(
+    monkeypatch, tmp_path: Path, caplog
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-exited-warn")
+    bearer = "opaque-token-value-9f3c"
+    world.write({
+        "session_id": "acp-exited-warn",
+        "die_on": ["session/prompt"],
+        "exit_code": 0,
+        "stderr": (
+            "transport closed by peer\n"
+            f"Authorization: Bearer {bearer}\n"
+            f"bootstrap={world.mcp.bootstrap}\n"
+        ),
+    })
+    proc = ensure(world.agent).proc
+    caplog.set_level(logging.WARNING, logger="session_proc")
+    with pytest.raises(session_proc.AgyExitedError) as exited:
+        prompt(world.agent, proc, "hi", timeout=5)
+    assert exited.value.code == "agy_exited:0"
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "agy exited:" in record.getMessage()
+    ]
+    assert len(lines) == 1
+    message = lines[0]
+    assert "code=0" in message
+    assert "where=prompt" in message
+    assert "agy_version=1.0.0" in message
+    assert "reaped=" in message
+    assert "retire_on_idle=" in message
+    assert "stale=" in message
+    assert "transport closed by peer" in message
+    assert bearer not in message
+    assert world.mcp.bootstrap not in message
+    assert "\n" not in message

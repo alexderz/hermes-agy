@@ -212,7 +212,7 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.14"
+_CLIENT_VERSION = "0.2.15"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -665,6 +665,12 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     should wrap the turn in ``active_turn(agent)`` (as ``runtime.run_turn``
     does). Standalone ``ensure()`` returns the child unpinned so a subsequent
     ``prompt()`` or explicit close owns its teardown.
+
+    A live child started by a different agent object (a rebuilt agent that
+    resumes the same Hermes session) is never adopted, because ``agent_ref`` is
+    also the UDS bridge registration identity: an idle one is reaped under its
+    own owner and a mid-turn one is detached to retire on idle, while this
+    agent starts a fresh child and resumes the persisted ACP thread.
     """
     cwd = _session_cwd(agent)
     extra_dirs = _merged_extra_dirs(cwd)
@@ -683,8 +689,13 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
         pinned_frame: _TurnFrame | None = None
         with _GUARD:
             cand = _PROCS.get(key)
+            # ``agent_ref`` is also the UDS bridge registration identity, so a
+            # child started by another agent object is never adopted: it is
+            # retired below and this agent starts (and resumes) its own child.
+            owner_rotate = cand is not None and not _proc_owned_by(cand, agent)
             if (
                 cand is not None
+                and not owner_rotate
                 and not cand.stale
                 and not cand.retire_on_idle
                 and not cand.reaped
@@ -768,8 +779,12 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                     reap_popped = True
         should_clear_binding = False if cli_rotate else reuse_rejected
         if popped is not None and not should_clear_binding and not cli_rotate:
+            # A healthy replaced child keeps the binding so the new owner can
+            # resume the persisted ACP thread. A stale or dead one cannot be
+            # resumed, so its binding is dropped even when the replacement is a
+            # different agent object (``owner_rotate``).
             only_retiring = (
-                popped.retire_on_idle
+                (popped.retire_on_idle or owner_rotate)
                 and not popped.stale
                 and _alive(popped)
                 and popped.cwd == cwd
@@ -874,7 +889,7 @@ def prompt(
         client = proc.client
         acp_session_id = proc.acp_session_id
         if client is None or not acp_session_id:
-            raise AgyExitedError(_exit_code(proc))
+            raise _agy_exited(proc, where="prompt")
         turn_queue: queue.Queue = queue.Queue()
         state = _ActivePromptState(
             turn_queue=turn_queue,
@@ -1296,7 +1311,7 @@ def _submit_steer(
                 candidates.append(detached)
         for proc in candidates:
             active = proc.active_prompt
-            if active is not None and _alive(proc):
+            if active is not None and _alive(proc) and _proc_owned_by(proc, agent):
                 target_proc = proc
                 target = active
                 break
@@ -1524,17 +1539,23 @@ def cancel(agent: Any) -> None:
     exists. Detached draining children for the same session key are also
     cancelled so overlapping replacement cannot hide an in-flight turn from
     interrupts.
+
+    A child owned by a different live agent object is skipped, because a
+    cancelled ``/btw`` or background-review fork sharing the parent's session
+    id must not cancel the owner's in-flight turn (see ``_proc_owned_by``).
     """
     key = _map_key(agent)
     targets: list[tuple[Proc, _ActivePromptState | None]] = []
     seen: set[int] = set()
     with _GUARD:
         mapped = _PROCS.get(key)
-        if mapped is not None:
+        if mapped is not None and _proc_owned_by(mapped, agent):
             seen.add(id(mapped))
             targets.append((mapped, mapped.active_prompt))
+        elif mapped is not None:
+            logger.debug("cancel skipped a child owned by another agent")
         for detached in _DETACHED_BY_KEY.get(key, ()):
-            if id(detached) not in seen:
+            if id(detached) not in seen and _proc_owned_by(detached, agent):
                 seen.add(id(detached))
                 targets.append((detached, detached.active_prompt))
         for proc, active in targets:
@@ -1587,7 +1608,11 @@ def close_session(agent: Any, *, proc: Proc | None = None) -> None:
     When ``proc`` is provided, only that exact ``Proc`` identity is reaped so
     an ephemeral turn's finalizer never kills a replacement published under the
     same session key. When ``proc`` is ``None``, the currently mapped child for
-    ``agent``'s key is force-reaped as before.
+    ``agent``'s key is force-reaped, unless a different live agent object owns
+    it: ``/btw`` and the background self-review fork finish a shared
+    ``session_id`` turn and close "their" session while the owner is still
+    running, and that close is an idempotent no-op (see
+    ``_proc_owned_by``).
 
     An ephemeral key is dropped from ``_LOCKS`` when this closer is the last
     holder and the process map no longer has that key.
@@ -1596,8 +1621,15 @@ def close_session(agent: Any, *, proc: Proc | None = None) -> None:
         _reap_if_same(agent, proc)
         return
     key = _map_key(agent)
+    # Fast path: a foreign fork's teardown must not queue on ``_hold_key(key)``
+    # while the real owner is inside ``ensure()``.
+    with _GUARD:
+        mapped = _PROCS.get(key)
+        if mapped is not None and not _proc_owned_by(mapped, agent):
+            logger.debug("close_session ignored: child is owned by another agent")
+            return
     with _hold_key(key):
-        mapped = _pop_for_reap(key)
+        mapped = _pop_for_reap(key, owner=agent)
         if mapped is None:
             return
         _reap_proc(agent, mapped, claimed=True)
@@ -1719,8 +1751,27 @@ def _attachment_extra_secrets(proc: Proc | None) -> tuple[str, ...]:
     return tuple(secret for secret in secrets if isinstance(secret, str) and secret)
 
 
-def _attachment_secret_tuple(proc: Proc | None) -> tuple[str, ...]:
-    return _attachment_extra_secrets(proc)
+def _attachment_secret_tuple(proc: Proc | None, *, strict: bool = False) -> tuple[str, ...]:
+    """Exact secrets from a live attachment, or empty when there is none.
+
+    The default path is lenient because it feeds best-effort scrubbing of
+    ordinary text. ``strict`` is for a caller that must not log at all when the
+    secret list is unknown: an unusable attachment raises, and only a genuinely
+    absent attachment yields ``()``.
+    """
+    if proc is None:
+        return ()
+    attachment = getattr(proc, "attachment", None)
+    if attachment is None:
+        return ()
+    if not strict:
+        return _attachment_extra_secrets(proc)
+    if not isinstance(attachment, dict):
+        raise TypeError("attachment is not a mapping")
+    secrets = attachment_secrets(attachment)  # pyright: ignore[reportArgumentType]
+    if isinstance(secrets, str):
+        return (secrets,) if secrets else ()
+    return tuple(secret for secret in secrets if isinstance(secret, str) and secret)
 
 
 def _scrub_outbound_text(text: str, extra_secrets: tuple[str, ...] = ()) -> str:
@@ -2331,7 +2382,7 @@ def _ephemeral_prompt(
 ) -> dict[str, Any]:
     client = proc.client
     if client is None or not proc.acp_session_id:
-        raise AgyExitedError(_exit_code(proc))
+        raise _agy_exited(proc, where="ephemeral_prompt")
     side: queue.Queue = queue.Queue()
     previous = client.register_queue(side)
     if previous is not None:
@@ -2995,7 +3046,7 @@ def _start(
                 proc.starting = False
                 _pin_proc_to_active_turn_locked(key, proc)
         if was_reaped:
-            raise AgyExitedError(_exit_code(proc))
+            raise _agy_exited(proc, where="startup")
         return EnsureResult(proc, is_new)
     except Exception:
         should_reap = False
@@ -3139,11 +3190,11 @@ def _try_existing(
         result = _request(proc, method, params, timeout, terminal=False)
     except AcpRpcError:
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where=method)
         return None
     except TimeoutError:
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where=method)
         return None
     _pull_warnings(proc, proc.warn_queue)
     return result if isinstance(result, dict) else {}
@@ -3404,13 +3455,13 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
             return
         except AcpRpcError as exc:
             if not _alive(proc):
-                _raise_dead(proc)
+                _raise_dead(proc, where="session/set_model")
             message = exc.rpc_message or str(exc)
             if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
                 raise AuthRequiredError() from exc
         except TimeoutError:
             if not _alive(proc):
-                _raise_dead(proc)
+                _raise_dead(proc, where="session/set_model")
             raise
         model_value = family or model_id
         result = _request(
@@ -3486,7 +3537,7 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
         return True
     except AcpRpcError as exc:
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where="session/set_config_option")
         message = exc.rpc_message or str(exc)
         if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
             raise AuthRequiredError() from exc
@@ -3494,7 +3545,7 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
         return False
     except TimeoutError:
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where="session/set_config_option")
         raise
 
 
@@ -3509,22 +3560,22 @@ def _request(
     _raise_if_startup_cancelled(proc)
     client = proc.client
     if client is None:
-        _raise_dead(proc)
+        _raise_dead(proc, where=method)
     try:
         result = client.request(method, params, timeout)
     except AcpRpcError as exc:
         _raise_if_startup_cancelled(proc)
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where=method)
         if terminal:
             _raise_rpc(proc, method, exc)
         raise
     except (EOFError, ConnectionError, BrokenPipeError):
-        _raise_dead(proc)
+        _raise_dead(proc, where=method)
     except TimeoutError:
         _raise_if_startup_cancelled(proc)
         if not _alive(proc):
-            _raise_dead(proc)
+            _raise_dead(proc, where=method)
         raise
     _raise_if_startup_cancelled(proc)
     if not isinstance(result, dict):
@@ -3556,7 +3607,79 @@ def _raise_rpc(proc: Proc, method: str, exc: AcpRpcError) -> None:
     raise AcpRejectedError(method, rpc_code=rpc_code, detail=message) from exc
 
 
-def _raise_dead(proc: Proc) -> None:
+_AGY_EXITED_STDERR_CHARS = 400
+_AGY_EXITED_VERSION_CHARS = 64
+
+
+def _agy_exited_stderr_tail(proc: Proc) -> str:
+    """One bounded, single-line, secret-scrubbed stderr tail for a warning.
+
+    Scrub first, bound afterwards: slicing or collapsing whitespace before
+    redaction could cut a pattern credential in half or hide one that spans a
+    newline, and the log line would then carry the rest of it verbatim.
+    """
+    try:
+        raw = _stderr_text(proc)
+    except Exception:
+        return "<unavailable>"
+    if not isinstance(raw, str) or not raw.strip():
+        return "<empty>"
+    try:
+        secrets = _attachment_secret_tuple(proc, strict=True)
+    except Exception:
+        # An unknown secret list must never reach the log verbatim.
+        return "<unavailable>"
+    try:
+        scrub = _scrub_log_text(raw, secrets)
+    except Exception:
+        return "<unavailable>"
+    if not isinstance(scrub, str) or not scrub.strip():
+        return "<unavailable>"
+    return " ".join(scrub.split())[-_AGY_EXITED_STDERR_CHARS:] or "<empty>"
+
+
+def _agy_exited(proc: Proc, *, where: str) -> AgyExitedError:
+    """Build ``AgyExitedError`` for ``proc`` after one structured warning log.
+
+    A bare exit code said nothing about why the child went away, so every
+    dead-child path records the child's teardown state and a bounded
+    secret-scrubbed stderr tail. Only child diagnostics are logged, never the
+    prompt or a credential value. The child-supplied version string is
+    collapsed to one bounded line so a newline in it cannot forge log rows,
+    and the log itself can never mask the error it was meant to explain.
+    """
+    try:
+        code = _exit_code(proc)
+    except Exception:
+        code = -1
+    try:
+        with _GUARD:
+            version = getattr(proc, "agy_version", "")
+            reaped = bool(getattr(proc, "reaped", False))
+            retire_on_idle = bool(getattr(proc, "retire_on_idle", False))
+            stale = bool(getattr(proc, "stale", False))
+        version_text = " ".join(str(version or "").split())[:_AGY_EXITED_VERSION_CHARS]
+        logger.warning(
+            "agy exited: code=%s where=%s agy_version=%s reaped=%s retire_on_idle=%s "
+            "stale=%s stderr=%s",
+            code,
+            where,
+            version_text or "<unknown>",
+            reaped,
+            retire_on_idle,
+            stale,
+            _agy_exited_stderr_tail(proc),
+        )
+    except Exception:
+        try:
+            logger.debug("agy exit warning failed", exc_info=True)
+        except Exception:
+            # A broken log handler must never mask the error being reported.
+            pass
+    return AgyExitedError(code)
+
+
+def _raise_dead(proc: Proc, *, where: str = "prompt") -> None:
     # Stdout EOF can win the race against the stderr reader. Wait until that
     # reader finishes, or for the process exit that closes the pipe.
     _exit_code(proc)
@@ -3567,7 +3690,7 @@ def _raise_dead(proc: Proc) -> None:
     reason, _eligible = classify_error_text(text)
     if reason in _RATE_REASONS:
         raise TransportSignal(reason)
-    raise AgyExitedError(_exit_code(proc))
+    raise _agy_exited(proc, where=where)
 
 
 def _positive_ceiling(value: Any, idle: float) -> float | None:
@@ -5158,8 +5281,31 @@ def _reap_if_same(agent: Any, proc: Proc) -> None:
         _reap_proc(agent, proc, claimed=True)
 
 
-def _pop_for_reap(key: tuple[str, str]) -> Proc | None:
+def _proc_owned_by(proc: Proc, agent: Any) -> bool:
+    """True when ``agent`` may close or cancel ``proc`` under its session key.
+
+    A Hermes session id is not unique to one ``AIAgent``: ``/btw`` and the
+    background self-review fork reuse the parent's ``session_id`` while the
+    parent's turn is still running, so ``_PROCS[key]`` names a child that the
+    fork does not own. ``agent_ref`` is ``None`` for a synthetic child or one
+    already released, and those stay actionable; a child owned by a different
+    live agent object belongs to that agent alone.
+    """
+    owner = proc.agent_ref
+    return owner is None or owner is agent
+
+
+def _pop_for_reap(key: tuple[str, str], *, owner: Any = None) -> Proc | None:
+    """Pop this key's mapped child for reaping, honouring ``owner``.
+
+    Must be called while the caller holds ``_hold_key(key)``. ``owner`` is
+    re-checked atomically under ``_GUARD``, so a fork that finished while the
+    real owner was inside ``ensure()`` cannot pop a child it does not own.
+    """
     with _GUARD:
+        current = _PROCS.get(key)
+        if owner is not None and current is not None and not _proc_owned_by(current, owner):
+            return None
         proc = _pop_proc_locked(key)
         if proc is None or proc.reaped:
             return None
