@@ -58,10 +58,13 @@ __all__ = [
     "resolve_acp_mode",
     "plugin_config_flag",
     "resolve_allowed_surfaces",
+    "resolve_child_memory_max_mb",
     "resolve_cli_spawn_options",
     "resolve_env_passthrough",
+    "resolve_idle_reap_seconds",
     "resolve_prompt_timeout",
     "resolve_prompt_max_timeout",
+    "resolve_scope_isolation",
     "parse_session_config",
     "should_forward_mcp_servers",
     "should_include_project_dirs",
@@ -1087,6 +1090,126 @@ def resolve_prompt_max_timeout(
             continue
         parsed = _configured_timeout_float(container.get("prompt_max_timeout"), allow_zero=True)
         return parsed if parsed is not None else float(default)
+    return float(default)
+
+
+_MIN_CHILD_MEMORY_MAX_MB = 64
+_DISABLE_TOKENS = frozenset({"0", "false", "no", "off"})
+
+
+def resolve_scope_isolation(config: dict[str, Any] | None = None) -> bool:
+    """Whether Linux ``agy acp`` spawns should run in a transient user systemd scope.
+
+    Checks ``HERMES_AGY_SCOPE_ISOLATION`` first, then plugin config
+    ``scope_isolation`` (all standard lookup locations). Defaults to ``True``.
+    """
+    env_raw = os.environ.get("HERMES_AGY_SCOPE_ISOLATION")
+    if isinstance(env_raw, str) and env_raw.strip():
+        lowered = env_raw.strip().lower()
+        if lowered in _SAFE_MODE_VALUES:
+            return True
+        if lowered in _FALSY_FLAGS:
+            return False
+    return _plugin_config_bool("scope_isolation", default=True, config=config)
+
+
+def _parse_child_memory_max_mb(value: Any) -> tuple[bool, int | None]:
+    """Parse ``child_memory_max_mb`` into ``(recognized, mb_or_zero)``.
+
+    Returns ``(True, 0)`` when explicitly disabled (``0``/``false``/``no``/``off``),
+    ``(True, mb)`` for an integer ``>= 64``, and ``(False, None)`` when unset or
+    invalid (caller falls back to the auto-computed default).
+    """
+    if value is None:
+        return (False, None)
+    if isinstance(value, bool):
+        if value is False:
+            return (True, 0)
+        logger.warning("ignoring invalid child_memory_max_mb=True; expected integer >= %d or 0/false/off", _MIN_CHILD_MEMORY_MAX_MB)
+        return (False, None)
+    if isinstance(value, int):
+        if value == 0:
+            return (True, 0)
+        if value >= _MIN_CHILD_MEMORY_MAX_MB:
+            return (True, value)
+        logger.warning("ignoring invalid child_memory_max_mb=%r; expected 0 or >= %d MiB", value, _MIN_CHILD_MEMORY_MAX_MB)
+        return (False, None)
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return (False, None)
+        if cleaned in _DISABLE_TOKENS:
+            return (True, 0)
+        try:
+            parsed = int(cleaned)
+        except ValueError:
+            logger.warning("ignoring invalid child_memory_max_mb=%r; expected 0/false/off or integer >= %d", value, _MIN_CHILD_MEMORY_MAX_MB)
+            return (False, None)
+        if parsed == 0:
+            return (True, 0)
+        if parsed >= _MIN_CHILD_MEMORY_MAX_MB:
+            return (True, parsed)
+        logger.warning("ignoring invalid child_memory_max_mb=%r; expected 0 or >= %d MiB", value, _MIN_CHILD_MEMORY_MAX_MB)
+        return (False, None)
+    logger.warning("ignoring invalid child_memory_max_mb=%r; expected 0/false/off or integer >= %d", value, _MIN_CHILD_MEMORY_MAX_MB)
+    return (False, None)
+
+
+def resolve_child_memory_max_mb(config: dict[str, Any] | None = None) -> int | None:
+    """Resolve configured per-scope ``MemoryMax`` in MiB.
+
+    Returns ``0`` when explicitly disabled (``0``/``false``/``off``), an integer
+    ``>= 64`` when explicitly configured, or ``None`` when unset/invalid (caller
+    computes the host-scaled default). Checks ``HERMES_AGY_CHILD_MEMORY_MAX_MB``
+    before plugin config ``child_memory_max_mb``.
+    """
+    env_raw = os.environ.get("HERMES_AGY_CHILD_MEMORY_MAX_MB")
+    if isinstance(env_raw, str) and env_raw.strip():
+        ok, parsed = _parse_child_memory_max_mb(env_raw)
+        if ok:
+            return parsed
+    status, value = _plugin_config_lookup("child_memory_max_mb", config=config)
+    if status == "present":
+        ok, parsed = _parse_child_memory_max_mb(value)
+        if ok:
+            return parsed
+    return None
+
+
+def _parse_idle_reap_seconds(value: Any) -> float | None:
+    """Parse ``idle_reap_seconds``: ``0``/``false``/``off`` -> ``0.0``, positive finite float -> float, else ``None``."""
+    if value is False:
+        return 0.0
+    if value is True or value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in _DISABLE_TOKENS:
+            return 0.0
+    return _configured_timeout_float(value, allow_zero=True)
+
+
+def resolve_idle_reap_seconds(
+    *, default: float = 900.0, config: dict[str, Any] | None = None
+) -> float:
+    """Resolve idle child reap timeout in seconds; ``0.0`` disables idle reaping.
+
+    Checks ``HERMES_AGY_IDLE_REAP_SECONDS`` before plugin config
+    ``idle_reap_seconds`` (all standard lookup locations). Defaults to ``900.0``
+    seconds (15 minutes).
+    """
+    env_raw = os.environ.get("HERMES_AGY_IDLE_REAP_SECONDS")
+    if isinstance(env_raw, str) and env_raw.strip():
+        parsed = _parse_idle_reap_seconds(env_raw)
+        if parsed is not None:
+            return parsed
+    status, value = _plugin_config_lookup("idle_reap_seconds", config=config)
+    if status == "present":
+        parsed = _parse_idle_reap_seconds(value)
+        if parsed is not None:
+            return parsed
     return float(default)
 
 

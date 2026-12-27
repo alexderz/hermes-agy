@@ -121,6 +121,23 @@ except ImportError:
     )
 
 try:
+    from .scope_isolation import (
+        invalidate_probe_if_bus_lost,
+        stop_scope_unit,
+        sweep_dead_agy_scopes_once,
+        systemd_user_bus_env,
+        wrap_spawn_if_enabled,
+    )
+except ImportError:
+    from scope_isolation import (
+        invalidate_probe_if_bus_lost,
+        stop_scope_unit,
+        sweep_dead_agy_scopes_once,
+        systemd_user_bus_env,
+        wrap_spawn_if_enabled,
+    )
+
+try:
     from .session_config import (
         ACP_MODES,
         ACP_THOUGHT_LEVELS,
@@ -131,9 +148,12 @@ try:
         parse_session_config,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_child_memory_max_mb,
         resolve_cli_spawn_options,
+        resolve_idle_reap_seconds,
         resolve_prompt_max_timeout,
         resolve_prompt_timeout,
+        resolve_scope_isolation,
         resolve_thought_level,
         should_forward_mcp_servers,
         should_include_project_dirs,
@@ -150,9 +170,12 @@ except ImportError:
         parse_session_config,
         prompt_fingerprint,
         resolve_acp_mode,
+        resolve_child_memory_max_mb,
         resolve_cli_spawn_options,
+        resolve_idle_reap_seconds,
         resolve_prompt_max_timeout,
         resolve_prompt_timeout,
+        resolve_scope_isolation,
         resolve_thought_level,
         should_forward_mcp_servers,
         should_include_project_dirs,
@@ -181,6 +204,7 @@ __all__ = [
     "list_commands",
     "persist_binding",
     "prompt",
+    "reap_idle_procs",
     "steer",
 ]
 
@@ -212,7 +236,10 @@ _INITIAL_PROMPT_WRITE_TIMEOUT = 30.0
 _CANCEL_WRITE_TIMEOUT = 0.25
 REAP_WAIT_SECONDS = 3.0
 SESSION_CLOSE_TIMEOUT = 3.0
-_CLIENT_VERSION = "0.2.15"
+IDLE_REAP_SECONDS = 900.0
+_DEFAULT_IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
+_IDLE_REAPER_MAX_POLL_SECONDS = 30.0
+_CLIENT_VERSION = "0.2.16"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -247,6 +274,8 @@ _LOCKS: dict[tuple[str, str], threading.RLock] = {}
 _LOCK_REFS: dict[tuple[str, str], int] = {}
 _ACTIVE_KEYS: dict[tuple[str, str], int] = {}
 _UNLOAD_EPOCH: int = 0
+_IDLE_REAPER_THREAD: threading.Thread | None = None
+_IDLE_REAPER_STOP: threading.Event | None = None
 _TURN_LOCAL = threading.local()
 
 
@@ -405,6 +434,8 @@ class Proc:
     last_context_used: int | None = None
     last_context_window: int | None = None
     idle_delivery: Any = None
+    scope_unit: str | None = None
+    last_activity_monotonic: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -548,6 +579,7 @@ def _exit_turn_frame(agent: Any, frames: list[_TurnFrame], frame: _TurnFrame) ->
             _ACTIVE_KEYS.pop(key, None)
         for p in frame.pinned_procs:
             p.active_turns = max(p.active_turns - 1, 0)
+            p.last_activity_monotonic = time.monotonic()
             if frame.close_on_exit or frame.enter_epoch != _UNLOAD_EPOCH:
                 p.retire_on_idle = True
             if (
@@ -721,9 +753,11 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                 if prompt_ok and current.cli_fingerprint == cli_fp:
                     _select_model(agent, current, model_id)
                     _apply_session_mode(agent, current)
+                    _touch_activity(current)
                     if pinned_for_reuse:
                         with _GUARD:
                             current.active_turns = max(current.active_turns - 1, 0)
+                            current.last_activity_monotonic = time.monotonic()
                             pinned_for_reuse = False
                     return EnsureResult(current, False)
                 if prompt_ok:
@@ -902,6 +936,7 @@ def prompt(
                 state.cancel_event.set()
                 state.cancelled = True
             proc.active_prompt = state
+            proc.last_activity_monotonic = time.monotonic()
         try:
             if proc.warn_queue is not None:
                 _pull_warnings(proc, proc.warn_queue)
@@ -1093,6 +1128,7 @@ def prompt(
             with _GUARD:
                 if proc.active_prompt is state:
                     proc.active_prompt = None
+                proc.last_activity_monotonic = time.monotonic()
             set_cancel = getattr(client, "set_turn_cancel_event", None)
             if callable(set_cancel):
                 try:
@@ -2286,6 +2322,7 @@ def _on_idle_event(proc: Proc, kind: str, payload: Any) -> None:
 
 
 def _apply_live_update(proc: Proc, params: Any) -> None:
+    _touch_activity(proc)
     if not isinstance(params, dict):
         return
     nested = params.get("update")
@@ -2518,6 +2555,7 @@ def _ephemeral_proc(cwd: str):
             dirs_fingerprint="",
             warn_queue=warn_queue,
             cli_fingerprint=resolve_cli_spawn_options().fingerprint(),
+            scope_unit=getattr(popen, "_hermes_agy_scope_unit", None),
         )
         setter = getattr(client, "set_idle_handler", None)
         if callable(setter):
@@ -2545,6 +2583,12 @@ def _ephemeral_proc(cwd: str):
                     logger.debug("closing partial ephemeral client failed", exc_info=True)
             if popen is not None:
                 _terminate_group(popen)
+                ephemeral_scope = getattr(popen, "_hermes_agy_scope_unit", None)
+                if ephemeral_scope:
+                    try:
+                        stop_scope_unit(ephemeral_scope, no_block=True)
+                    except Exception:
+                        logger.debug("stopping partial ephemeral scope failed", exc_info=True)
 
 
 def _note_compaction(agent: Any, outcome: dict) -> None:
@@ -2860,6 +2904,7 @@ def close_all(*, defer_active: bool = False) -> None:
     """
     clear_viewer_prompts()
     _reset_active_drains()
+    _stop_idle_reaper()
     global _UNLOAD_EPOCH
     if defer_active:
         idle_to_reap: list[tuple[tuple[str, str], Proc]] = []
@@ -3017,9 +3062,11 @@ def _start(
             mcp_fingerprint=mcp_fp,
             cli_fingerprint=cli_fp,
             idle_delivery=startup,
+            scope_unit=getattr(popen, "_hermes_agy_scope_unit", None),
         )
         # Visible to cancel() before initialize/resume/load/new/set_model block.
         _procs_put(key, proc, start_epoch=start_epoch)
+        _start_idle_reaper_if_needed()
         published = True
         _start_stderr(proc)
         _initialize(proc)
@@ -3044,6 +3091,7 @@ def _start(
                 was_reaped = True
             else:
                 proc.starting = False
+                proc.last_activity_monotonic = time.monotonic()
                 _pin_proc_to_active_turn_locked(key, proc)
         if was_reaped:
             raise _agy_exited(proc, where="startup")
@@ -3658,6 +3706,13 @@ def _agy_exited(proc: Proc, *, where: str) -> AgyExitedError:
             reaped = bool(getattr(proc, "reaped", False))
             retire_on_idle = bool(getattr(proc, "retire_on_idle", False))
             stale = bool(getattr(proc, "stale", False))
+            starting = bool(getattr(proc, "starting", False))
+            scope_unit = getattr(proc, "scope_unit", None)
+        if scope_unit and starting and code != 0:
+            try:
+                invalidate_probe_if_bus_lost(systemd_user_bus_env())
+            except Exception:
+                logger.debug("checking user bus after scoped startup exit failed", exc_info=True)
         version_text = " ".join(str(version or "").split())[:_AGY_EXITED_VERSION_CHARS]
         logger.warning(
             "agy exited: code=%s where=%s agy_version=%s reaped=%s retire_on_idle=%s "
@@ -4585,6 +4640,7 @@ def _drain_turn(
                 _await_active_writers(_compute_settle_deadline(idle_deadline))
                 return _finish_turn({"stopReason": "cancelled"})
             if kind == "steer":
+                _touch_activity(proc)
                 _flush_pending_steer_projections()
                 steer_id = event[1] if len(event) > 1 else None
                 steer_text = event[2] if len(event) > 2 else ""
@@ -4592,6 +4648,7 @@ def _drain_turn(
                     projector.on_user_steer(steer_text, steer_id=steer_id)
                 continue
             if kind == "permission":
+                _touch_activity(proc)
                 if state is not None:
                     with state.lock:
                         state.activity_epoch += 1
@@ -4612,6 +4669,7 @@ def _drain_turn(
                 ).start()
                 continue
             if kind == "update":
+                _touch_activity(proc)
                 if state is not None:
                     with state.lock:
                         state.activity_epoch += 1
@@ -4854,18 +4912,44 @@ def _spawn(
         agy = found
     flags = list(cli_argv) if cli_argv is not None else list(resolve_cli_spawn_options().argv())
     argv = [agy, "acp", *[str(part) for part in flags], *[str(part) for part in add_dirs_argv]]
+    env = child_env()
+    scope_enabled = resolve_scope_isolation()
+    scope_unit: str | None = None
+    if scope_enabled:
+        if agy_bin:
+            has_sep = os.path.sep in agy or (bool(os.path.altsep) and os.path.altsep in agy)
+            if has_sep:
+                if not os.path.exists(agy):
+                    raise AgyNotFoundError()
+            elif not os.path.exists(agy) and not shutil.which(agy):
+                raise AgyNotFoundError()
+        memory_max_mb = resolve_child_memory_max_mb()
+        argv, env, scope_unit = wrap_spawn_if_enabled(
+            argv,
+            env,
+            enabled=True,
+            memory_max_mb=memory_max_mb,
+        )
+        if scope_unit is not None:
+            sweep_dead_agy_scopes_once()
     try:
-        return subprocess.Popen(
+        popen = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=child_env(),
+            env=env,
             start_new_session=True,
             bufsize=0,
         )
     except FileNotFoundError as exc:
         raise AgyNotFoundError() from exc
+    if scope_unit is not None:
+        try:
+            setattr(popen, "_hermes_agy_scope_unit", scope_unit)
+        except AttributeError:
+            pass
+    return popen
 
 
 def _start_stderr(proc: Proc) -> None:
@@ -5174,6 +5258,13 @@ def _reap_proc(agent: Any, proc: Proc, *, claimed: bool = False) -> None:
                 logger.debug("closing the ACP client failed", exc_info=True)
             proc.client = None
         _terminate_group(proc.popen)
+        scope_unit = proc.scope_unit
+        if scope_unit:
+            proc.scope_unit = None
+            try:
+                stop_scope_unit(scope_unit, no_block=True)
+            except Exception:
+                logger.debug("stopping agy systemd scope failed", exc_info=True)
         att = proc.attachment
         if isinstance(att, dict):
             try:
@@ -5462,6 +5553,179 @@ def _procs_discard(key: tuple[str, str], proc: Proc) -> None:
 def _procs_keys() -> list[tuple[str, str]]:
     with _GUARD:
         return list(_PROCS)
+
+
+def _touch_activity(proc: Proc) -> None:
+    proc.last_activity_monotonic = time.monotonic()
+
+
+def _configured_idle_reap_seconds() -> float:
+    """Resolve effective idle reap threshold in seconds; ``0.0`` disables."""
+    if isinstance(IDLE_REAP_SECONDS, bool):
+        return 0.0
+    if IDLE_REAP_SECONDS != _DEFAULT_IDLE_REAP_SECONDS:
+        try:
+            parsed = float(IDLE_REAP_SECONDS)
+        except (TypeError, ValueError):
+            return 0.0
+        return parsed if math.isfinite(parsed) and parsed > 0.0 else 0.0
+    return resolve_idle_reap_seconds(default=IDLE_REAP_SECONDS)
+
+
+def _is_proc_idle_eligible_locked(
+    key: tuple[str, str],
+    proc: Proc,
+    *,
+    now: float,
+    threshold: float,
+) -> bool:
+    if _PROCS.get(key) is not proc:
+        return False
+    if proc.reaped or proc.starting:
+        return False
+    if proc.active_turns > 0 or proc.active_prompt is not None:
+        return False
+    if _ACTIVE_KEYS.get(key, 0) > 0:
+        return False
+    sid = _viewer_session_key(proc.hermes_session_id)
+    if sid and _viewer_session_open_locked(sid):
+        return False
+    return (now - proc.last_activity_monotonic) >= threshold
+
+
+def reap_idle_procs(*, idle_seconds: float | None = None, now: float | None = None) -> int:
+    """Reap truly idle ``_PROCS`` entries while preserving persisted ACP bindings.
+
+    Never touches a child with an active turn, an open prompt, an active
+    ``ensure()``/key-lock holder, or a startup in progress. Reaping unregisters
+    the exact ``proc.agent_ref`` UDS bridge registration and leaves the
+    persisted ``hermes_agy_acp`` thread binding intact so the next turn resumes
+    the same Antigravity thread seamlessly via ``session/resume``.
+    """
+    if idle_seconds is None:
+        threshold = _configured_idle_reap_seconds()
+    else:
+        try:
+            threshold = float(idle_seconds)
+        except (TypeError, ValueError):
+            return 0
+    if not math.isfinite(threshold) or threshold <= 0.0:
+        return 0
+    snapshot_now = time.monotonic() if now is None else float(now)
+    candidates: list[tuple[tuple[str, str], Proc]] = []
+    with _GUARD:
+        for key, proc in list(_PROCS.items()):
+            if _LOCK_REFS.get(key, 0) > 0:
+                continue
+            if _is_proc_idle_eligible_locked(key, proc, now=snapshot_now, threshold=threshold):
+                candidates.append((key, proc))
+
+    reaped = 0
+    for key, proc in candidates:
+        lock: threading.RLock | None = None
+        with _GUARD:
+            if _LOCK_REFS.get(key, 0) > 0:
+                continue
+            lock = _LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                _LOCKS[key] = lock
+            if not lock.acquire(blocking=False):
+                continue
+            _LOCK_REFS[key] = _LOCK_REFS.get(key, 0) + 1
+        try:
+            popped: Proc | None = None
+            idle_age = 0.0
+            check_now = time.monotonic() if now is None else float(now)
+            with _GUARD:
+                if _is_proc_idle_eligible_locked(key, proc, now=check_now, threshold=threshold):
+                    _pop_proc_locked(key, proc)
+                    _discard_detached_by_key_locked(key, proc)
+                    _DETACHED_PROCS.add(proc)
+                    proc.reaped = True
+                    popped = proc
+                    idle_age = check_now - proc.last_activity_monotonic
+            if popped is not None:
+                logger.info(
+                    "reaping idle agy child after %.1fs of inactivity (ACP binding preserved)",
+                    idle_age,
+                )
+                try:
+                    _reap_proc(_AgentKey(key[1]), popped, claimed=True)
+                except Exception:
+                    logger.debug("idle reap of agy child failed", exc_info=True)
+                reaped += 1
+        finally:
+            lock.release()
+            _release_key_ref(key)
+    return reaped
+
+
+def _idle_reaper_loop(stop_event: threading.Event) -> None:
+    global _IDLE_REAPER_THREAD, _IDLE_REAPER_STOP
+    try:
+        while not stop_event.is_set():
+            threshold = _configured_idle_reap_seconds()
+            if threshold <= 0.0:
+                with _GUARD:
+                    if _IDLE_REAPER_STOP is stop_event:
+                        _IDLE_REAPER_STOP = None
+                        _IDLE_REAPER_THREAD = None
+                return
+            with _GUARD:
+                if not _PROCS:
+                    if _IDLE_REAPER_STOP is stop_event:
+                        _IDLE_REAPER_STOP = None
+                        _IDLE_REAPER_THREAD = None
+                    return
+            poll = min(max(threshold / 2.0, 0.05), _IDLE_REAPER_MAX_POLL_SECONDS)
+            if stop_event.wait(poll):
+                return
+            try:
+                reap_idle_procs()
+            except Exception:
+                logger.debug("background idle reap sweep failed", exc_info=True)
+    finally:
+        with _GUARD:
+            if _IDLE_REAPER_STOP is stop_event:
+                _IDLE_REAPER_STOP = None
+                _IDLE_REAPER_THREAD = None
+
+
+def _start_idle_reaper_if_needed() -> None:
+    global _IDLE_REAPER_THREAD, _IDLE_REAPER_STOP
+    if _configured_idle_reap_seconds() <= 0.0:
+        return
+    with _GUARD:
+        if _IDLE_REAPER_STOP is not None:
+            return
+        stop_event = threading.Event()
+        thread = threading.Thread(
+            target=_idle_reaper_loop,
+            args=(stop_event,),
+            name="hermes-agy-idle-reaper",
+            daemon=True,
+        )
+        _IDLE_REAPER_STOP = stop_event
+        _IDLE_REAPER_THREAD = thread
+    try:
+        thread.start()
+    except Exception:
+        with _GUARD:
+            if _IDLE_REAPER_STOP is stop_event:
+                _IDLE_REAPER_STOP = None
+                _IDLE_REAPER_THREAD = None
+        logger.debug("starting idle reaper thread failed", exc_info=True)
+
+
+def _stop_idle_reaper() -> None:
+    global _IDLE_REAPER_THREAD, _IDLE_REAPER_STOP
+    with _GUARD:
+        stop_event = _IDLE_REAPER_STOP
+        _IDLE_REAPER_STOP = None
+        _IDLE_REAPER_THREAD = None
+    if stop_event is not None:
+        stop_event.set()
 
 
 atexit.register(close_all)

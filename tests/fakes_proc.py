@@ -230,6 +230,7 @@ def boot(
     slot: dict[str, str | None] | None = None,
     activate_which: bool = True,
     store: Any | None = None,
+    scope_isolation: bool = False,
 ) -> World:
     """Install patches and return a world whose ``agy`` is the fake child."""
     import mcp_attach
@@ -264,6 +265,8 @@ def boot(
     if activate_which or which_slot.get("bin") is None:
         which_slot["bin"] = str(binary)
     monkeypatch.setenv("HERMES_HOME", str(home_path))
+    if not scope_isolation:
+        monkeypatch.setenv("HERMES_AGY_SCOPE_ISOLATION", "0")
     monkeypatch.setattr(session_proc, "resolve_agent_cwd", lambda: work_path)
     monkeypatch.setattr(
         session_proc.shutil,

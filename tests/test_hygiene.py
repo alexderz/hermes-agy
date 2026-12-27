@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,7 @@ _PRODUCT = (
     "project_dirs.py",
     "prompt_blocks.py",
     "runtime.py",
+    "scope_isolation.py",
     "session_config.py",
     "session_proc.py",
     "turn_accounting.py",
@@ -272,7 +274,7 @@ def test_license_and_project_metadata() -> None:
 
     project = _read(_ROOT / "pyproject.toml")
     assert 'name = "hermes-agy"' in project
-    assert 'version = "0.2.15"' in project
+    assert 'version = "0.2.16"' in project
     assert 'license = "MIT"' in project
     assert 'requires-python = ">=3.11"' in project
     assert "dependencies = []" in project
@@ -284,11 +286,11 @@ def test_plugin_yaml_matches_lld_and_validates() -> None:
     manifest = _load_yaml(_ROOT / "plugin.yaml")
     assert manifest["name"] == "hermes-agy"
     assert manifest["manifest_version"] == 2
-    assert manifest["version"] == "0.2.15"
+    assert manifest["version"] == "0.2.16"
     assert manifest["kind"] == "standalone"
     assert manifest["description"] == (
         "Delegated Antigravity ACP provider. Antigravity stays the agent. "
-        "Hermes hosts Hermes tools and approvals. Fork-only for v0.2.15 "
+        "Hermes hosts Hermes tools and approvals. Fork-only for v0.2.16 "
         "(upstream catalog PR held): requires alexderz/hermes-agent (>=0.23.4); "
         "stock upstream NousResearch/hermes-agent (including v0.23.6) lacks "
         "agent.delegated_runtime and agent.delegated_mcp_scope until upstream "
@@ -314,7 +316,7 @@ def test_plugin_yaml_matches_lld_and_validates() -> None:
     assert private == [], private
 
 
-def test_catalog_entry_matches_plugin_and_schema() -> None:
+def test_catalog_entry_matches_plugin_and_schema(tmp_path: Path) -> None:
     plugin = _load_yaml(_ROOT / "plugin.yaml")
     entry = _load_yaml(_ROOT / "catalog-entry.yaml")
     assert entry["name"] == "hermes-agy"
@@ -327,7 +329,7 @@ def test_catalog_entry_matches_plugin_and_schema() -> None:
     assert entry["requires_hermes"] == ">=0.23.4"
     assert entry["requires_hermes"] == plugin["requires_hermes"]
     assert entry["docs_url"] == "https://github.com/alexderz/hermes-agy#readme"
-    assert entry["version"] == "0.2.15"
+    assert entry["version"] == "0.2.16"
     assert entry["version"] == plugin["version"]
     assert entry["readme"] is True
     assert entry["platforms"] == ["linux", "macos"]
@@ -362,5 +364,7 @@ def test_catalog_entry_matches_plugin_and_schema() -> None:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    errors, _warnings = module.validate_file(_ROOT / "catalog-entry.yaml")
+    staged = tmp_path / f"{entry['name']}.yaml"
+    shutil.copyfile(_ROOT / "catalog-entry.yaml", staged)
+    errors, _warnings = module.validate_file(staged)
     assert errors == []
