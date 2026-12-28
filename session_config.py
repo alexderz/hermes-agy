@@ -90,7 +90,8 @@ HERMES_TOOL_GUIDANCE: str = (
     "- Skills & external MCP/connectors: skills_list/skill_view; tool_search/tool_describe/tool_call.\n"
     "- Subagents: delegate_task for Hermes-tracked work; native invoke_subagent OK for quick in-turn read-only research.\n"
     "- Never leave native run_command background tasks running at turn end (they hold session/prompt open silently until idle timeout; use delegate_task for async multi-minute work).\n"
-    "- Files, shell, search_web: native tools."
+    "- Files, shell, search_web: native tools.\n"
+    "- Remote machines: when hermes-tools exposes remote_* tools, use remote_machines/remote_exec/remote_read_file/remote_write_file/remote_patch/remote_search_files/remote_process (never manual ssh escaping)."
 )
 
 _PLUGIN_NAME = "hermes-agy"
@@ -724,7 +725,9 @@ def _forwarded_entry(raw_name: Any, raw_cfg: Any) -> tuple[dict[str, Any] | None
     if not isinstance(raw_name, str) or not raw_name.strip():
         return (None, [])
     name = raw_name.strip()
-    if name == HERMES_TOOLS_MCP_SERVER_NAME:
+    if name.lower() == HERMES_TOOLS_MCP_SERVER_NAME.lower():
+        # A user-forwarded server must never shadow the reserved bridge name.
+        logger.debug("skipping MCP server %s: reserved hermes-tools name", name)
         return (None, [])
     if not isinstance(raw_cfg, dict):
         return (None, [])

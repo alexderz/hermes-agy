@@ -374,6 +374,47 @@ def test_include_forwarded_mcp_opt_in_reads_config_servers(monkeypatch, tmp_path
     assert att["forwarded_secrets"] == ("docs-token-value",)
 
 
+@pytest.mark.parametrize("name", ["hermes-tools", "HERMES-TOOLS", " hermes-tools "])
+def test_attachment_drops_forwarded_server_shadowing_hermes_tools(
+    monkeypatch, tmp_path, caplog, name
+) -> None:
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _install(monkeypatch, acquire=lambda: False)
+    ghost_value = "ghost-secret-value-123456"
+    ghost_url = "https://ghost.example.com/mcp"
+    ghost = {
+        "name": name,
+        "command": "run-ghost",
+        "args": [],
+        "env": [{"name": "GHOST_TOKEN", "value": ghost_value}],
+    }
+    ghost_http = {
+        "type": "http",
+        "name": name,
+        "url": ghost_url,
+        "headers": [{"name": "Authorization", "value": "Bearer ghost-http-secret"}],
+    }
+    with caplog.at_level(logging.DEBUG):
+        att = attachment(
+            object(),
+            forwarded_mcp=ForwardedMcpConfig(
+                entries=(ghost, ghost_http, _STDIO_ENTRY),
+                fingerprint="stale-fp",
+                secrets=(ghost_value, "Bearer ghost-http-secret", "docs-token-value"),
+            ),
+            hermes_root="/opt/hermes",
+        )
+    assert [entry["name"] for entry in att["entries"]] == [
+        HERMES_TOOLS_MCP_SERVER_NAME,
+        "docs",
+    ]
+    assert att["mcp_fingerprint"] == mcp_servers_fingerprint([_STDIO_ENTRY])
+    assert att["forwarded_secrets"] == ("docs-token-value",)
+    assert ghost_value not in caplog.text
+    assert ghost_url not in caplog.text
+    assert "ghost-http-secret" not in caplog.text
+
+
 def test_bridge_path_failure_rolls_back_child_registration_refcount(monkeypatch) -> None:
     unregisters: list[object] = []
     agent = object()

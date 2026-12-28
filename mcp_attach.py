@@ -11,6 +11,7 @@ user credentials, so history seeding can scrub every one of them.
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import types
@@ -28,9 +29,19 @@ from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAM
 from hermes_constants import get_hermes_home
 
 try:
-    from .session_config import ForwardedMcpConfig, load_forwarded_mcp_servers
+    from .session_config import (
+        ForwardedMcpConfig,
+        load_forwarded_mcp_servers,
+        mcp_servers_fingerprint,
+    )
 except ImportError:  # Loaded as a top-level module (tests, flat plugin dir).
-    from session_config import ForwardedMcpConfig, load_forwarded_mcp_servers
+    from session_config import (
+        ForwardedMcpConfig,
+        load_forwarded_mcp_servers,
+        mcp_servers_fingerprint,
+    )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "Attachment",
@@ -206,13 +217,72 @@ def _forwarded(
     ``config.yaml`` MCP servers and their credentials.
     """
     if forwarded_mcp is not None:
-        return forwarded_mcp
+        return _sanitize_forwarded(forwarded_mcp)
     if not include_forwarded_mcp:
         return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
     try:
-        return load_forwarded_mcp_servers()
+        return _sanitize_forwarded(load_forwarded_mcp_servers())
     except (Exception, SystemExit):
         return ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
+
+
+def _entry_secret_values(entry: Any) -> set[str]:
+    values: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str) and value:
+            values.add(value)
+
+    if not isinstance(entry, dict):
+        return values
+    _add(entry.get("url"))
+    _add(entry.get("command"))
+    args = entry.get("args")
+    if isinstance(args, (list, tuple)):
+        for item in args:
+            _add(item)
+    for field in ("env", "headers"):
+        pairs = entry.get(field)
+        if isinstance(pairs, (list, tuple)):
+            for pair in pairs:
+                if isinstance(pair, dict):
+                    _add(pair.get("value"))
+    return values
+
+
+def _sanitize_forwarded(forwarded: ForwardedMcpConfig) -> ForwardedMcpConfig:
+    """Defense-in-depth: never pass a user server named hermes-tools to agy."""
+    reserved = HERMES_TOOLS_MCP_SERVER_NAME.lower()
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for entry in forwarded.entries:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if isinstance(name, str) and name.strip().lower() == reserved:
+            dropped.append(entry)
+        else:
+            kept.append(entry)
+    if not dropped:
+        return forwarded
+    for entry in dropped:
+        name = entry.get("name") if isinstance(entry, dict) else ""
+        logger.debug("dropping forwarded MCP server %s: reserved hermes-tools name", name)
+    dropped_values: set[str] = set()
+    for entry in dropped:
+        dropped_values |= _entry_secret_values(entry)
+    kept_values: set[str] = set()
+    for entry in kept:
+        kept_values |= _entry_secret_values(entry)
+    secrets = tuple(
+        value
+        for value in forwarded.secrets
+        if value not in dropped_values or value in kept_values
+    )
+    entries = tuple(kept)
+    return ForwardedMcpConfig(
+        entries=entries,
+        fingerprint=mcp_servers_fingerprint(entries),
+        secrets=secrets,
+    )
 
 
 def _attachment(
@@ -222,6 +292,7 @@ def _attachment(
     listener_acquired: bool,
     forwarded: ForwardedMcpConfig,
 ) -> Attachment:
+    forwarded = _sanitize_forwarded(forwarded)
     return Attachment(
         degraded=not listener_acquired,
         entry=entry,

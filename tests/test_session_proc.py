@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1642,7 +1643,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.16"
+    assert session_proc._CLIENT_VERSION == "0.2.17"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(
@@ -7173,3 +7174,167 @@ def test_agy_exited_warning_records_state_and_scrubs_the_stderr_tail(
     assert bearer not in message
     assert world.mcp.bootstrap not in message
     assert "\n" not in message
+
+
+@pytest.mark.parametrize("degraded,expected", [(False, True), (True, False)])
+def test_permission_forwards_uds_bridge_state(
+    monkeypatch, tmp_path: Path, degraded: bool, expected: bool
+) -> None:
+    world = boot(monkeypatch, tmp_path, session_id="sess-uds-flag")
+    world.write(
+        {
+            "session_id": "acp-uds-flag",
+            "prompts": [
+                {
+                    "permission": {
+                        "id": 7301,
+                        "toolCall": {
+                            "name": "call_mcp_tool",
+                            "kind": "execute",
+                            "rawInput": {
+                                "ServerName": "hermes-tools",
+                                "ToolName": "remote_machines",
+                                "Arguments": {},
+                            },
+                        },
+                        "options": PERMISSION_OPTIONS,
+                    },
+                    "stopReason": "end_turn",
+                }
+            ],
+        }
+    )
+    proc = ensure(world.agent).proc
+    proc.attachment = dict(proc.attachment, degraded=degraded)
+    seen: list[object] = []
+
+    def spy(*_args, **kwargs):
+        seen.append(kwargs.get("hermes_tools_uds_active"))
+        return {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+    monkeypatch.setattr(session_proc, "decide", spy)
+    result = prompt(world.agent, proc, "hi", timeout=5)
+    assert result["stop_reason"] == "end_turn"
+    assert seen == [expected]
+    close_session(world.agent)
+
+
+def test_default_handle_permission_fails_closed_on_uds_flag(monkeypatch) -> None:
+    seen: list[object] = []
+
+    def spy(*_args, **kwargs):
+        seen.append(kwargs.get("hermes_tools_uds_active"))
+        return {"outcome": {"outcome": "cancelled"}}
+
+    monkeypatch.setattr(session_proc, "decide", spy)
+
+    class _Client:
+        def notify(self, *_args, **_kwargs) -> None:
+            return None
+
+        def fail_unclaimed(self, *_args, **_kwargs) -> None:
+            return None
+
+        def wake_writer(self) -> None:
+            return None
+
+    session_proc._handle_permission(
+        _Client(),
+        1,
+        {"toolCall": {"name": "call_mcp_tool"}, "options": PERMISSION_OPTIONS},
+    )
+    assert seen == [False]
+
+
+def _load_entry_module():
+    import importlib.util
+    import uuid
+
+    module_name = "sessionproc_entry_" + uuid.uuid4().hex
+    init_file = os.path.join(str(_ROOT), "__init__.py")
+    spec = importlib.util.spec_from_file_location(
+        module_name,
+        init_file,
+        submodule_search_locations=[str(_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    module.__package__ = module_name
+    module.__path__ = [str(_ROOT)]
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module, module_name
+
+
+def _drop_entry_module(module_name: str) -> None:
+    for key in list(sys.modules):
+        if key == module_name or key.startswith(module_name + "."):
+            sys.modules.pop(key, None)
+
+
+def test_remote_approval_card_pauses_prompt_idle_until_settled(monkeypatch) -> None:
+    """An open Hermes approval card for a remote_* call must pause agy idle.
+
+    The plugin hooks (on_session_prompt / on_session_prompt_settled) keep the
+    agy prompt idle timer from expiring while a person-answered card is open.
+    """
+    import queue
+
+    from providers import unregister_provider
+
+    module, module_name = _load_entry_module()
+    hooks: dict[str, object] = {}
+
+    class Ctx:
+        def has_capability(self, name: str) -> bool:
+            return name == "delegated_runtime"
+
+        def session_surface(self) -> str:
+            return "cli"
+
+        def register_delegated_runtime(self, spec_obj) -> None:
+            self.spec = spec_obj
+
+        def on_unload(self, fn) -> None:
+            self.unload = fn
+
+        def register_hook(self, name: str, fn, **kwargs) -> None:
+            del kwargs
+            hooks[name] = fn
+
+    try:
+        module.register(Ctx())
+        assert set(hooks) == {"on_session_prompt", "on_session_prompt_settled"}
+        tracked = sys.modules[f"{module_name}.session_proc"]
+        sid = "sess-remote-approval-card"
+        agent = type("ApprovalAgent", (), {"session_id": sid})()
+        proc = tracked.Proc(
+            popen=type("Live", (), {"poll": lambda self: None})(),
+            client=None,
+            cwd="/tmp",
+            dirs_fingerprint="fp",
+        )
+        turn_queue: queue.Queue = queue.Queue()
+
+        def _card_lifecycle() -> None:
+            time.sleep(0.1)
+            # Hermes opens the approval card for the remote_* permission.
+            hooks["on_session_prompt"](session_id=sid, prompt_id="card-remote-1", kind="approval")
+            time.sleep(0.45)  # well past the 0.15s agy idle window
+            hooks["on_session_prompt_settled"](session_id=sid, prompt_id="card-remote-1")
+            turn_queue.put(("done", {"stopReason": "end_turn"}))
+
+        threading.Thread(target=_card_lifecycle, daemon=True).start()
+        started = time.monotonic()
+        result = tracked._drain_turn(  # pyright: ignore[reportArgumentType]
+            agent, proc, None, turn_queue, 0.15, max_timeout=2.0
+        )
+        elapsed = time.monotonic() - started
+        assert result["stop_reason"] == "end_turn"
+        assert result["interrupted"] is False
+        assert elapsed >= 0.5
+        assert elapsed < 1.8
+        assert tracked.has_open_viewer_prompt(sid) is False
+    finally:
+        unregister_provider("hermes-agy")
+        _drop_entry_module(module_name)

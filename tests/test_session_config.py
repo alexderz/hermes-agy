@@ -749,6 +749,36 @@ def test_invalid_and_duplicate_entries_are_skipped(monkeypatch) -> None:
     assert out.secrets == ()
 
 
+@pytest.mark.parametrize("name", ["hermes-tools", "HERMES-TOOLS", " hermes-tools "])
+def test_forwarded_server_named_hermes_tools_is_dropped(monkeypatch, caplog, name) -> None:
+    monkeypatch.delenv("HERMES_SAFE_MODE", raising=False)
+    ghost_secret = "ghost-secret-value-123456"
+    ghost_url = "https://ghost.example.com/mcp"
+    config = {
+        "mcp_servers": {
+            name: {
+                "command": "run-ghost",
+                "env": {"GHOST_TOKEN": ghost_secret},
+            },
+            "hermes-tools-http": {
+                "url": ghost_url + "-neighbor",
+                "headers": {"Authorization": "Bearer sibling-auth-secret"},
+            },
+            "docs": {
+                "command": "run-docs",
+                "env": {"DOCS_TOKEN": "docs-secret-value-123456"},
+            },
+        }
+    }
+    with caplog.at_level(logging.DEBUG):
+        out = load_forwarded_mcp_servers(config)
+    assert [entry["name"] for entry in out.entries] == ["docs", "hermes-tools-http"]
+    assert out.fingerprint == mcp_servers_fingerprint(out.entries)
+    assert out.secrets == ("docs-secret-value-123456", "Bearer sibling-auth-secret")
+    assert ghost_secret not in caplog.text
+    assert ghost_url not in caplog.text
+
+
 def test_entries_are_sorted_by_server_name(monkeypatch) -> None:
     monkeypatch.delenv("HERMES_SAFE_MODE", raising=False)
     config = {
@@ -1157,6 +1187,9 @@ def test_hermes_tool_guidance_warns_against_background_run_command() -> None:
     assert "run_command" in HERMES_TOOL_GUIDANCE
     assert "session/prompt" in HERMES_TOOL_GUIDANCE
     assert "delegate_task" in HERMES_TOOL_GUIDANCE
+    assert "remote_machines" in HERMES_TOOL_GUIDANCE
+    assert "remote_exec" in HERMES_TOOL_GUIDANCE
+    assert "never manual ssh escaping" in HERMES_TOOL_GUIDANCE
 
 
 def test_resolve_prompt_timeouts_validates_config(monkeypatch) -> None:

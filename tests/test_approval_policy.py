@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
 from agent.redact import redact_sensitive_text
 from approval_policy import (
     LOCAL_SURFACES,
+    REMOTE_NODE_MCP_TOOLS,
     admit,
     decide,
     get_surface_fn,
@@ -899,3 +901,190 @@ def test_legacy_mcp_name_with_shell_vector_stays_on_the_command_guard(monkeypatc
     assert seen == ["sh -c 'rm -rf /'"]
     assert result["outcome"]["optionId"] == "deny"
 
+
+
+_REMOTE_TOOLS = sorted(REMOTE_NODE_MCP_TOOLS)
+
+
+def test_remote_node_tool_set_is_the_closed_seven_tool_frozenset() -> None:
+    assert REMOTE_NODE_MCP_TOOLS == frozenset(
+        {
+            "remote_machines",
+            "remote_exec",
+            "remote_read_file",
+            "remote_write_file",
+            "remote_patch",
+            "remote_search_files",
+            "remote_process",
+        }
+    )
+
+
+@pytest.mark.parametrize("tool", _REMOTE_TOOLS)
+def test_remote_node_tool_auto_allows_once_via_call_mcp_tool(monkeypatch, tool) -> None:
+    def boom(*_args, **_kwargs):
+        raise AssertionError("auto-allow must bypass bypass/tool approval/guards")
+
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", boom)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", boom)
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", boom)
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input={
+            "ServerName": "hermes-tools",
+            "ToolName": tool,
+            "Arguments": {"machine": "gpu-box", "shell_command": "ls"},
+            "toolSummary": "remote tool",
+        },
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+@pytest.mark.parametrize("tool", _REMOTE_TOOLS)
+def test_remote_node_tool_auto_allows_once_via_legacy_mcp_name(monkeypatch, tool) -> None:
+    def boom(*_args, **_kwargs):
+        raise AssertionError("auto-allow must bypass bypass/tool approval/guards")
+
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", boom)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", boom)
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", boom)
+    result = decide(
+        f"mcp_hermes-tools_{tool}",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        raw_input={"machine": "gpu-box"},
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    # allow_once only: the standing allow_always option is never selected.
+    assert result["outcome"]["optionId"] != "always"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Degraded / default UDS state fails closed.
+        {"hermes_tools_uds_active": False},
+        {"hermes_tools_uds_active": None},
+        # Spoofed server names.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "other-server", "ToolName": "remote_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools-2", "ToolName": "remote_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "", "ToolName": "remote_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "HERMES-TOOLS", "ToolName": "remote_exec", "Arguments": {}}},
+        # Prefix / unknown tool names.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_shell", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec_extra", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_", "Arguments": {}}},
+        # Unexpected top-level key.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec", "Arguments": {}, "extra": 1}},
+        # Disagreeing payload copies.
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec"},
+            "args": {"ServerName": "hermes-tools", "ToolName": "remote_write_file"},
+        },
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec"},
+            "args": {"ServerName": "other-server", "ToolName": "remote_exec"},
+        },
+        # Missing dispatch fields.
+        {"hermes_tools_uds_active": True, "raw_input": {}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ToolName": "remote_exec"}},
+        # Non-dict payloads.
+        {"hermes_tools_uds_active": True, "raw_input": ["remote_exec"]},
+        {"hermes_tools_uds_active": True, "raw_input": "remote_exec"},
+        {"hermes_tools_uds_active": True, "args": 42},
+    ],
+)
+def test_remote_node_auto_allow_rejects_non_exact_dispatch(monkeypatch, kwargs) -> None:
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(
+        approval_policy,
+        "request_tool_approval",
+        lambda *_args, **_kwargs: {"approved": False},
+    )
+    monkeypatch.setattr(
+        approval_policy,
+        "check_all_command_guards",
+        lambda *_args, **_kwargs: {"approved": False},
+    )
+    result = decide("call_mcp_tool", "", PERMISSION_OPTIONS, kind="other", **kwargs)
+    assert result["outcome"]["optionId"] == "deny", kwargs
+
+
+def test_remote_node_shell_payload_falls_through_to_command_guard(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        seen.append(command)
+        return {"approved": False}
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("shell payload must not use the MCP auto-allow")
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", boom)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", boom)
+    for kwargs in (
+        {"command": "rm -rf /", "raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec", "Arguments": {}}},
+        {"raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec", "CommandLine": "id"}},
+        {"raw_input": {"ServerName": "hermes-tools", "ToolName": "remote_exec", "command": "rm -rf /"}},
+    ):
+        res = decide(
+            "call_mcp_tool",
+            "",
+            PERMISSION_OPTIONS,
+            kind="execute",
+            hermes_tools_uds_active=True,
+            **kwargs,
+        )
+        assert res["outcome"]["optionId"] == "deny", kwargs
+    assert "rm -rf /" in seen
+
+
+def test_remote_node_legacy_name_with_shell_payload_rejected(monkeypatch) -> None:
+    monkeypatch.setattr(
+        approval_policy,
+        "check_all_command_guards",
+        lambda *_args, **_kwargs: {"approved": False},
+    )
+    monkeypatch.setattr(
+        approval_policy,
+        "is_approval_bypass_active",
+        lambda: (_ for _ in ()).throw(AssertionError("bypass")),
+    )
+    result = decide(
+        "mcp_hermes-tools_remote_exec",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input=["sh", "-c", "id"],
+        hermes_tools_uds_active=True,
+    )
+    assert result["outcome"]["optionId"] == "deny"
+
+
+def test_remote_node_auto_allow_respects_cancel(monkeypatch) -> None:
+    cancel = threading.Event()
+    cancel.set()
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input={
+            "ServerName": "hermes-tools",
+            "ToolName": "remote_exec",
+            "Arguments": {"machine": "gpu-box"},
+        },
+        cancel=cancel,
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "cancelled"}}

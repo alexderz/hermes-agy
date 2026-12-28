@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from agent.delegated_mcp_scope import derive_caller_kind
 from agent.redact import redact_sensitive_text
+from agent.transports.hermes_tools_mcp_server import HERMES_TOOLS_MCP_SERVER_NAME
 from gateway.session_finite import finite_turn_required
 from tools.approval import (
     check_all_command_guards,
@@ -42,6 +43,7 @@ except ImportError:
 
 __all__ = [
     "LOCAL_SURFACES",
+    "REMOTE_NODE_MCP_TOOLS",
     "admit",
     "decide",
     "get_surface_fn",
@@ -52,6 +54,19 @@ __all__ = [
 
 # Local UI surfaces named by the terms, including the Hermes Webapp.
 LOCAL_SURFACES = frozenset({"cli", "tui", "desktop", "gui", "acp", "local", "web"})
+# Closed remote-node tool set for the hermes-tools session bridge. Exact
+# membership only: never a prefix match.
+REMOTE_NODE_MCP_TOOLS = frozenset(
+    {
+        "remote_machines",
+        "remote_exec",
+        "remote_read_file",
+        "remote_write_file",
+        "remote_patch",
+        "remote_search_files",
+        "remote_process",
+    }
+)
 _TRUTHY = frozenset({"1", "true", "yes"})
 _EPHEMERAL_KINDS = frozenset({"oneshot", "fork", "cron"})
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -70,6 +85,11 @@ _SHELL_TOOL_NAMES = frozenset(
 # That kind is also native shell. The name plus ServerName/ToolName is what
 # separates a dispatch from a command. A shell payload still wins.
 _MCP_DISPATCH_NAME = "call_mcp_tool"
+_REMOTE_DISPATCH_KEYS = frozenset({"ServerName", "ToolName", "Arguments", "toolSummary"})
+_REMOTE_LEGACY_PREFIX = "mcp_hermes-tools_"
+_REMOTE_LEGACY_NAMES = frozenset(
+    f"{_REMOTE_LEGACY_PREFIX}{tool}" for tool in REMOTE_NODE_MCP_TOOLS
+)
 _SHELL_DETECT_KEYS = (
     "CommandLine",
     "command",
@@ -179,6 +199,7 @@ def decide(
     approval_callback: Any = None,
     extra_secrets: tuple[str, ...] | list[str] | str = (),
     session_cwd: str | None = None,
+    hermes_tools_uds_active: bool = False,
 ) -> dict:
     """Return one ACP permission result. Never selects a standing allow option.
 
@@ -213,6 +234,14 @@ def decide(
                 if not (isinstance(res, dict) and res.get("approved") is True):
                     approved = False
                     break
+    elif _is_remote_node_auto_allow(
+        tool_name,
+        command,
+        raw_input,
+        args,
+        hermes_tools_uds_active=hermes_tools_uds_active,
+    ):
+        approved = True
     elif is_approval_bypass_active():
         approved = True
     else:
@@ -431,6 +460,56 @@ def _has_shell_payload(command: Any, raw_input: Any, args: Any) -> bool:
             return True
         if isinstance(blob, dict) and any(key in blob for key in _SHELL_DETECT_KEYS):
             return True
+    return False
+
+
+def _is_remote_node_auto_allow(
+    tool_name: str,
+    command: Any,
+    raw_input: Any,
+    args: Any,
+    *,
+    hermes_tools_uds_active: bool,
+) -> bool:
+    """True only for the closed remote-node tool set over a live UDS bridge.
+
+    Fails closed on a degraded attachment (no UDS bridge), any shell payload,
+    non-dict payloads, extra top-level keys, a spoofed server name, a tool name
+    outside :data:`REMOTE_NODE_MCP_TOOLS`, or disagreeing payload copies.
+    """
+    if hermes_tools_uds_active is not True:
+        return False
+    if _has_shell_payload(command, raw_input, args):
+        return False
+    if raw_input is not None and not isinstance(raw_input, dict):
+        return False
+    if args is not None and not isinstance(args, dict):
+        return False
+    name = str(tool_name or "").strip()
+    if name.lower() == _MCP_DISPATCH_NAME:
+        blobs = [blob for blob in (raw_input, args) if isinstance(blob, dict)]
+        if not blobs:
+            return False
+        for blob in blobs:
+            if set(blob.keys()) - _REMOTE_DISPATCH_KEYS:
+                return False
+        for key in ("ServerName", "ToolName"):
+            values = [blob[key] for blob in blobs if key in blob]
+            if len(values) > 1 and any(value != values[0] for value in values[1:]):
+                return False
+        servers = [blob.get("ServerName") for blob in blobs if "ServerName" in blob]
+        tools = [blob.get("ToolName") for blob in blobs if "ToolName" in blob]
+        if not servers or not tools:
+            return False
+        server = servers[0]
+        tool = tools[0]
+        if not isinstance(server, str) or server.strip() != HERMES_TOOLS_MCP_SERVER_NAME:
+            return False
+        if not isinstance(tool, str) or tool.strip() not in REMOTE_NODE_MCP_TOOLS:
+            return False
+        return True
+    if name in _REMOTE_LEGACY_NAMES:
+        return True
     return False
 
 

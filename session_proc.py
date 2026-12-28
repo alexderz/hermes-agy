@@ -239,7 +239,7 @@ SESSION_CLOSE_TIMEOUT = 3.0
 IDLE_REAP_SECONDS = 900.0
 _DEFAULT_IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
 _IDLE_REAPER_MAX_POLL_SECONDS = 30.0
-_CLIENT_VERSION = "0.2.16"
+_CLIENT_VERSION = "0.2.17"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -4663,6 +4663,9 @@ def _drain_turn(
                         "cancel_event": state.cancel_event if state is not None else None,
                         "extra_secrets": extra_secrets,
                         "session_cwd": proc.cwd,
+                        "hermes_tools_uds_active": _should_include_tool_guidance(
+                            getattr(proc, "attachment", None)
+                        ),
                     },
                     name="agy-acp-permission",
                     daemon=True,
@@ -4859,6 +4862,7 @@ def _handle_permission(
     cancel_event: threading.Event | None = None,
     extra_secrets: tuple[str, ...] | list[str] = (),
     session_cwd: str | None = None,
+    hermes_tools_uds_active: bool = False,
 ) -> None:
     """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
@@ -4880,6 +4884,7 @@ def _handle_permission(
             content=tool.get("content"),
             extra_secrets=extra_secrets,
             session_cwd=session_cwd,
+            hermes_tools_uds_active=hermes_tools_uds_active,
             **extra,
         )
     except Exception:
