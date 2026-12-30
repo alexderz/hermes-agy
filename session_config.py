@@ -91,7 +91,8 @@ HERMES_TOOL_GUIDANCE: str = (
     "- Subagents: delegate_task for Hermes-tracked work; native invoke_subagent OK for quick in-turn read-only research.\n"
     "- Never leave native run_command background tasks running at turn end (they hold session/prompt open silently until idle timeout; use delegate_task for async multi-minute work).\n"
     "- Files, shell, search_web: native tools.\n"
-    "- Remote machines: when hermes-tools exposes remote_* tools, use remote_machines/remote_exec/remote_read_file/remote_write_file/remote_patch/remote_search_files/remote_process (never manual ssh escaping)."
+    "- Remote machines: when hermes-tools exposes remote_* tools, use remote_machines/remote_exec/remote_read_file/remote_write_file/remote_patch/remote_search_files/remote_process (never manual ssh escaping).\n"
+    "- Web/browser/desktop: start with web_extract for public pages; when hermes-tools exposes browser_exec/browser_vault use them for interactive or authenticated sites (use page_list() before and after vault fill; never screenshot between payment fill and submit or on revealed passwords); when computer_use is exposed use it for desktop apps, and hand CAPTCHAs/Turnstile/MFA to the human on Live Screen (never solve or bypass challenges)."
 )
 
 _PLUGIN_NAME = "hermes-agy"

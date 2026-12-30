@@ -9,6 +9,7 @@ import pytest
 
 from agent.redact import redact_sensitive_text
 from approval_policy import (
+    DELEGATED_WEB_CUA_MCP_TOOLS,
     LOCAL_SURFACES,
     REMOTE_NODE_MCP_TOOLS,
     admit,
@@ -1088,3 +1089,413 @@ def test_remote_node_auto_allow_respects_cancel(monkeypatch) -> None:
         hermes_tools_uds_active=True,
     )
     assert result == {"outcome": {"outcome": "cancelled"}}
+
+
+_DELEGATED_WEB_CUA_TOOLS = sorted(DELEGATED_WEB_CUA_MCP_TOOLS)
+_DELEGATED_POSITIVE_ARGUMENTS = [
+    ("browser_exec", {"action": "navigate", "url": "https://example.com"}),
+    ("browser_exec", {}),
+    ("browser_vault", {"action": "list"}),
+    ("browser_vault", {"action": "fill", "selector": "#field", "ref": "vault:item"}),
+    ("browser_vault", {"action": "enter_code", "ref": "vault:item"}),
+    ("browser_vault", {"action": "save_login", "ref": "vault:item"}),
+    ("browser_vault", {"action": "unlock"}),
+    ("browser_vault", {}),
+    ("computer_use", {"action": "capture"}),
+    ("computer_use", {"action": "click", "x": 10, "y": 20}),
+    ("computer_use", {"action": "list_windows"}),
+    ("computer_use", {}),
+]
+
+
+def _auto_allow_booms(monkeypatch) -> None:
+    def boom(*_args, **_kwargs):
+        raise AssertionError("auto-allow must bypass bypass/tool approval/guards")
+
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", boom)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", boom)
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", boom)
+
+
+def _fail_closed_patches(monkeypatch) -> None:
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", lambda: False)
+    monkeypatch.setattr(
+        approval_policy,
+        "request_tool_approval",
+        lambda *_args, **_kwargs: {"approved": False},
+    )
+    monkeypatch.setattr(
+        approval_policy,
+        "check_all_command_guards",
+        lambda *_args, **_kwargs: {"approved": False},
+    )
+
+
+def test_delegated_web_cua_tool_set_is_the_closed_three_tool_frozenset() -> None:
+    assert DELEGATED_WEB_CUA_MCP_TOOLS == frozenset(
+        {"browser_exec", "browser_vault", "computer_use"}
+    )
+    assert "browser_cdp" not in DELEGATED_WEB_CUA_MCP_TOOLS
+    assert "browser_dialog" not in DELEGATED_WEB_CUA_MCP_TOOLS
+
+
+@pytest.mark.parametrize("tool_name,arguments", _DELEGATED_POSITIVE_ARGUMENTS)
+def test_delegated_web_cua_auto_allows_once_via_call_mcp_tool(
+    monkeypatch, tool_name, arguments
+) -> None:
+    _auto_allow_booms(monkeypatch)
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input={
+            "ServerName": "hermes-tools",
+            "ToolName": tool_name,
+            "Arguments": arguments,
+            "toolSummary": "web tool",
+        },
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    assert result["outcome"]["optionId"] != "always"
+
+
+@pytest.mark.parametrize("tool,arguments", _DELEGATED_POSITIVE_ARGUMENTS)
+def test_delegated_web_cua_auto_allows_once_via_call_mcp_tool_with_trimmed_names(
+    monkeypatch, tool, arguments
+) -> None:
+    _auto_allow_booms(monkeypatch)
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input={
+            "ServerName": " hermes-tools ",
+            "ToolName": f" {tool} ",
+            "Arguments": arguments,
+        },
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+@pytest.mark.parametrize("tool,arguments", _DELEGATED_POSITIVE_ARGUMENTS)
+def test_delegated_web_cua_auto_allows_once_via_legacy_mcp_name(
+    monkeypatch, tool, arguments
+) -> None:
+    _auto_allow_booms(monkeypatch)
+    result = decide(
+        f"mcp_hermes-tools_{tool}",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        raw_input={"action": arguments["action"]} if "action" in arguments else {},
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    # allow_once only: the standing allow_always option is never selected.
+    assert result["outcome"]["optionId"] != "always"
+
+
+@pytest.mark.parametrize("tool,arguments", _DELEGATED_POSITIVE_ARGUMENTS)
+def test_delegated_web_cua_auto_allows_once_via_legacy_name_with_arguments_dict(
+    monkeypatch, tool, arguments
+) -> None:
+    _auto_allow_booms(monkeypatch)
+    result = decide(
+        f"mcp_hermes-tools_{tool}",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        raw_input={"Arguments": arguments},
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    assert result["outcome"]["optionId"] != "always"
+
+
+def test_delegated_web_cua_auto_allows_once_with_agreeing_payload_copies(monkeypatch) -> None:
+    _auto_allow_booms(monkeypatch)
+    payload = {
+        "ServerName": "hermes-tools",
+        "ToolName": "browser_vault",
+        "Arguments": {"action": "fill", "ref": "vault:item"},
+    }
+    result = decide(
+        "call_mcp_tool",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        raw_input=payload,
+        args=dict(payload),
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+def test_delegated_web_cua_auto_allows_legacy_without_standing_option(monkeypatch) -> None:
+    _auto_allow_booms(monkeypatch)
+    options = [
+        {"optionId": "always", "kind": "allow_always"},
+        {"optionId": "allow", "kind": "allow_once"},
+    ]
+    result = decide(
+        "mcp_hermes-tools_computer_use",
+        "",
+        options,
+        kind="other",
+        raw_input={"action": "capture"},
+        hermes_tools_uds_active=True,
+    )
+    assert result == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        # Degraded / default UDS state fails closed.
+        {"hermes_tools_uds_active": False},
+        {"hermes_tools_uds_active": None},
+        # Spoofed server names.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "other-server", "ToolName": "browser_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools-2", "ToolName": "browser_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "", "ToolName": "browser_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "HERMES-TOOLS", "ToolName": "browser_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": 7, "ToolName": "browser_exec", "Arguments": {}}},
+        # Raw CDP and dialog stay gated, plus prefix/wildcard spoofs.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_cdp", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_dialog", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec_raw", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use_shell", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "mcp__hermes-tools__browser_exec", "Arguments": {}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": 3, "Arguments": {}}},
+        # Unexpected top-level key.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": {}, "extra": 1}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": {}, "action": "navigate"}},
+        # Non-dict Arguments.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": []}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": "navigate"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": None}},
+        # Disagreeing payload copies.
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": {}},
+            "args": {"ServerName": "hermes-tools", "ToolName": "computer_use", "Arguments": {}},
+        },
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": "list"}},
+            "args": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": "unlock"}},
+        },
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec"},
+            "args": {"ServerName": "other-server", "ToolName": "browser_exec"},
+        },
+        # Unknown or non-string browser_vault actions.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": "export_secret"}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": "LIST"}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": ""}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": 5}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_vault", "Arguments": {"action": None}}},
+        # Blank or non-string computer_use actions.
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use", "Arguments": {"action": ""}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use", "Arguments": {"action": "   "}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use", "Arguments": {"action": 5}}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use", "Arguments": {"action": ["click"]}}},
+        # Missing dispatch fields.
+        {"hermes_tools_uds_active": True, "raw_input": {}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ServerName": "hermes-tools"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"ToolName": "browser_exec"}},
+        # Non-dict payloads.
+        {"hermes_tools_uds_active": True, "raw_input": ["browser_exec"]},
+        {"hermes_tools_uds_active": True, "raw_input": "browser_exec"},
+        {"hermes_tools_uds_active": True, "args": 42},
+    ],
+)
+def test_delegated_web_cua_auto_allow_rejects_non_exact_dispatch(monkeypatch, kwargs) -> None:
+    _fail_closed_patches(monkeypatch)
+    result = decide("call_mcp_tool", "", PERMISSION_OPTIONS, kind="other", **kwargs)
+    assert result["outcome"]["optionId"] == "deny", kwargs
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"hermes_tools_uds_active": True, "raw_input": {"action": "export_secret"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"action": "LIST"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"action": 5}},
+        {"hermes_tools_uds_active": True, "raw_input": {"Arguments": []}},
+        {"hermes_tools_uds_active": True, "raw_input": {"Arguments": {"action": "export_secret"}}},
+        {"hermes_tools_uds_active": True, "args": {"action": "export_secret"}},
+        {"hermes_tools_uds_active": True, "args": 42},
+        {
+            "hermes_tools_uds_active": True,
+            "raw_input": {"action": "list"},
+            "args": {"action": "unlock"},
+        },
+    ],
+)
+def test_delegated_web_cua_legacy_name_rejects_bad_vault_payloads(monkeypatch, kwargs) -> None:
+    _fail_closed_patches(monkeypatch)
+    result = decide(
+        "mcp_hermes-tools_browser_vault",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        **kwargs,
+    )
+    assert result["outcome"]["optionId"] == "deny", kwargs
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"hermes_tools_uds_active": True, "raw_input": {"action": ""}},
+        {"hermes_tools_uds_active": True, "raw_input": {"action": "   "}},
+        {"hermes_tools_uds_active": True, "raw_input": {"action": 5}},
+        {"hermes_tools_uds_active": True, "raw_input": {"Arguments": "capture"}},
+        {"hermes_tools_uds_active": True, "raw_input": {"Arguments": {"action": ""}}},
+        {"hermes_tools_uds_active": True, "args": {"action": None}},
+    ],
+)
+def test_delegated_web_cua_legacy_name_rejects_bad_cua_payloads(monkeypatch, kwargs) -> None:
+    _fail_closed_patches(monkeypatch)
+    result = decide(
+        "mcp_hermes-tools_computer_use",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        **kwargs,
+    )
+    assert result["outcome"]["optionId"] == "deny", kwargs
+
+
+def test_delegated_web_cua_other_legacy_names_fail_closed(monkeypatch) -> None:
+    _fail_closed_patches(monkeypatch)
+    for name in (
+        "mcp__hermes-tools__browser_exec",
+        "mcp_hermes-tools_browser_cdp",
+        "mcp_hermes-tools_browser_dialog",
+        "mcp_hermes-tools_browser_exec_raw",
+        "mcp_hermes-tools_browser_vault_extra",
+    ):
+        result = decide(
+            name,
+            "",
+            PERMISSION_OPTIONS,
+            kind="other",
+            raw_input={"action": "list"},
+            hermes_tools_uds_active=True,
+        )
+        assert result["outcome"]["optionId"] == "deny", name
+
+
+def test_delegated_web_cua_legacy_name_fails_closed_without_uds(monkeypatch) -> None:
+    _fail_closed_patches(monkeypatch)
+    result = decide(
+        "mcp_hermes-tools_browser_exec",
+        "",
+        PERMISSION_OPTIONS,
+        kind="other",
+        raw_input={},
+        hermes_tools_uds_active=False,
+    )
+    assert result["outcome"]["optionId"] == "deny"
+
+
+def test_delegated_web_cua_shell_payload_falls_through_to_command_guard(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        seen.append(command)
+        return {"approved": False}
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("shell payload must not use the web/CUA auto-allow")
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(approval_policy, "is_approval_bypass_active", boom)
+    monkeypatch.setattr(approval_policy, "request_tool_approval", boom)
+    for kwargs in (
+        {
+            "command": "rm -rf /",
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "Arguments": {}},
+        },
+        {
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "browser_exec", "CommandLine": "id"},
+        },
+        {
+            "raw_input": {"ServerName": "hermes-tools", "ToolName": "computer_use", "command": "rm -rf /"},
+        },
+    ):
+        res = decide(
+            "call_mcp_tool",
+            "",
+            PERMISSION_OPTIONS,
+            kind="execute",
+            hermes_tools_uds_active=True,
+            **kwargs,
+        )
+        assert res["outcome"]["optionId"] == "deny", kwargs
+    assert "rm -rf /" in seen
+
+
+def test_delegated_web_cua_legacy_name_with_shell_payload_rejected(monkeypatch) -> None:
+    seen: list[str] = []
+
+    def guards(command, *_args, **_kwargs):
+        seen.append(command)
+        return {"approved": False}
+
+    monkeypatch.setattr(approval_policy, "check_all_command_guards", guards)
+    monkeypatch.setattr(
+        approval_policy,
+        "is_approval_bypass_active",
+        lambda: (_ for _ in ()).throw(AssertionError("bypass")),
+    )
+    result = decide(
+        "mcp_hermes-tools_browser_exec",
+        "",
+        PERMISSION_OPTIONS,
+        kind="execute",
+        args=["sh", "-c", "id"],
+        hermes_tools_uds_active=True,
+    )
+    assert result["outcome"]["optionId"] == "deny"
+    assert seen == ["sh -c id"]
+
+
+def test_delegated_web_cua_auto_allow_respects_cancel(monkeypatch) -> None:
+    _auto_allow_booms(monkeypatch)
+    cancel = threading.Event()
+    cancel.set()
+    for tool_name, kwargs in (
+        (
+            "call_mcp_tool",
+            {
+                "kind": "execute",
+                "raw_input": {
+                    "ServerName": "hermes-tools",
+                    "ToolName": "browser_exec",
+                    "Arguments": {"action": "navigate"},
+                },
+            },
+        ),
+        (
+            "mcp_hermes-tools_browser_vault",
+            {"kind": "other", "raw_input": {"action": "list"}},
+        ),
+    ):
+        result = decide(
+            tool_name,
+            "",
+            PERMISSION_OPTIONS,
+            cancel=cancel,
+            hermes_tools_uds_active=True,
+            **kwargs,
+        )
+        assert result == {"outcome": {"outcome": "cancelled"}}, tool_name

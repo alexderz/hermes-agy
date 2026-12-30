@@ -1190,6 +1190,13 @@ def test_hermes_tool_guidance_warns_against_background_run_command() -> None:
     assert "remote_machines" in HERMES_TOOL_GUIDANCE
     assert "remote_exec" in HERMES_TOOL_GUIDANCE
     assert "never manual ssh escaping" in HERMES_TOOL_GUIDANCE
+    assert "web_extract" in HERMES_TOOL_GUIDANCE
+    assert "browser_exec" in HERMES_TOOL_GUIDANCE
+    assert "browser_vault" in HERMES_TOOL_GUIDANCE
+    assert "computer_use" in HERMES_TOOL_GUIDANCE
+    assert "page_list()" in HERMES_TOOL_GUIDANCE
+    assert "Live Screen" in HERMES_TOOL_GUIDANCE
+    assert "CAPTCHAs/Turnstile/MFA" in HERMES_TOOL_GUIDANCE
 
 
 def test_resolve_prompt_timeouts_validates_config(monkeypatch) -> None:

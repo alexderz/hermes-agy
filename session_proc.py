@@ -239,7 +239,7 @@ SESSION_CLOSE_TIMEOUT = 3.0
 IDLE_REAP_SECONDS = 900.0
 _DEFAULT_IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
 _IDLE_REAPER_MAX_POLL_SECONDS = 30.0
-_CLIENT_VERSION = "0.2.17"
+_CLIENT_VERSION = "0.2.18"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),

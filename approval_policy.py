@@ -42,6 +42,7 @@ except ImportError:
     from session_config import resolve_allowed_surfaces
 
 __all__ = [
+    "DELEGATED_WEB_CUA_MCP_TOOLS",
     "LOCAL_SURFACES",
     "REMOTE_NODE_MCP_TOOLS",
     "admit",
@@ -67,6 +68,20 @@ REMOTE_NODE_MCP_TOOLS = frozenset(
         "remote_process",
     }
 )
+# Closed delegated browser / computer-use tool set for the hermes-tools
+# session bridge. Exact membership only: never a prefix match. Raw CDP
+# (``browser_cdp``) and ``browser_dialog`` are deliberately excluded so they
+# stay behind the normal ACP approval gate.
+DELEGATED_WEB_CUA_MCP_TOOLS = frozenset(
+    {
+        "browser_exec",
+        "browser_vault",
+        "computer_use",
+    }
+)
+_BROWSER_VAULT_ACTIONS = frozenset(
+    {"list", "fill", "enter_code", "save_login", "unlock"}
+)
 _TRUTHY = frozenset({"1", "true", "yes"})
 _EPHEMERAL_KINDS = frozenset({"oneshot", "fork", "cron"})
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -89,6 +104,9 @@ _REMOTE_DISPATCH_KEYS = frozenset({"ServerName", "ToolName", "Arguments", "toolS
 _REMOTE_LEGACY_PREFIX = "mcp_hermes-tools_"
 _REMOTE_LEGACY_NAMES = frozenset(
     f"{_REMOTE_LEGACY_PREFIX}{tool}" for tool in REMOTE_NODE_MCP_TOOLS
+)
+_DELEGATED_WEB_LEGACY_NAMES = frozenset(
+    f"{_REMOTE_LEGACY_PREFIX}{tool}" for tool in DELEGATED_WEB_CUA_MCP_TOOLS
 )
 _SHELL_DETECT_KEYS = (
     "CommandLine",
@@ -235,6 +253,14 @@ def decide(
                     approved = False
                     break
     elif _is_remote_node_auto_allow(
+        tool_name,
+        command,
+        raw_input,
+        args,
+        hermes_tools_uds_active=hermes_tools_uds_active,
+    ):
+        approved = True
+    elif _is_delegated_web_cua_auto_allow(
         tool_name,
         command,
         raw_input,
@@ -509,6 +535,130 @@ def _is_remote_node_auto_allow(
             return False
         return True
     if name in _REMOTE_LEGACY_NAMES:
+        return True
+    return False
+
+
+def _valid_delegated_action(tool: str, payload: dict[str, Any]) -> bool:
+    """Validate an optional ``action`` field for the closed web/CUA set.
+
+    ``browser_vault`` accepts only the operator-safe action names; any other
+    or non-string value fails closed. For ``computer_use`` an ``action`` must
+    be a non-empty string. ``browser_exec`` has no action restriction.
+    """
+    if "action" not in payload:
+        return True
+    action = payload["action"]
+    if tool == "browser_vault":
+        return isinstance(action, str) and action in _BROWSER_VAULT_ACTIONS
+    if tool == "computer_use":
+        return isinstance(action, str) and bool(action.strip())
+    return True
+
+
+def _valid_delegated_arguments(tool: str, blob: dict[str, Any]) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(ok, arguments)`` for one payload dict's optional ``Arguments``.
+
+    ``Arguments`` is optional, but when present it must be a ``dict`` and its
+    optional ``action`` must satisfy :func:`_valid_delegated_action`.
+    """
+    if "Arguments" not in blob:
+        return (True, None)
+    arguments = blob["Arguments"]
+    if not isinstance(arguments, dict):
+        return (False, None)
+    if not _valid_delegated_action(tool, arguments):
+        return (False, None)
+    return (True, arguments)
+
+
+def _is_delegated_web_cua_auto_allow(
+    tool_name: str,
+    command: Any,
+    raw_input: Any,
+    args: Any,
+    *,
+    hermes_tools_uds_active: bool,
+) -> bool:
+    """True only for the closed browser/CUA tool set over a live UDS bridge.
+
+    These three exact tools (``browser_exec``, ``browser_vault``,
+    ``computer_use``) are read-only or natively gated on the Hermes host
+    (``human_has_control`` in ``browser/session.py``,
+    ``check_execute_code_guard``, headless payment-fill refusal, operator-only
+    vault prompts, and ``cua:<action>:<mode>`` approvals), so auto-approving
+    the ACP permission avoids duplicate prompts while server-side policy and
+    approval stay fail-closed.
+
+    Fails closed on a degraded attachment (no UDS bridge), any shell payload,
+    non-dict payloads, extra top-level keys, a spoofed server name, a tool name
+    outside :data:`DELEGATED_WEB_CUA_MCP_TOOLS`, disagreeing payload copies,
+    non-dict or unknown-action ``Arguments``, or a non-string/blank action.
+    Only one-shot ``allow_once`` is ever selected because the caller maps the
+    boolean through :func:`_select_option`.
+    """
+    if hermes_tools_uds_active is not True:
+        return False
+    if _has_shell_payload(command, raw_input, args):
+        return False
+    if raw_input is not None and not isinstance(raw_input, dict):
+        return False
+    if args is not None and not isinstance(args, dict):
+        return False
+    name = str(tool_name or "").strip()
+    if name.lower() == _MCP_DISPATCH_NAME:
+        blobs = [blob for blob in (raw_input, args) if isinstance(blob, dict)]
+        if not blobs:
+            return False
+        for blob in blobs:
+            if set(blob.keys()) - _REMOTE_DISPATCH_KEYS:
+                return False
+        for key in ("ServerName", "ToolName"):
+            values = [blob[key] for blob in blobs if key in blob]
+            if len(values) > 1 and any(value != values[0] for value in values[1:]):
+                return False
+        servers = [blob.get("ServerName") for blob in blobs if "ServerName" in blob]
+        tools = [blob.get("ToolName") for blob in blobs if "ToolName" in blob]
+        if not servers or not tools:
+            return False
+        server = servers[0]
+        tool = tools[0]
+        if not isinstance(server, str) or server.strip() != HERMES_TOOLS_MCP_SERVER_NAME:
+            return False
+        if not isinstance(tool, str) or tool.strip() not in DELEGATED_WEB_CUA_MCP_TOOLS:
+            return False
+        tool = tool.strip()
+        arguments_seen: list[dict[str, Any]] = []
+        for blob in blobs:
+            ok, arguments = _valid_delegated_arguments(tool, blob)
+            if not ok:
+                return False
+            if arguments is not None:
+                arguments_seen.append(arguments)
+        if len(arguments_seen) > 1 and any(
+            value != arguments_seen[0] for value in arguments_seen[1:]
+        ):
+            return False
+        return True
+    if name in _DELEGATED_WEB_LEGACY_NAMES:
+        tool = name[len(_REMOTE_LEGACY_PREFIX):]
+        actions_seen: list[Any] = []
+        for blob in (raw_input, args):
+            if not isinstance(blob, dict):
+                continue
+            ok, arguments = _valid_delegated_arguments(tool, blob)
+            if not ok:
+                return False
+            if not _valid_delegated_action(tool, blob):
+                return False
+            if arguments is not None and "action" in arguments:
+                actions_seen.append(arguments["action"])
+            if "action" in blob:
+                actions_seen.append(blob["action"])
+        if len(actions_seen) > 1 and any(
+            value != actions_seen[0] for value in actions_seen[1:]
+        ):
+            return False
         return True
     return False
 
