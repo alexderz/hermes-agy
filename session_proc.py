@@ -41,6 +41,7 @@ try:
     from .acp_client import (
         AcpClient,
         AcpRpcError,
+        AcpUpdateSeqChangedError,
         AcpWriteUncertainError,
         _acquire_lock_bounded,
     )
@@ -48,22 +49,35 @@ except ImportError:
     from acp_client import (
         AcpClient,
         AcpRpcError,
+        AcpUpdateSeqChangedError,
         AcpWriteUncertainError,
         _acquire_lock_bounded,
     )
 
 try:
-    from .approval_policy import decide, resolve_agent_approval_callback
+    from .approval_policy import (
+        decide,
+        delegated_review_tools,
+        is_background_review_attempt,
+        resolve_agent_approval_callback,
+    )
 except ImportError:
-    from approval_policy import decide, resolve_agent_approval_callback
+    from approval_policy import (
+        decide,
+        delegated_review_tools,
+        is_background_review_attempt,
+        resolve_agent_approval_callback,
+    )
 
 try:
     from .errors import (
         AcpRejectedError,
+        AgyAcpError,
         AgyExitedError,
         AgyNotFoundError,
         AgyPromptTimeoutError,
         AuthRequiredError,
+        CallerKindRefusedError,
         classify_error_text,
         is_auth_failure_text,
         is_cold_mcp_preload_warning,
@@ -71,10 +85,12 @@ try:
 except ImportError:
     from errors import (
         AcpRejectedError,
+        AgyAcpError,
         AgyExitedError,
         AgyNotFoundError,
         AgyPromptTimeoutError,
         AuthRequiredError,
+        CallerKindRefusedError,
         classify_error_text,
         is_auth_failure_text,
         is_cold_mcp_preload_warning,
@@ -239,7 +255,7 @@ SESSION_CLOSE_TIMEOUT = 3.0
 IDLE_REAP_SECONDS = 900.0
 _DEFAULT_IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
 _IDLE_REAPER_MAX_POLL_SECONDS = 30.0
-_CLIENT_VERSION = "0.2.18"
+_CLIENT_VERSION = "0.2.19"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -407,6 +423,8 @@ class Proc:
     # Off unless initialize reports it explicitly: forwarding a prompt to an
     # ``agy`` that ignores the field would silently drop the system prompt.
     supports_system_prompt_append: bool = False
+    supports_fork: bool = False
+    review_tools: frozenset[str] | None = None
     # Live model catalog advertised by this child's session/new, session/resume,
     # or session/load response; keys are casefolded family/model ids so lookups
     # stay case-insensitive while wire calls preserve exact advertised ids.
@@ -426,6 +444,16 @@ class Proc:
     reported_model_family: str = ""
     reported_thought_level: str | None = None
     reported_mode: str | None = None
+    mode_unsafe_epoch: int = 0
+    mode_safe_verified_epoch: int = 0
+    mode_unsafe_seq: int = 0
+    last_confirmed_mode_seq: int = 0
+    mode_unseq_unsafe_epoch: int = 0
+    mode_unseq_safe_epoch: int = 0
+    mode_state_seq: int = 0
+    model_state_seq: int = 0
+    thought_state_seq: int = 0
+    review_expected_model: tuple[str, str | None] | None = None
     plan_revision: int = 0
     tier: dict[str, str] | None = None
     tier_supported: bool = False
@@ -704,13 +732,55 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     own owner and a mid-turn one is detached to retire on idle, while this
     agent starts a fresh child and resumes the persisted ACP thread.
     """
-    cwd = _session_cwd(agent)
+    review_attempt = is_background_review_attempt(agent)
+    review_tools: frozenset[str] | None = None
+    review_parent_binding: dict[str, Any] | None = None
+    if review_attempt:
+        review_tools = delegated_review_tools(agent)
+        if review_tools is None:
+            raise CallerKindRefusedError("background_review_invalid")
+        if model is not None:
+            raw_agent_model = getattr(agent, "model", None)
+            agent_model = raw_agent_model.strip() if isinstance(raw_agent_model, str) else ""
+            req_model = model.strip() if isinstance(model, str) else ""
+            if not isinstance(model, str) or req_model != agent_model:
+                raise CallerKindRefusedError("background_review_model_mismatch")
+        parent = getattr(agent, "_delegated_review_parent", None)
+        parent_sid = getattr(parent, "session_id", None) if parent is not None else None
+        if not isinstance(parent_sid, str) or not parent_sid.strip():
+            raise AgyAcpError("background review parent session binding is unavailable")
+        home = os.path.realpath(str(get_hermes_home()))
+        review_parent_binding = _live_binding_for_parent(parent_sid, parent=parent, home=home)
+        if review_parent_binding is None:
+            review_parent_binding = _read_named_binding(parent_sid, agent=parent)
+        if not _binding_acp_id(review_parent_binding):
+            raise AgyAcpError("background review parent ACP binding is unavailable")
+        cwd = (
+            _usable_cwd((review_parent_binding or {}).get("cwd"))
+            or _usable_cwd(getattr(parent, "session_cwd", None))
+            or _usable_cwd(getattr(agent, "session_cwd", None))
+            or _session_cwd(parent)
+        )
+    else:
+        cwd = _session_cwd(agent)
     extra_dirs = _merged_extra_dirs(cwd)
     dirs_fp = dirs_fingerprint(extra_dirs)
-    forwarded = _forwarded_mcp()
+    forwarded = (
+        ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
+        if review_attempt
+        else _forwarded_mcp()
+    )
     mcp_fp = forwarded.fingerprint
     cli_options = resolve_cli_spawn_options()
     cli_fp = cli_options.fingerprint()
+    cli_argv = list(cli_options.argv())
+    if review_attempt:
+        cli_argv = [
+            part
+            for part in cli_argv
+            if not part.startswith("--include-default-customizations")
+        ]
+        cli_argv.append("--include-default-customizations=false")
     if model is None:
         model = getattr(agent, "model", None)
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
@@ -841,7 +911,9 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
             agy_bin,
             model_id,
             cli_fp=cli_fp,
-            cli_argv=list(cli_options.argv()),
+            cli_argv=cli_argv,
+            review_tools=review_tools,
+            parent_binding=review_parent_binding,
         )
 
 
@@ -974,106 +1046,177 @@ def prompt(
                         raise ConnectionError("failed to write request")
                 else:
                     try:
-                        with state.lock:
-                            if state.cancelled or state.closing or state.cancel_event.is_set():
-                                state.closing = True
-                                cancelled_early = True
-                        if not cancelled_early and _client_supports_on_allocated(client):
-                            allocated_initial: list[Any] = []
-
-                            def _register_initial(initial_id: Any) -> None:
-                                with state.lock:
-                                    if (
-                                        state.cancelled
-                                        or state.closing
-                                        or state.cancel_event.is_set()
-                                    ):
-                                        state.closing = True
-                                        raise _EarlyCancelled()
-                                    state.initial_prompt_id = initial_id
-                                    state.active_prompt_id = initial_id
-                                    if initial_id is not None:
-                                        state.in_flight_ids.add(initial_id)
-                                        state.prompt_order = [initial_id]
-                                        state.prompt_submit_index[initial_id] = (
-                                            state.next_prompt_index
-                                        )
-                                        state.next_prompt_index += 1
-                                allocated_initial.append(initial_id)
-
-                            try:
-                                _send_prompt_request(
-                                    client,
-                                    initial_params,
-                                    on_allocated=_register_initial,
-                                    cancel_event=state.cancel_event,
-                                    write_timeout=max(0.0, initial_deadline - time.monotonic()),
-                                    deadline=initial_deadline,
-                                )
-                            except _EarlyCancelled:
-                                cancelled_early = True
-                            except AcpWriteUncertainError as exc:
-                                with state.lock:
-                                    if state.uncertain_error is None:
-                                        state.uncertain_error = exc
+                        is_review_prompt = proc.review_tools is not None
+                        while True:
+                            with state.lock:
+                                if state.cancelled or state.closing or state.cancel_event.is_set():
                                     state.closing = True
-                                proc.stale = True
-                                raise
-                            except (ConnectionError, EOFError):
-                                with state.lock:
-                                    if allocated_initial:
-                                        failed_init = allocated_initial[0]
-                                        state.in_flight_ids.discard(failed_init)
-                                        if failed_init in state.prompt_order:
-                                            state.prompt_order.remove(failed_init)
-                                        state.prompt_submit_index.pop(failed_init, None)
-                                        if state.initial_prompt_id == failed_init:
-                                            state.initial_prompt_id = None
-                                        if state.active_prompt_id == failed_init:
-                                            state.active_prompt_id = None
-                                    if state.cancelled or state.cancel_event.is_set():
-                                        state.closing = True
-                                        cancelled_early = True
-                                if not cancelled_early:
-                                    raise
-                            else:
-                                with state.lock:
-                                    state.initial_written = True
-                        elif not cancelled_early:
-                            try:
-                                initial_id, _boundary = _send_prompt_request(
-                                    client,
-                                    initial_params,
-                                    cancel_event=state.cancel_event,
-                                    write_timeout=max(0.0, initial_deadline - time.monotonic()),
-                                    deadline=initial_deadline,
-                                )
-                            except AcpWriteUncertainError as exc:
-                                with state.lock:
-                                    if state.uncertain_error is None:
-                                        state.uncertain_error = exc
-                                    state.closing = True
-                                proc.stale = True
-                                raise
-                            except (ConnectionError, EOFError):
-                                with state.lock:
-                                    if state.cancelled or state.cancel_event.is_set():
-                                        state.closing = True
-                                        cancelled_early = True
-                                if not cancelled_early:
-                                    raise
-                            else:
-                                with state.lock:
-                                    state.initial_prompt_id = initial_id
-                                    state.active_prompt_id = initial_id
-                                    if initial_id is not None:
-                                        state.in_flight_ids.add(initial_id)
-                                        state.prompt_order = [initial_id]
-                                        state.prompt_submit_index[initial_id] = (
-                                            state.next_prompt_index
+                                    cancelled_early = True
+                            if cancelled_early:
+                                break
+                            require_update_seq: int | None = None
+                            if is_review_prompt:
+                                if not _has_atomic_review_handoff(client):
+                                    raise AgyAcpError(
+                                        "background review requires selectable non-blocking stdio pipes"
+                                    )
+                                raw_seq = getattr(client, "update_rx_seq", None)
+                                if not isinstance(raw_seq, int) or isinstance(raw_seq, bool):
+                                    raise AgyAcpError(
+                                        "background review requires a valid client update sequence"
+                                    )
+                                require_update_seq = raw_seq
+                                _drain_idle_delivery(proc)
+                                _drain_turn_queue_updates(proc, turn_queue)
+                                _verify_review_ready(proc)
+                            if _client_supports_on_allocated(client):
+                                allocated_initial: list[Any] = []
+
+                                def _register_initial(initial_id: Any) -> None:
+                                    with state.lock:
+                                        if (
+                                            state.cancelled
+                                            or state.closing
+                                            or state.cancel_event.is_set()
+                                        ):
+                                            state.closing = True
+                                            raise _EarlyCancelled()
+                                        state.initial_prompt_id = initial_id
+                                        state.active_prompt_id = initial_id
+                                        if initial_id is not None:
+                                            state.in_flight_ids.add(initial_id)
+                                            state.prompt_order = [initial_id]
+                                            state.prompt_submit_index[initial_id] = (
+                                                state.next_prompt_index
+                                            )
+                                            state.next_prompt_index += 1
+                                    allocated_initial.append(initial_id)
+
+                                try:
+                                    _send_prompt_request(
+                                        client,
+                                        initial_params,
+                                        on_allocated=_register_initial,
+                                        cancel_event=state.cancel_event,
+                                        write_timeout=max(0.0, initial_deadline - time.monotonic()),
+                                        deadline=initial_deadline,
+                                        require_update_seq=require_update_seq,
+                                    )
+                                except _EarlyCancelled:
+                                    cancelled_early = True
+                                    break
+                                except AcpUpdateSeqChangedError:
+                                    with state.lock:
+                                        if allocated_initial:
+                                            failed_init = allocated_initial[0]
+                                            state.in_flight_ids.discard(failed_init)
+                                            if failed_init in state.prompt_order:
+                                                state.prompt_order.remove(failed_init)
+                                            state.prompt_submit_index.pop(failed_init, None)
+                                            if state.initial_prompt_id == failed_init:
+                                                state.initial_prompt_id = None
+                                            if state.active_prompt_id == failed_init:
+                                                state.active_prompt_id = None
+                                    if not is_review_prompt:
+                                        raise
+                                    wait_idle = getattr(client, "wait_for_rx_idle", None)
+                                    if callable(wait_idle):
+                                        wait_idle(
+                                            cancel_event=state.cancel_event,
+                                            deadline=initial_deadline,
                                         )
-                                        state.next_prompt_index += 1
-                                    state.initial_written = True
+                                    if state.cancel_event.is_set():
+                                        with state.lock:
+                                            state.closing = True
+                                        cancelled_early = True
+                                        break
+                                    if time.monotonic() >= initial_deadline:
+                                        raise TimeoutError("session/prompt") from None
+                                    continue
+                                except AcpWriteUncertainError as exc:
+                                    with state.lock:
+                                        if state.uncertain_error is None:
+                                            state.uncertain_error = exc
+                                        state.closing = True
+                                    proc.stale = True
+                                    raise
+                                except (ConnectionError, EOFError):
+                                    with state.lock:
+                                        if allocated_initial:
+                                            failed_init = allocated_initial[0]
+                                            state.in_flight_ids.discard(failed_init)
+                                            if failed_init in state.prompt_order:
+                                                state.prompt_order.remove(failed_init)
+                                            state.prompt_submit_index.pop(failed_init, None)
+                                            if state.initial_prompt_id == failed_init:
+                                                state.initial_prompt_id = None
+                                            if state.active_prompt_id == failed_init:
+                                                state.active_prompt_id = None
+                                        if state.cancelled or state.cancel_event.is_set():
+                                            state.closing = True
+                                            cancelled_early = True
+                                    if not cancelled_early:
+                                        raise
+                                    break
+                                else:
+                                    with state.lock:
+                                        state.initial_written = True
+                                    break
+                            else:
+                                try:
+                                    initial_id, _boundary = _send_prompt_request(
+                                        client,
+                                        initial_params,
+                                        cancel_event=state.cancel_event,
+                                        write_timeout=max(0.0, initial_deadline - time.monotonic()),
+                                        deadline=initial_deadline,
+                                        require_update_seq=require_update_seq,
+                                    )
+                                except AcpUpdateSeqChangedError:
+                                    if not is_review_prompt:
+                                        raise
+                                    wait_idle = getattr(client, "wait_for_rx_idle", None)
+                                    if callable(wait_idle):
+                                        wait_idle(
+                                            cancel_event=state.cancel_event,
+                                            deadline=initial_deadline,
+                                        )
+                                    if state.cancel_event.is_set():
+                                        with state.lock:
+                                            state.closing = True
+                                        cancelled_early = True
+                                        break
+                                    if time.monotonic() >= initial_deadline:
+                                        raise TimeoutError("session/prompt") from None
+                                    continue
+                                except AcpWriteUncertainError as exc:
+                                    with state.lock:
+                                        if state.uncertain_error is None:
+                                            state.uncertain_error = exc
+                                        state.closing = True
+                                    proc.stale = True
+                                    raise
+                                except (ConnectionError, EOFError):
+                                    with state.lock:
+                                        if state.cancelled or state.cancel_event.is_set():
+                                            state.closing = True
+                                            cancelled_early = True
+                                    if not cancelled_early:
+                                        raise
+                                    break
+                                else:
+                                    with state.lock:
+                                        state.initial_prompt_id = initial_id
+                                        state.active_prompt_id = initial_id
+                                        if initial_id is not None:
+                                            state.in_flight_ids.add(initial_id)
+                                            state.prompt_order = [initial_id]
+                                            state.prompt_submit_index[initial_id] = (
+                                                state.next_prompt_index
+                                            )
+                                            state.next_prompt_index += 1
+                                        state.initial_written = True
+                                    break
                     finally:
                         state.write_serialize_lock.release()
             if cancelled_early:
@@ -1166,6 +1309,11 @@ def _client_supports_on_allocated(client: Any) -> bool:
         return False
 
 
+def _has_atomic_review_handoff(client: Any) -> bool:
+    """True only when the client explicitly advertises atomic rx/write handoff."""
+    return getattr(client, "has_atomic_rx_write_handoff", False) is True
+
+
 def _send_prompt_request(
     client: Any,
     params: dict[str, Any],
@@ -1175,6 +1323,7 @@ def _send_prompt_request(
     cancel_event: threading.Event | None = None,
     write_timeout: float | None = None,
     deadline: float | None = None,
+    require_update_seq: int | None = None,
 ) -> tuple[Any, bool]:
     """Send ``session/prompt`` passing only kwargs supported by ``client.send_request``."""
     send = client.send_request
@@ -1187,6 +1336,7 @@ def _send_prompt_request(
             cancel_event=cancel_event,
             write_timeout=write_timeout,
             deadline=deadline,
+            require_update_seq=require_update_seq,
         )
         return msg_id, pre_write_event is not None
     try:
@@ -1208,6 +1358,10 @@ def _send_prompt_request(
         kwargs["cancel_event"] = cancel_event
     if deadline is not None and ("deadline" in sig_params or has_var_kw):
         kwargs["deadline"] = deadline
+    if require_update_seq is not None:
+        if "require_update_seq" not in sig_params and not has_var_kw:
+            raise AgyAcpError("prompt client does not support guarded require_update_seq")
+        kwargs["require_update_seq"] = require_update_seq
     if write_timeout is not None and ("write_timeout" in sig_params or has_var_kw):
         kwargs["write_timeout"] = write_timeout
     elif (
@@ -2054,7 +2208,11 @@ def fork_session(
                 SESSION_NEW_TIMEOUT,
             )
             forked_id = forked.get("sessionId") if isinstance(forked, dict) else None
-            if not isinstance(forked_id, str) or not forked_id:
+            if (
+                not isinstance(forked_id, str)
+                or not forked_id.strip()
+                or forked_id.strip() == acp_id.strip()
+            ):
                 return None
             proc.acp_session_id = forked_id
             try:
@@ -2114,24 +2272,63 @@ def _fork_parent_binding(
     return _read_named_binding(parent_session_id, persistence=persistence, agent=agent)
 
 
-def _live_binding(parent_session_id: str) -> dict | None:
+def _proc_binding_dict(proc: Proc) -> dict[str, str]:
+    return {
+        "session_id": proc.acp_session_id,
+        "acp_session_id": proc.acp_session_id,
+        "cwd": proc.cwd,
+        "dirs_fingerprint": proc.dirs_fingerprint,
+        "prompt_fingerprint": proc.prompt_fingerprint,
+        "mcp_fingerprint": proc.mcp_fingerprint,
+        "cli_fingerprint": proc.cli_fingerprint,
+        "agy_version": proc.agy_version,
+    }
+
+
+def _live_binding_for_parent(
+    parent_session_id: str,
+    *,
+    parent: Any,
+    home: str,
+) -> dict | None:
+    """Return the exact parent agent's live ACP binding within ``home``."""
     with _GUARD:
-        procs = list(_PROCS.values())
-    for proc in procs:
+        cand = _PROCS.get((home, parent_session_id))
+        if (
+            cand is not None
+            and cand.agent_ref is parent
+            and cand.hermes_session_id == parent_session_id
+            and bool(cand.acp_session_id)
+            and not cand.stale
+            and not cand.reaped
+            and _alive(cand)
+        ):
+            return _proc_binding_dict(cand)
+        for detached in _DETACHED_BY_KEY.get((home, parent_session_id), ()):
+            if (
+                detached.agent_ref is parent
+                and detached.hermes_session_id == parent_session_id
+                and bool(detached.acp_session_id)
+                and not detached.stale
+                and not detached.reaped
+                and _alive(detached)
+            ):
+                return _proc_binding_dict(detached)
+    return None
+
+
+def _live_binding(parent_session_id: str) -> dict | None:
+    home = os.path.realpath(str(get_hermes_home()))
+    with _GUARD:
+        items = list(_PROCS.items())
+    for key, proc in items:
+        if key[0] != home:
+            continue
         if proc.hermes_session_id != parent_session_id or not proc.acp_session_id:
             continue
         if proc.stale or proc.reaped or not _alive(proc):
             continue
-        return {
-            "session_id": proc.acp_session_id,
-            "acp_session_id": proc.acp_session_id,
-            "cwd": proc.cwd,
-            "dirs_fingerprint": proc.dirs_fingerprint,
-            "prompt_fingerprint": proc.prompt_fingerprint,
-            "mcp_fingerprint": proc.mcp_fingerprint,
-            "cli_fingerprint": proc.cli_fingerprint,
-            "agy_version": proc.agy_version,
-        }
+        return _proc_binding_dict(proc)
     return None
 
 
@@ -2214,12 +2411,16 @@ class _OrderedIdleDelivery:
         # Tests pause here after bind and before drain. Production leaves it unset.
         self._after_bind: Any = None
 
-    def buffer_update(self, payload: Any) -> None:
-        """Append one update. Does not apply it. Safe under ``client._lock``."""
+    def buffer_update_seq(self, payload: Any, rx_seq: int | None) -> None:
+        """Append one sequenced update. Does not apply it. Safe under ``client._lock``."""
         with self._lock:
             if self._proc is None and len(self._buffer) >= _IDLE_UNBOUND_CAP:
                 self._buffer.popleft()
-            self._buffer.append(payload)
+            self._buffer.append((rx_seq, payload))
+
+    def buffer_update(self, payload: Any) -> None:
+        """Append one update. Does not apply it. Safe under ``client._lock``."""
+        self.buffer_update_seq(payload, None)
 
     def on_permission(self, req_id: Any, params: Any = None) -> None:
         """Cancel an idle permission off the read loop via the reply worker."""
@@ -2265,16 +2466,25 @@ class _OrderedIdleDelivery:
                 with self._lock:
                     if not self._buffer:
                         return
-                    payload = self._buffer.popleft()
+                    entry = self._buffer.popleft()
+                if isinstance(entry, tuple) and len(entry) == 2 and (
+                    entry[0] is None or (isinstance(entry[0], int) and not isinstance(entry[0], bool))
+                ):
+                    rx_seq, payload = entry
+                else:
+                    rx_seq, payload = None, entry
                 try:
-                    _replay_startup_update(proc, payload)
+                    if rx_seq is None:
+                        _replay_startup_update(proc, payload)
+                    else:
+                        _replay_startup_update(proc, payload, rx_seq=rx_seq)
                 except Exception:
                     logger.debug("idle update apply failed", exc_info=True)
 
 
-def _replay_startup_update(proc: Proc, payload: Any) -> None:
+def _replay_startup_update(proc: Proc, payload: Any, *, rx_seq: int | None = None) -> None:
     _note_update(proc, payload)
-    _apply_live_update(proc, payload)
+    _apply_live_update(proc, payload, rx_seq=rx_seq)
 
 
 def _arm_idle(proc: Proc) -> None:
@@ -2321,7 +2531,45 @@ def _on_idle_event(proc: Proc, kind: str, payload: Any) -> None:
         logger.debug("cancelled an idle Antigravity permission request")
 
 
-def _apply_live_update(proc: Proc, params: Any) -> None:
+def _mark_mode_unsafe_locked(proc: Proc, *, rx_seq: int | None = None) -> None:
+    """Caller must hold ``_GUARD``."""
+    proc.mode_unsafe_epoch += 1
+    if rx_seq is not None:
+        if rx_seq > proc.mode_unsafe_seq:
+            proc.mode_unsafe_seq = rx_seq
+    else:
+        proc.mode_unseq_unsafe_epoch += 1
+
+
+def _note_mode_unsafe(proc: Proc, *, rx_seq: int | None = None) -> None:
+    with _GUARD:
+        _mark_mode_unsafe_locked(proc, rx_seq=rx_seq)
+
+
+def _drain_turn_queue_updates(proc: Proc, turn_queue: queue.Queue) -> None:
+    """Replay already-queued ``update`` events without reordering other events."""
+    pending: list[Any] = []
+    while True:
+        try:
+            event = turn_queue.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(event, tuple) and event and event[0] == "update":
+            payload = event[1] if len(event) > 1 else {}
+            try:
+                _replay_startup_update(proc, payload)
+            except Exception:
+                logger.debug("queued update apply failed", exc_info=True)
+        else:
+            pending.append(event)
+    if pending:
+        with turn_queue.mutex:
+            for event in reversed(pending):
+                turn_queue.queue.appendleft(event)
+            turn_queue.not_empty.notify_all()
+
+
+def _apply_live_update(proc: Proc, params: Any, *, rx_seq: int | None = None) -> None:
     _touch_activity(proc)
     if not isinstance(params, dict):
         return
@@ -2334,16 +2582,27 @@ def _apply_live_update(proc: Proc, params: Any) -> None:
             extra_secrets=_attachment_extra_secrets(proc),
         )
     elif kind in {"config_option_update", "session_info_update", "usage_update", "current_mode_update"}:
-        _capture_session_config(proc, update if kind == "config_option_update" else {})
+        if kind == "config_option_update":
+            _capture_session_config(proc, update, rx_seq=rx_seq)
         if kind == "current_mode_update" and "currentModeId" in update:
             mode = update.get("currentModeId")
-            if isinstance(mode, str):
-                normalized = mode.strip().lower()
-                proc.reported_mode = normalized
-                proc.applied_mode = normalized if normalized in ACP_MODES else None
-            else:
-                proc.reported_mode = ""
-                proc.applied_mode = None
+            with _GUARD:
+                mode_stale = rx_seq is not None and rx_seq < proc.mode_state_seq
+                if not mode_stale:
+                    if isinstance(mode, str):
+                        normalized = mode.strip().lower()
+                        proc.reported_mode = normalized
+                        proc.applied_mode = normalized if normalized in ACP_MODES else None
+                        if rx_seq is not None and rx_seq > proc.mode_state_seq:
+                            proc.mode_state_seq = rx_seq
+                        if normalized not in ACP_MODES:
+                            _mark_mode_unsafe_locked(proc, rx_seq=rx_seq)
+                    else:
+                        proc.reported_mode = ""
+                        proc.applied_mode = None
+                        if rx_seq is not None and rx_seq > proc.mode_state_seq:
+                            proc.mode_state_seq = rx_seq
+                        _mark_mode_unsafe_locked(proc, rx_seq=rx_seq)
         if kind == "usage_update":
             used = update.get("used")
             size = update.get("size")
@@ -2356,7 +2615,7 @@ def _apply_live_update(proc: Proc, params: Any) -> None:
             if isinstance(title, str) and title.strip():
                 proc.last_title = " ".join(title.split())[:120]
     elif kind is None and ("configOptions" in update or "modes" in update or "models" in update):
-        _capture_session_config(proc, update)
+        _capture_session_config(proc, update, rx_seq=rx_seq)
 
 
 def _on_ephemeral_idle(proc: Proc, kind: str, payload: Any) -> None:
@@ -2379,20 +2638,40 @@ def _establish_safe_mode(agent: Any, proc: Proc) -> bool:
     safe_mode = resolve_acp_mode(agent)
     if safe_mode not in ACP_MODES:
         safe_mode = "default"
-    already_safe = proc.reported_mode in ACP_MODES
-    if not already_safe:
-        proc.applied_mode = None
-    _apply_session_mode(agent, proc)
-    if proc.applied_mode in ACP_MODES and proc.reported_mode in ACP_MODES:
-        return True
-    if already_safe and proc.reported_mode in ACP_MODES:
-        return True
-    if _set_config_option(proc, "mode", safe_mode):
-        if proc.reported_mode not in ACP_MODES:
-            proc.reported_mode = safe_mode
-        if proc.applied_mode not in ACP_MODES:
+    with _GUARD:
+        unsafe_epoch = proc.mode_unsafe_epoch
+        unseq_before = proc.mode_unseq_unsafe_epoch
+        verified_epoch = proc.mode_safe_verified_epoch
+        unseq_verified = proc.mode_unseq_safe_epoch
+        if (
+            unsafe_epoch == verified_epoch
+            and unseq_before == unseq_verified
+            and proc.reported_mode == safe_mode
+            and proc.reported_mode in ACP_MODES
+        ):
             proc.applied_mode = safe_mode
-        return proc.reported_mode in ACP_MODES and proc.applied_mode in ACP_MODES
+            return True
+        if proc.reported_mode not in ACP_MODES:
+            proc.applied_mode = None
+    if _set_config_option(proc, "mode", safe_mode):
+        _drain_idle_delivery(proc)
+        with _GUARD:
+            if proc.reported_mode not in ACP_MODES:
+                return False
+            if proc.mode_unseq_unsafe_epoch != unseq_before:
+                return False
+            if proc.mode_unsafe_epoch != unsafe_epoch:
+                # Permit an older in-flight unsafe update only when a strictly
+                # newer confirmed safe mode reply superseded it (N4).
+                if not (
+                    proc.last_confirmed_mode_seq > proc.mode_unsafe_seq
+                    and proc.last_confirmed_mode_seq > 0
+                ):
+                    return False
+            proc.mode_safe_verified_epoch = proc.mode_unsafe_epoch
+            proc.mode_unseq_safe_epoch = proc.mode_unseq_unsafe_epoch
+            proc.applied_mode = proc.reported_mode
+            return True
     return False
 
 
@@ -3025,18 +3304,33 @@ def _start(
     *,
     cli_fp: str = "",
     cli_argv: list[str] | None = None,
+    review_tools: frozenset[str] | None = None,
+    parent_binding: dict[str, Any] | None = None,
 ) -> EnsureResult:
     att: Any = None
+    popen: Any = None
     proc: Proc | None = None
     published = False
+    is_review = review_tools is not None
     try:
         with _GUARD:
             start_epoch = _UNLOAD_EPOCH
-        att = attachment(agent, add_dirs=extra_dirs, forwarded_mcp=forwarded)
+        if is_review:
+            att = attachment(
+                agent,
+                add_dirs=extra_dirs,
+                background_review=True,
+            )
+            if bool(att.get("degraded")) or not bool(att.get("listener_acquired")):
+                raise AgyAcpError(
+                    "background review requires an active delegated MCP listener"
+                )
+        else:
+            att = attachment(agent, add_dirs=extra_dirs, forwarded_mcp=forwarded)
         system_prompt = compose_system_prompt(
             agent,
             extra_secrets=attachment_secrets(att),
-            include_tool_guidance=_should_include_tool_guidance(att),
+            include_tool_guidance=False if is_review else _should_include_tool_guidance(att),
         )
         prompt_fp = prompt_fingerprint(system_prompt)
         mcp_fp = str(att.get("mcp_fingerprint") or "")
@@ -3063,7 +3357,12 @@ def _start(
             cli_fingerprint=cli_fp,
             idle_delivery=startup,
             scope_unit=getattr(popen, "_hermes_agy_scope_unit", None),
+            review_tools=review_tools,
         )
+        if is_review and not _has_atomic_review_handoff(client):
+            raise AgyAcpError(
+                "background review requires selectable non-blocking stdio pipes"
+            )
         # Visible to cancel() before initialize/resume/load/new/set_model block.
         _procs_put(key, proc, start_epoch=start_epoch)
         _start_idle_reaper_if_needed()
@@ -3080,10 +3379,23 @@ def _start(
             mcp_fp,
             system_prompt,
             att,
+            review_mode=is_review,
+            parent_binding=parent_binding,
         )
-        _select_model(agent, proc, model_id)
-        _apply_session_mode(agent, proc)
-        _arm_idle(proc)
+        _select_model(agent, proc, model_id, strict_effort=is_review)
+        if is_review:
+            if not _establish_safe_mode(agent, proc):
+                raise AgyAcpError("background review requires a safe ACP mode")
+            _drain_idle_delivery(proc)
+            expected_family, expected_effort = _review_expected_model_effort(
+                agent, proc, model_id
+            )
+            with _GUARD:
+                proc.review_expected_model = (expected_family, expected_effort)
+            _verify_review_ready(proc)
+        else:
+            _apply_session_mode(agent, proc)
+            _arm_idle(proc)
         _raise_if_startup_cancelled(proc)
         was_reaped = False
         with _GUARD:
@@ -3108,9 +3420,44 @@ def _start(
                     _DETACHED_PROCS.add(proc)
                     should_reap = True
         if should_reap and proc is not None:
+            if (
+                is_review
+                and proc.acp_session_id
+                and not proc.stale
+                and proc.client is not None
+                and _alive(proc)
+            ):
+                # Post-fork startup failed before proc.starting cleared; send
+                # best-effort session/close for the distinct forked ID.
+                try:
+                    proc.client.request(
+                        "session/close",
+                        {"sessionId": proc.acp_session_id},
+                        SESSION_CLOSE_TIMEOUT,
+                    )
+                except Exception:
+                    logger.debug("post-fork startup session/close failed", exc_info=True)
+                proc.acp_session_id = ""
             _reap_proc(agent, proc, claimed=True)
-        elif proc is None and att is not None:
-            _release_attach(agent, att)
+        elif proc is None:
+            if popen is not None:
+                _terminate_group(popen)
+                for pipe_name in ("stdin", "stdout", "stderr"):
+                    stream = getattr(popen, pipe_name, None)
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            logger.debug("closing %s after startup failure failed", pipe_name, exc_info=True)
+                scope_unit = getattr(popen, "_hermes_agy_scope_unit", None)
+                if scope_unit:
+                    try:
+                        stop_scope_unit(scope_unit, no_block=True)
+                    except Exception:
+                        logger.debug("stopping agy systemd scope failed", exc_info=True)
+            if att is not None:
+                _release_attach(agent, att)
         raise
 
 
@@ -3124,6 +3471,7 @@ def _initialize(proc: Proc) -> None:
     proc.agy_version = version
     capabilities = result.get("agentCapabilities") if isinstance(result, dict) else None
     proc.supports_system_prompt_append = _system_prompt_append_supported(capabilities)
+    proc.supports_fork = _fork_supported(result)
     proc.tier_supported = _tier_advertised(capabilities)
 
 
@@ -3147,6 +3495,68 @@ def _tier_advertised(capabilities: Any) -> bool:
     return isinstance(antigravity, dict) and antigravity.get("tier") is True
 
 
+def _open_review_fork_session(
+    agent: Any,
+    proc: Proc,
+    cwd: str,
+    extra_dirs: list[str],
+    system_prompt: str,
+    mcp_servers: list,
+    *,
+    parent_binding: dict[str, Any] | None = None,
+) -> bool:
+    """Open an isolated native ``session/fork`` for a validated background review."""
+    if proc.supports_fork is not True:
+        raise AgyAcpError("Antigravity ACP server does not advertise session/fork")
+    binding = parent_binding
+    if binding is None:
+        parent = getattr(agent, "_delegated_review_parent", None)
+        parent_sid = getattr(parent, "session_id", None) if parent is not None else None
+        if not isinstance(parent_sid, str) or not parent_sid.strip():
+            raise AgyAcpError("background review parent session binding is unavailable")
+        home = os.path.realpath(str(get_hermes_home()))
+        binding = _live_binding_for_parent(parent_sid, parent=parent, home=home)
+        if binding is None:
+            binding = _read_named_binding(parent_sid, agent=parent)
+    parent_acp_id = _binding_acp_id(binding)
+    if not parent_acp_id:
+        raise AgyAcpError("background review parent ACP binding is unavailable")
+    params: dict[str, Any] = {
+        "sessionId": parent_acp_id,
+        "cwd": cwd,
+        "mcpServers": mcp_servers,
+    }
+    if extra_dirs:
+        params["additionalDirectories"] = list(extra_dirs)
+    meta = _system_prompt_meta(proc, system_prompt)
+    if meta is not None:
+        params["_meta"] = meta
+    with _GUARD:
+        before_fork_unsafe = proc.mode_unsafe_epoch
+    forked, forked_seq = _request_with_seq(proc, "session/fork", params, SESSION_NEW_TIMEOUT)
+    _pull_warnings(proc, proc.warn_queue)
+    forked_id = forked.get("sessionId") if isinstance(forked, dict) else None
+    if (
+        not isinstance(forked_id, str)
+        or not forked_id.strip()
+        or forked_id.strip() == parent_acp_id.strip()
+    ):
+        raise AgyAcpError("session/fork did not return a distinct session id")
+    proc.acp_session_id = forked_id
+    # Drain notifications emitted during session/fork in wire order before
+    # folding the fork response snapshot, without letting a safe snapshot clear
+    # an earlier unsafe, empty, or null mode notification without a reset.
+    _arm_idle(proc)
+    with _GUARD:
+        saw_unsafe_update = proc.mode_unsafe_epoch != before_fork_unsafe
+    _record_session_models(proc, forked, rx_seq=forked_seq)
+    with _GUARD:
+        if saw_unsafe_update and proc.reported_mode in ACP_MODES:
+            proc.reported_mode = ""
+            proc.applied_mode = None
+    return False
+
+
 def _open_acp_session(
     agent: Any,
     proc: Proc,
@@ -3157,8 +3567,21 @@ def _open_acp_session(
     mcp_fp: str,
     system_prompt: str,
     att: dict,
+    *,
+    review_mode: bool = False,
+    parent_binding: dict[str, Any] | None = None,
 ) -> bool:
     mcp_servers = _mcp_servers(att)
+    if review_mode:
+        return _open_review_fork_session(
+            agent,
+            proc,
+            cwd,
+            extra_dirs,
+            system_prompt,
+            mcp_servers,
+            parent_binding=parent_binding,
+        )
     binding = _read_binding(agent)
     resume_id = _matching_session_id(binding, cwd, dirs_fp, prompt_fp, mcp_fp)
     if resume_id:
@@ -3248,9 +3671,9 @@ def _try_existing(
     return result if isinstance(result, dict) else {}
 
 
-def _record_session_models(proc: Proc, payload: Any) -> None:
+def _record_session_models(proc: Proc, payload: Any, *, rx_seq: int | None = None) -> None:
     """Capture available model ids and per-family thought levels from ACP session state."""
-    _capture_session_config(proc, payload)
+    _capture_session_config(proc, payload, rx_seq=rx_seq)
     if not isinstance(payload, dict):
         return
     models = payload.get("models")
@@ -3282,38 +3705,73 @@ def _record_session_models(proc: Proc, payload: Any) -> None:
     }
 
 
-def _capture_session_config(proc: Proc, payload: Any) -> None:
-    """Fold configOptions, modes, currentModelId, and tier into the live proc."""
-    parsed = parse_session_config(payload)
+def _capture_session_config_locked(
+    proc: Proc,
+    parsed: Any,
+    tier: dict[str, str] | None,
+    *,
+    rx_seq: int | None = None,
+) -> None:
+    """Apply already-parsed config state atomically; caller must hold ``_GUARD``."""
     previous_family = str(
         getattr(proc, "reported_model_family", "") or getattr(proc, "current_family", "") or ""
     ).casefold()
-    if parsed.has_model and parsed.model_id:
+    model_stale = rx_seq is not None and rx_seq < proc.model_state_seq
+    thought_stale = rx_seq is not None and rx_seq < proc.thought_state_seq
+    mode_stale = rx_seq is not None and rx_seq < proc.mode_state_seq
+    if not model_stale and parsed.has_model and parsed.model_id:
         proc.reported_model_id = parsed.model_id
         if parsed.family:
             proc.current_family = parsed.family
             proc.reported_model_family = parsed.family.casefold()
+        if rx_seq is not None and rx_seq > proc.model_state_seq:
+            proc.model_state_seq = rx_seq
     new_family = str(
         getattr(proc, "reported_model_family", "") or getattr(proc, "current_family", "") or ""
     ).casefold()
-    if parsed.has_thought_levels:
-        _bind_advertised_thought_levels(proc, parsed.thought_levels, parsed.family or new_family)
-    elif new_family and previous_family and new_family != previous_family:
-        proc.advertised_thought_levels = ()
-        proc.reported_thought_level = None
-    if parsed.has_thought and parsed.thought_level:
-        proc.reported_thought_level = parsed.thought_level
-        proc.applied_thought_level = parsed.thought_level
-    if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
-        proc.reported_mode = parsed.raw_mode
-        proc.applied_mode = None
-    elif parsed.has_mode and parsed.mode in ACP_MODES:
-        proc.reported_mode = parsed.mode
-        proc.applied_mode = parsed.mode
-    if proc.tier_supported and isinstance(payload, dict):
-        tier = _tier_from_payload(payload)
-        if tier is not None:
-            proc.tier = tier
+    if not thought_stale:
+        stale_family_payload = model_stale and (
+            parsed.has_model
+            or (bool(parsed.family) and parsed.family.casefold() != new_family)
+        )
+        if parsed.has_thought_levels and not model_stale:
+            _bind_advertised_thought_levels(
+                proc, parsed.thought_levels, parsed.family or new_family
+            )
+            if rx_seq is not None and rx_seq > proc.thought_state_seq:
+                proc.thought_state_seq = rx_seq
+        elif not model_stale and new_family and previous_family and new_family != previous_family:
+            proc.advertised_thought_levels = ()
+            proc.reported_thought_level = None
+            if rx_seq is not None and rx_seq > proc.thought_state_seq:
+                proc.thought_state_seq = rx_seq
+        if parsed.has_thought and parsed.thought_level and not stale_family_payload:
+            proc.reported_thought_level = parsed.thought_level
+            proc.applied_thought_level = parsed.thought_level
+            if rx_seq is not None and rx_seq > proc.thought_state_seq:
+                proc.thought_state_seq = rx_seq
+    if not mode_stale:
+        if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
+            proc.reported_mode = parsed.raw_mode
+            proc.applied_mode = None
+            if rx_seq is not None and rx_seq > proc.mode_state_seq:
+                proc.mode_state_seq = rx_seq
+            _mark_mode_unsafe_locked(proc, rx_seq=rx_seq)
+        elif parsed.has_mode and parsed.mode in ACP_MODES:
+            proc.reported_mode = parsed.mode
+            proc.applied_mode = parsed.mode
+            if rx_seq is not None and rx_seq > proc.mode_state_seq:
+                proc.mode_state_seq = rx_seq
+    if tier is not None:
+        proc.tier = tier
+
+
+def _capture_session_config(proc: Proc, payload: Any, *, rx_seq: int | None = None) -> None:
+    """Fold configOptions, modes, currentModelId, and tier into the live proc."""
+    parsed = parse_session_config(payload)
+    tier = _tier_from_payload(payload) if proc.tier_supported and isinstance(payload, dict) else None
+    with _GUARD:
+        _capture_session_config_locked(proc, parsed, tier, rx_seq=rx_seq)
 
 
 def _bind_advertised_thought_levels(
@@ -3325,21 +3783,25 @@ def _bind_advertised_thought_levels(
     family_key = (family or proc.reported_model_family or proc.current_family or "").casefold()
     if family_key:
         proc.advertised_thought_levels_by_family[family_key] = tuple(levels)
-        proc.reported_model_family = family_key
-        proc.advertised_thought_levels = tuple(levels)
-        return
     proc.advertised_thought_levels = tuple(levels)
 
 
-def _note_applied_model(proc: Proc, wire_model_id: str, parsed: Any) -> None:
-    """Record a successful model change when the response omitted a fresh report."""
+def _note_applied_model_locked(
+    proc: Proc,
+    wire_model_id: str,
+    parsed: Any,
+    *,
+    reply_seq: int | None = None,
+) -> None:
+    """Caller must hold ``_GUARD``."""
+    model_stale = reply_seq is not None and reply_seq < proc.model_state_seq
+    thought_stale = reply_seq is not None and reply_seq < proc.thought_state_seq
+    if model_stale:
+        return
     previous = (proc.reported_model_family or proc.current_family or "").casefold()
     if getattr(parsed, "has_model", False) and getattr(parsed, "model_id", ""):
         family = parsed.family or split_model_effort(parsed.model_id)[0]
     else:
-        # An empty set_model result must not keep the previous id. Leaving it
-        # would suppress a later switch back; recording it as current would
-        # skip the next set_model and the thought override that follows it.
         proc.reported_model_id = ""
         family = split_model_effort(wire_model_id)[0] if wire_model_id else ""
         if family:
@@ -3347,29 +3809,71 @@ def _note_applied_model(proc: Proc, wire_model_id: str, parsed: Any) -> None:
     family_key = (family or "").casefold()
     if family_key:
         proc.reported_model_family = family_key
+    if reply_seq is not None and reply_seq > proc.model_state_seq:
+        proc.model_state_seq = reply_seq
+    if thought_stale:
+        return
     thought_updated = bool(getattr(parsed, "has_thought_levels", False))
     if family_key and previous and family_key != previous and not thought_updated:
         proc.advertised_thought_levels = ()
         proc.reported_thought_level = None
+        if reply_seq is not None and reply_seq > proc.thought_state_seq:
+            proc.thought_state_seq = reply_seq
     elif not getattr(parsed, "has_thought", False):
         proc.reported_thought_level = None
+        if reply_seq is not None and reply_seq > proc.thought_state_seq:
+            proc.thought_state_seq = reply_seq
 
 
-def _acknowledge_applied_config(proc: Proc, config_id: str, value: str, result: Any) -> None:
+def _note_applied_model(
+    proc: Proc,
+    wire_model_id: str,
+    parsed: Any,
+    *,
+    reply_seq: int | None = None,
+) -> None:
+    """Record a successful model change when the response omitted a fresh report."""
+    with _GUARD:
+        _note_applied_model_locked(proc, wire_model_id, parsed, reply_seq=reply_seq)
+
+
+def _acknowledge_applied_config(
+    proc: Proc,
+    config_id: str,
+    value: str,
+    result: Any,
+    *,
+    reply_seq: int | None = None,
+) -> None:
     """Update reported fields after a successful mutation with a partial response."""
     parsed = parse_session_config(result)
-    _capture_session_config(proc, result)
-    if config_id == "mode":
-        if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
-            proc.reported_mode = parsed.raw_mode
-            proc.applied_mode = None
-        elif not parsed.has_mode and value in ACP_MODES:
-            proc.reported_mode = value
-    elif config_id == "thought_level":
-        if not parsed.has_thought and isinstance(value, str) and value:
-            proc.reported_thought_level = value
-    elif config_id == "model":
-        _note_applied_model(proc, value, parsed)
+    tier = _tier_from_payload(result) if proc.tier_supported and isinstance(result, dict) else None
+    with _GUARD:
+        _capture_session_config_locked(proc, parsed, tier, rx_seq=reply_seq)
+        if config_id == "mode":
+            mode_stale = reply_seq is not None and reply_seq < proc.mode_state_seq
+            if mode_stale:
+                return
+            if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
+                proc.reported_mode = parsed.raw_mode
+                proc.applied_mode = None
+                if reply_seq is not None and reply_seq > proc.mode_state_seq:
+                    proc.mode_state_seq = reply_seq
+            elif parsed.has_mode and parsed.mode in ACP_MODES:
+                if reply_seq is not None and reply_seq > proc.last_confirmed_mode_seq:
+                    proc.last_confirmed_mode_seq = reply_seq
+            elif not parsed.has_mode and value in ACP_MODES:
+                proc.reported_mode = value
+                if reply_seq is not None and proc.review_tools is not None and reply_seq > proc.mode_state_seq:
+                    proc.mode_state_seq = reply_seq
+        elif config_id == "thought_level":
+            thought_stale = reply_seq is not None and reply_seq < proc.thought_state_seq
+            if not thought_stale and not parsed.has_thought and isinstance(value, str) and value:
+                proc.reported_thought_level = value
+                if reply_seq is not None and reply_seq > proc.thought_state_seq:
+                    proc.thought_state_seq = reply_seq
+        elif config_id == "model":
+            _note_applied_model_locked(proc, value, parsed, reply_seq=reply_seq)
 
 
 def _tier_from_payload(payload: dict[str, Any]) -> dict[str, str] | None:
@@ -3429,17 +3933,121 @@ def _thought_already_current(proc: Proc, level: str | None) -> bool:
     return proc.reported_thought_level == level
 
 
-def _apply_reported_thought(proc: Proc, level: str | None) -> None:
+def _effective_reported_effort(proc: Proc) -> str | None:
+    """Authoritative reported thought level, falling back to model-id suffix."""
+    reported = proc.reported_thought_level
+    if isinstance(reported, str) and reported.strip():
+        return reported.strip().lower()
+    reported_id = (proc.reported_model_id or "").strip()
+    if reported_id:
+        _, suffix = split_model_effort(reported_id)
+        if suffix:
+            return suffix.lower()
+    return None
+
+
+def _review_expected_model_effort(
+    agent: Any,
+    proc: Proc,
+    model_id: str | None,
+) -> tuple[str, str | None]:
+    """Compute the required ``(family, target_effort)`` for a review fork."""
+    family, model_effort = split_model_effort(model_id)
+    effective_family = family or proc.current_family
+    supported = _supported_efforts_for(proc, effective_family)
+    override = resolve_thought_level(agent, model_id, supported_levels=supported)
+    if not model_id:
+        return ("", override)
+    if supported == ():
+        return (family, None)
+    if override is not None:
+        return (family, override)
+    if model_effort is not None:
+        return (family, model_effort)
+    return (family, default_thought_level(supported))
+
+
+def _verify_review_model_state(
+    proc: Proc,
+    *,
+    expected_family: str,
+    expected_effort: str | None,
+) -> None:
+    """Fail closed if reported model family or effective effort contradicts request."""
+    with _GUARD:
+        reported_id = (proc.reported_model_id or "").strip()
+        reported_family = (proc.reported_model_family or "").strip()
+        reported_thought = proc.reported_thought_level
+    if reported_id and not reported_family:
+        reported_family, _ = split_model_effort(reported_id)
+    if expected_family:
+        expected_cf = expected_family.casefold()
+        if reported_family and reported_family.casefold() != expected_cf:
+            raise AgyAcpError("background review model mismatch")
+        if reported_id:
+            rep_id_family, _ = split_model_effort(reported_id)
+            if rep_id_family and rep_id_family.casefold() != expected_cf:
+                raise AgyAcpError("background review model mismatch")
+    if expected_effort:
+        if isinstance(reported_thought, str) and reported_thought.strip():
+            reported_effort: str | None = reported_thought.strip().lower()
+        elif reported_id:
+            _, suffix = split_model_effort(reported_id)
+            reported_effort = suffix.lower() if suffix else None
+        else:
+            reported_effort = None
+        if reported_effort and reported_effort != expected_effort.casefold():
+            raise AgyAcpError("background review reasoning effort mismatch")
+
+
+def _verify_review_ready(proc: Proc) -> None:
+    """Fail closed unless mode and expected model/effort remain verified."""
+    with _GUARD:
+        unsafe_epoch = proc.mode_unsafe_epoch
+        verified_epoch = proc.mode_safe_verified_epoch
+        unseq_unsafe = proc.mode_unseq_unsafe_epoch
+        unseq_safe = proc.mode_unseq_safe_epoch
+        reported_mode = proc.reported_mode
+        expected = proc.review_expected_model
+    if (
+        unsafe_epoch != verified_epoch
+        or unseq_unsafe != unseq_safe
+        or reported_mode not in ACP_MODES
+    ):
+        raise AgyAcpError("background review requires a safe ACP mode")
+    if expected is not None:
+        expected_family, expected_effort = expected
+        _verify_review_model_state(
+            proc,
+            expected_family=expected_family,
+            expected_effort=expected_effort,
+        )
+
+
+def _apply_reported_thought(proc: Proc, level: str | None, *, strict: bool = False) -> None:
     if not isinstance(level, str) or not level:
         return
-    if _thought_already_current(proc, level):
+    if _thought_already_current(proc, level) or (
+        strict and _effective_reported_effort(proc) == level.casefold()
+    ):
         proc.applied_thought_level = level
         return
-    if level != proc.applied_thought_level and _set_config_option(proc, "thought_level", level):
-        proc.applied_thought_level = level
+    if level != proc.applied_thought_level or strict:
+        if _set_config_option(proc, "thought_level", level):
+            proc.applied_thought_level = level
+        elif strict:
+            raise AgyAcpError("background review reasoning effort was rejected")
+    if strict:
+        _verify_review_model_state(proc, expected_family="", expected_effort=level)
 
 
-def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
+def _select_model(
+    agent: Any,
+    proc: Proc,
+    model_id: str | None,
+    *,
+    strict_effort: bool = False,
+) -> None:
     """Select the model and apply Hermes's reasoning effort (defaulting bare models to high)."""
     if proc.client is None or not proc.acp_session_id:
         return
@@ -3472,34 +4080,89 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 if advertised is not None:
                     wire_model_id = advertised
 
-        if _model_already_current(proc, wire_model_id):
-            _apply_reported_thought(proc, target_effort)
+        already_matching_family_effort = (
+            strict_effort
+            and target_effort is not None
+            and bool(family)
+            and proc.reported_model_id.casefold() == family.casefold()
+            and _effective_reported_effort(proc) == target_effort.casefold()
+        )
+        if _model_already_current(proc, wire_model_id) or already_matching_family_effort:
+            _apply_reported_thought(proc, target_effort, strict=strict_effort)
+            if strict_effort:
+                _verify_review_model_state(
+                    proc, expected_family=family, expected_effort=target_effort
+                )
             return
 
         params = {"sessionId": proc.acp_session_id, "modelId": wire_model_id}
         try:
-            result = _request(proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False)
-            _acknowledge_applied_config(proc, "model", wire_model_id, result)
+            prior_family = proc.reported_model_family
+            result, result_seq = _request_with_seq(
+                proc, "session/set_model", params, SET_MODEL_TIMEOUT, terminal=False
+            )
+            result_parsed = parse_session_config(result)
+            _acknowledge_applied_config(proc, "model", wire_model_id, result, reply_seq=result_seq)
+            with _GUARD:
+                model_not_superseded = result_seq is None or result_seq >= proc.model_state_seq
+                if (
+                    strict_effort
+                    and model_not_superseded
+                    and not result_parsed.has_model
+                    and prior_family
+                    and family
+                    and prior_family.casefold() != family.casefold()
+                ):
+                    proc.reported_model_family = prior_family
+                    rollback_unconfirmed = True
+                else:
+                    rollback_unconfirmed = False
+            if rollback_unconfirmed:
+                raise AgyAcpError("background review model change was not confirmed")
             _, wire_effort = split_model_effort(wire_model_id.casefold())
+            pending_effort_step = supported != () and (
+                (wire_effort is not None and override is not None and override != wire_effort)
+                or (
+                    wire_effort is None
+                    and target_effort is not None
+                    and not _thought_already_current(proc, target_effort)
+                )
+            )
+            if strict_effort:
+                _verify_review_model_state(
+                    proc,
+                    expected_family=family,
+                    expected_effort=None if pending_effort_step else target_effort,
+                )
             if supported == ():
                 proc.applied_thought_level = None
             elif wire_effort is not None:
                 if override is not None and override != wire_effort:
                     if _set_config_option(proc, "thought_level", override):
                         proc.applied_thought_level = override
+                    elif strict_effort:
+                        raise AgyAcpError("background review reasoning effort was rejected")
                     else:
                         proc.applied_thought_level = wire_effort
+                elif strict_effort and target_effort and _effective_reported_effort(proc) is None:
+                    if _set_config_option(proc, "thought_level", target_effort):
+                        proc.applied_thought_level = target_effort
+                    else:
+                        raise AgyAcpError("background review reasoning effort was rejected")
                 elif wire_model_id != model_id:
                     proc.applied_thought_level = wire_effort
                 else:
                     proc.applied_thought_level = None
-            elif (
-                target_effort is not None
-                and target_effort != proc.applied_thought_level
-                and not _thought_already_current(proc, target_effort)
-                and _set_config_option(proc, "thought_level", target_effort)
-            ):
-                proc.applied_thought_level = target_effort
+            elif target_effort is not None and not _thought_already_current(proc, target_effort):
+                if target_effort != proc.applied_thought_level or strict_effort:
+                    if _set_config_option(proc, "thought_level", target_effort):
+                        proc.applied_thought_level = target_effort
+                    elif strict_effort:
+                        raise AgyAcpError("background review reasoning effort was rejected")
+            if strict_effort:
+                _verify_review_model_state(
+                    proc, expected_family=family, expected_effort=target_effort
+                )
             return
         except AcpRpcError as exc:
             if not _alive(proc):
@@ -3512,15 +4175,35 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 _raise_dead(proc, where="session/set_model")
             raise
         model_value = family or model_id
-        result = _request(
+        prior_family = proc.reported_model_family
+        result, result_seq = _request_with_seq(
             proc,
             "session/set_config_option",
             {"sessionId": proc.acp_session_id, "configId": "model", "value": model_value},
             SET_MODEL_TIMEOUT,
         )
-        _acknowledge_applied_config(proc, "model", str(model_value), result)
+        result_parsed = parse_session_config(result)
+        _acknowledge_applied_config(proc, "model", str(model_value), result, reply_seq=result_seq)
+        with _GUARD:
+            model_not_superseded = result_seq is None or result_seq >= proc.model_state_seq
+            if (
+                strict_effort
+                and model_not_superseded
+                and not result_parsed.has_model
+                and prior_family
+                and family
+                and prior_family.casefold() != family.casefold()
+            ):
+                proc.reported_model_family = prior_family
+                rollback_unconfirmed = True
+            else:
+                rollback_unconfirmed = False
+        if rollback_unconfirmed:
+            raise AgyAcpError("background review model change was not confirmed")
+        if strict_effort:
+            _verify_review_model_state(proc, expected_family=family, expected_effort=None)
         if target_effort and not _thought_already_current(proc, target_effort):
-            thought = _request(
+            thought, thought_seq = _request_with_seq(
                 proc,
                 "session/set_config_option",
                 {
@@ -3530,22 +4213,29 @@ def _select_model(agent: Any, proc: Proc, model_id: str | None) -> None:
                 },
                 SET_MODEL_TIMEOUT,
             )
-            _acknowledge_applied_config(proc, "thought_level", target_effort, thought)
+            _acknowledge_applied_config(
+                proc, "thought_level", target_effort, thought, reply_seq=thought_seq
+            )
             proc.applied_thought_level = target_effort
         elif target_effort:
             proc.applied_thought_level = target_effort
         else:
             proc.applied_thought_level = None
+        if strict_effort:
+            _verify_review_model_state(
+                proc, expected_family=family, expected_effort=target_effort
+            )
         return
-    if (
-        override is not None
-        and override != proc.applied_thought_level
-        and not _thought_already_current(proc, override)
-        and _set_config_option(proc, "thought_level", override)
-    ):
-        proc.applied_thought_level = override
-    elif _thought_already_current(proc, override):
-        proc.applied_thought_level = override
+    if override is not None:
+        if _thought_already_current(proc, override):
+            proc.applied_thought_level = override
+        elif override != proc.applied_thought_level or strict_effort:
+            if _set_config_option(proc, "thought_level", override):
+                proc.applied_thought_level = override
+            elif strict_effort:
+                raise AgyAcpError("background review reasoning effort was rejected")
+        if strict_effort:
+            _verify_review_model_state(proc, expected_family="", expected_effort=override)
 
 
 def _apply_session_mode(agent: Any, proc: Proc) -> None:
@@ -3575,13 +4265,19 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
     """
     params = {"sessionId": proc.acp_session_id, "configId": config_id, "value": value}
     try:
-        result = _request(proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False)
-        _acknowledge_applied_config(proc, config_id, value, result)
+        result, result_seq = _request_with_seq(
+            proc, "session/set_config_option", params, SET_MODEL_TIMEOUT, terminal=False
+        )
+        _acknowledge_applied_config(proc, config_id, value, result, reply_seq=result_seq)
         parsed = parse_session_config(result)
-        if config_id == "mode" and (
-            parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES)
-        ):
-            return False
+        if config_id == "mode":
+            if parsed.mode_unsafe or (parsed.mode_present and parsed.mode not in ACP_MODES):
+                return False
+            with _GUARD:
+                mode_seq = proc.mode_state_seq
+                reported_mode = proc.reported_mode
+            if result_seq is not None and result_seq < mode_seq and reported_mode not in ACP_MODES:
+                return False
         return True
     except AcpRpcError as exc:
         if not _alive(proc):
@@ -3597,20 +4293,26 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
         raise
 
 
-def _request(
+def _request_with_seq(
     proc: Proc,
     method: str,
     params: dict,
     timeout: float,
     *,
     terminal: bool = True,
-) -> dict:
+) -> tuple[dict, int | None]:
     _raise_if_startup_cancelled(proc)
     client = proc.client
     if client is None:
         _raise_dead(proc, where=method)
+    req_seq = getattr(client, "request_with_seq", None)
+    seq: int | None = None
     try:
-        result = client.request(method, params, timeout)
+        if callable(req_seq):
+            result, raw_seq = req_seq(method, params, timeout)
+            seq = raw_seq if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) else None
+        else:
+            result = client.request(method, params, timeout)
     except AcpRpcError as exc:
         _raise_if_startup_cancelled(proc)
         if not _alive(proc):
@@ -3627,7 +4329,19 @@ def _request(
         raise
     _raise_if_startup_cancelled(proc)
     if not isinstance(result, dict):
-        return {}
+        return {}, seq
+    return result, seq
+
+
+def _request(
+    proc: Proc,
+    method: str,
+    params: dict,
+    timeout: float,
+    *,
+    terminal: bool = True,
+) -> dict:
+    result, _seq = _request_with_seq(proc, method, params, timeout, terminal=terminal)
     return result
 
 
@@ -4655,18 +5369,21 @@ def _drain_turn(
                 _req_id, params = event[1], event[2]
                 projector.on_permission_request(params)
                 worker = propagate_context_to_thread(_handle_permission)
+                perm_kwargs: dict[str, Any] = {
+                    "agent": agent,
+                    "cancel_event": state.cancel_event if state is not None else None,
+                    "extra_secrets": extra_secrets,
+                    "session_cwd": proc.cwd,
+                    "hermes_tools_uds_active": _should_include_tool_guidance(
+                        getattr(proc, "attachment", None)
+                    ),
+                }
+                if proc.review_tools is not None:
+                    perm_kwargs["review_tools"] = proc.review_tools
                 threading.Thread(
                     target=worker,
                     args=(client, _req_id, params),
-                    kwargs={
-                        "agent": agent,
-                        "cancel_event": state.cancel_event if state is not None else None,
-                        "extra_secrets": extra_secrets,
-                        "session_cwd": proc.cwd,
-                        "hermes_tools_uds_active": _should_include_tool_guidance(
-                            getattr(proc, "attachment", None)
-                        ),
-                    },
+                    kwargs=perm_kwargs,
                     name="agy-acp-permission",
                     daemon=True,
                 ).start()
@@ -4863,6 +5580,7 @@ def _handle_permission(
     extra_secrets: tuple[str, ...] | list[str] = (),
     session_cwd: str | None = None,
     hermes_tools_uds_active: bool = False,
+    review_tools: frozenset[str] | None = None,
 ) -> None:
     """Decide one permission on its own worker thread and answer exactly once."""
     decision = {"outcome": {"outcome": "cancelled"}}
@@ -4872,8 +5590,20 @@ def _handle_permission(
             tool = {}
         options = params.get("options") if isinstance(params, dict) else None
         name = tool.get("name") if isinstance(tool.get("name"), str) else ""
-        callback = resolve_agent_approval_callback(agent) if agent is not None else None
-        extra = {} if callback is None else {"approval_callback": callback}
+        effective_review_tools = review_tools
+        if agent is not None and is_background_review_attempt(agent):
+            validated = delegated_review_tools(agent)
+            if validated is None:
+                effective_review_tools = frozenset()
+            elif effective_review_tools is None:
+                effective_review_tools = validated
+            else:
+                effective_review_tools = effective_review_tools & validated
+        if effective_review_tools is not None:
+            extra: dict[str, Any] = {"review_tools": effective_review_tools}
+        else:
+            callback = resolve_agent_approval_callback(agent) if agent is not None else None
+            extra = {} if callback is None else {"approval_callback": callback}
         decision = decide(
             name,
             "",
@@ -5055,7 +5785,7 @@ def _binding_skipped(agent: Any) -> bool:
     """Blank session ids and forks must not read or overwrite another binding."""
     if not _hermes_session_id(agent):
         return True
-    return bool(getattr(agent, "_persist_disabled", False))
+    return _is_detached_fork(agent)
 
 
 def persist_binding(agent: Any, proc: Proc) -> bool:
@@ -5263,6 +5993,13 @@ def _reap_proc(agent: Any, proc: Proc, *, claimed: bool = False) -> None:
                 logger.debug("closing the ACP client failed", exc_info=True)
             proc.client = None
         _terminate_group(proc.popen)
+        stderr_stream = getattr(proc.popen, "stderr", None)
+        stderr_close = getattr(stderr_stream, "close", None)
+        if callable(stderr_close):
+            try:
+                stderr_close()
+            except Exception:
+                logger.debug("closing child stderr during reap failed", exc_info=True)
         scope_unit = proc.scope_unit
         if scope_unit:
             proc.scope_unit = None
@@ -5472,11 +6209,20 @@ def _session_cwd(agent: Any = None) -> str:
     return os.path.realpath(os.fspath(resolved))
 
 
+def _is_detached_fork(agent: Any) -> bool:
+    """True when ``agent`` must never share the parent's process-map slot."""
+    if is_background_review_attempt(agent):
+        return True
+    return bool(getattr(agent, "_persist_disabled", False))
+
+
 def _map_key(agent: Any) -> tuple[str, str]:
     home = os.path.realpath(str(get_hermes_home()))
     session_id = _hermes_session_id(agent)
     if not session_id:
         return home, f"ephemeral:{id(agent)}"
+    if _is_detached_fork(agent):
+        return home, f"ephemeral:fork:{id(agent)}"
     return home, session_id
 
 

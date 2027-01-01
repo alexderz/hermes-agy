@@ -214,6 +214,8 @@ def register(ctx: Any) -> None:
             spec_kwargs["fork_session"] = fork_session
         if "list_commands" in spec_fields:
             spec_kwargs["list_commands"] = list_commands
+        if "supports_forked_background_review" in spec_fields:
+            spec_kwargs["supports_forked_background_review"] = True
         ctx.register_delegated_runtime(DelegatedRuntimeSpec(**spec_kwargs))
         ctx.on_unload(_unload)
         _register_viewer_prompt_hooks(ctx)

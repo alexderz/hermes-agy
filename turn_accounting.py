@@ -551,7 +551,7 @@ def run_post_turn_hooks(
     if interrupted or error is not None:
         return PostTurnHookResult(should_review_skills=should_review_skills)
     sync = getattr(agent, "_sync_external_memory_for_turn", None)
-    if callable(sync):
+    if callable(sync) and not getattr(agent, "_persist_disabled", False):
         try:
             sync(
                 original_user_message=original_user_message,
@@ -565,6 +565,7 @@ def run_post_turn_hooks(
     if (
         final_response
         and not getattr(agent, "skip_background_review", False)
+        and not getattr(agent, "_persist_disabled", False)
         and (should_review_memory or should_review_skills)
     ):
         spawn = getattr(agent, "_spawn_background_review", None)

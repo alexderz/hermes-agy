@@ -1723,14 +1723,29 @@ def _option_values(entry: dict[str, Any]) -> list[str]:
 
 
 def _note_reported_mode(value: Any, state: dict[str, Any]) -> None:
-    """Record one present mode field. A value outside ``ACP_MODES`` is unsafe."""
+    """Record one present mode field. Unsafe or conflicting modes fail closed."""
+    was_present = bool(state["present"])
+    prev_unsafe = bool(state["unsafe"])
+    prev_safe = str(state["safe"] or "")
     state["present"] = True
     if not isinstance(value, str):
-        state["raw"] = ""
+        if not prev_unsafe:
+            state["raw"] = ""
         state["safe"] = ""
         state["unsafe"] = True
         return
     raw = value.strip().lower()
+    if prev_unsafe:
+        state["safe"] = ""
+        state["unsafe"] = True
+        return
+    if was_present and prev_safe and raw != prev_safe:
+        # Conflicting safe modes emit empty raw_mode so callers never treat
+        # either side as verified safe without resetting.
+        state["raw"] = raw if raw not in ACP_MODES else ""
+        state["safe"] = ""
+        state["unsafe"] = True
+        return
     state["raw"] = raw
     if raw in ACP_MODES:
         state["safe"] = raw

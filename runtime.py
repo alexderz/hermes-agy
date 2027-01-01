@@ -29,9 +29,19 @@ except ImportError:
     from acp_client import AcpWriteUncertainError
 
 try:
-    from .approval_policy import admit, is_ephemeral_turn
+    from .approval_policy import (
+        admit,
+        is_background_review_attempt,
+        is_ephemeral_turn,
+        is_native_background_review,
+    )
 except ImportError:
-    from approval_policy import admit, is_ephemeral_turn
+    from approval_policy import (
+        admit,
+        is_background_review_attempt,
+        is_ephemeral_turn,
+        is_native_background_review,
+    )
 
 try:
     from .errors import (
@@ -217,6 +227,7 @@ def run_turn(
         raise RuntimeError(_CHECKPOINT_BLOCKED)
     copied = _copy_messages(messages)
     ephemeral = is_ephemeral_turn(agent)
+    is_review = is_native_background_review(agent)
     try:
         admit(agent, on_refuse_close=close_proc)
     except CallerKindRefusedError as exc:
@@ -247,7 +258,7 @@ def run_turn(
                 ensured = ensure(agent, model=model)
                 turn_proc = ensured.proc
                 plain, blocks = build_acp_prompt(user_message)
-                if ensured.is_new_session:
+                if ensured.is_new_session and not is_review:
                     secrets = attachment_secrets(ensured.proc.attachment or {})
                     seed = seed_turn(plain, list(copied), extra_secrets=secrets)
                     if seed:
@@ -304,6 +315,8 @@ def activate_fallback(agent: Any, result: dict[str, Any]) -> bool:
     fallback lets Hermes preserve the partial tool rows and emit
     ``PARTIAL_FAILED_TURN_NOTICE`` instead of blindly replaying side effects.
     """
+    if is_background_review_attempt(agent):
+        return False
     if isinstance(result, dict) and result.get("partial_tool_activity"):
         return False
     return bool(activate_delegated_runtime_fallback(agent, result))

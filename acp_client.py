@@ -23,7 +23,13 @@ import threading
 import time
 from typing import Any, Callable, Iterable, Iterator
 
-__all__ = ["AcpClient", "AcpRpcError", "AcpWriteUncertainError", "MAX_FRAME_BYTES"]
+__all__ = [
+    "AcpClient",
+    "AcpRpcError",
+    "AcpUpdateSeqChangedError",
+    "AcpWriteUncertainError",
+    "MAX_FRAME_BYTES",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +40,10 @@ _DEFAULT_PERMISSION_WRITE_TIMEOUT = 5.0
 _LOCK_POLL_SLICE = 0.05
 _READER_REPLY_QUEUE_MAX = 32
 _READER_REPLY_JOIN_TIMEOUT = 2.0
+_CONSUME_BATCH_MAX = 64
+_RX_IDLE = 0
+_RX_PROCESSING = 1
+_RX_TERMINATING = 2
 
 
 def _acquire_lock_bounded(
@@ -86,6 +96,10 @@ class AcpWriteUncertainError(ConnectionError):
     """Transport write failed after bytes may already have reached ``agy``."""
 
 
+class AcpUpdateSeqChangedError(Exception):
+    """A newer ``session/update`` arrived before the first byte was written."""
+
+
 class AcpClient:
     """Speak ACP over an already-open stdio pair. This type does not spawn."""
 
@@ -121,8 +135,15 @@ class AcpClient:
         self._fallback_abandoned = False
         self._fallback_cond = threading.Condition(self._lock)
         self._stdin_fd = self._init_selectable_stdin(stdin)
+        self._stdout_fd = self._init_selectable_stdout(stdout)
+        self._stdout_selectable = self._stdout_fd >= 0
         self._next_id = 1
+        self._rx_seq = 0
+        self._update_rx_seq = 0
+        self._rx_state = _RX_IDLE
+        self._rx_cond = threading.Condition(self._lock)
         self._pending: dict[Any, queue.Queue] = {}
+        self._finish_waiters: list[queue.Queue] = []
         self._turn_ids: set[Any] = set()
         self._methods: dict[Any, str] = {}
         self._turn_queue: queue.Queue | None = None
@@ -136,16 +157,53 @@ class AcpClient:
         self._finished = False
         self._terminal_exc: BaseException | None = None
         self._wake_r, self._wake_w = os.pipe()
-        os.set_blocking(self._wake_w, False)
-        self._write_wake_r, self._write_wake_w = os.pipe()
-        os.set_blocking(self._write_wake_r, False)
-        os.set_blocking(self._write_wake_w, False)
-        self._reader = threading.Thread(target=self._read_loop, name="agy-acp-read", daemon=True)
-        self._responder = threading.Thread(
-            target=self._reply_loop, name="agy-acp-reply", daemon=True
-        )
-        self._responder.start()
-        self._reader.start()
+        try:
+            os.set_blocking(self._wake_w, False)
+            self._write_wake_r, self._write_wake_w = os.pipe()
+            try:
+                os.set_blocking(self._write_wake_r, False)
+                os.set_blocking(self._write_wake_w, False)
+            except Exception:
+                self._close_fd(self._write_wake_r)
+                self._close_fd(self._write_wake_w)
+                self._write_wake_r = -1
+                self._write_wake_w = -1
+                raise
+        except Exception:
+            self._close_fd(self._wake_r)
+            self._close_fd(self._wake_w)
+            self._wake_r = -1
+            self._wake_w = -1
+            raise
+        responder_started = False
+        try:
+            self._reader = threading.Thread(
+                target=self._read_loop, name="agy-acp-read", daemon=True
+            )
+            self._responder = threading.Thread(
+                target=self._reply_loop, name="agy-acp-reply", daemon=True
+            )
+            self._responder.start()
+            responder_started = True
+            self._reader.start()
+        except BaseException:
+            if responder_started:
+                try:
+                    self._shutdown_reply_worker()
+                except Exception:
+                    logger.debug("shutdown reply worker after init failure failed", exc_info=True)
+            with self._lock:
+                rr, rw = self._wake_r, self._wake_w
+                self._wake_r = -1
+                self._wake_w = -1
+                wr, ww = self._write_wake_r, self._write_wake_w
+                self._write_wake_r = -1
+                self._write_wake_w = -1
+            self._close_fd(rr)
+            self._close_fd(rw)
+            self._close_fd(wr)
+            self._close_fd(ww)
+            raise
 
     @staticmethod
     def _init_selectable_stdin(stdin: Any) -> int:
@@ -161,11 +219,63 @@ class AcpClient:
             pass
         return -1
 
+    @staticmethod
+    def _init_selectable_stdout(stdout: Any) -> int:
+        fileno = getattr(stdout, "fileno", None)
+        if fileno is None:
+            return -1
+        try:
+            fd = fileno()
+            if isinstance(fd, int) and fd >= 0:
+                os.set_blocking(fd, False)
+                return fd
+        except (OSError, ValueError, AttributeError):
+            pass
+        return -1
+
+    def _atomic_handoff_locked(self) -> bool:
+        return self._stdin_fd >= 0 and self._stdout_selectable
+
+    @property
+    def has_atomic_rx_write_handoff(self) -> bool:
+        """True when both stdin and stdout are non-blocking selectable OS pipes."""
+        with self._lock:
+            return self._atomic_handoff_locked()
+
+    def wait_for_rx_idle(
+        self,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> bool:
+        """Wait without holding write locks until ``_RX_PROCESSING`` finishes or terminates."""
+        with self._lock:
+            while self._rx_state == _RX_PROCESSING and not self._terminating:
+                if cancel_event is not None and cancel_event.is_set():
+                    return False
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    wait = min(remaining, _LOCK_POLL_SLICE) if cancel_event is not None else remaining
+                elif cancel_event is not None:
+                    wait = _LOCK_POLL_SLICE
+                else:
+                    wait = None
+                self._rx_cond.wait(timeout=wait)
+            return True
+
     @property
     def transport_retired(self) -> bool:
         """True once a fallback stream write was abandoned or uncertain and stdin retired."""
         with self._lock:
             return self._fallback_abandoned
+
+    @property
+    def update_rx_seq(self) -> int:
+        """Monotonic wire sequence of the most recently decoded ``session/update``."""
+        with self._lock:
+            return self._update_rx_seq
 
     def initialize_params(self) -> dict[str, Any]:
         """``initialize`` params. ``protocolVersion`` is the integer 1."""
@@ -238,17 +348,33 @@ class AcpClient:
         item = event if event is not None else (kind, payload)
         handler = None
         buffered = False
+        rx_seq: int | None = None
         with self._lock:
+            if kind == "update":
+                self._rx_seq += 1
+                rx_seq = self._rx_seq
+                self._update_rx_seq = rx_seq
             turn_queue = self._turn_queue
             if turn_queue is not None:
                 turn_queue.put_nowait(item)
                 return
             handler = self._idle_handler if idle else None
             if kind == "update" and callable(handler):
-                accept = getattr(handler, "buffer_update", None)
-                if callable(accept):
+                accept_seq = getattr(handler, "buffer_update_seq", None)
+                raw_buf = getattr(handler, "buffer_update", None)
+                if callable(accept_seq) and (
+                    not callable(raw_buf)
+                    or "buffer_update" not in getattr(handler, "__dict__", {})
+                ):
                     try:
-                        accept(payload)
+                        accept_seq(payload, rx_seq)
+                    except Exception:
+                        logger.debug("idle buffer failed", exc_info=True)
+                        return
+                    buffered = True
+                elif callable(raw_buf):
+                    try:
+                        raw_buf(payload)
                     except Exception:
                         logger.debug("idle buffer failed", exc_info=True)
                         return
@@ -381,6 +507,16 @@ class AcpClient:
         Server notifications and permission requests that arrive while this
         waits are queued and do not delay the reader.
         """
+        result, _seq = self.request_with_seq(method, params, timeout)
+        return result
+
+    def request_with_seq(
+        self,
+        method: str,
+        params: dict | None,
+        timeout: float,
+    ) -> tuple[dict, int]:
+        """Send one request and return ``(result, rx_seq)`` in wire arrival order."""
         self._reject_forbidden(method)
         if params is None:
             params = {}
@@ -419,17 +555,20 @@ class AcpClient:
                 raise terminal_exc
             raise ConnectionError("failed to write request")
         try:
-            kind, body = waiter.get(timeout=timeout)
+            item = waiter.get(timeout=timeout)
         except queue.Empty:
             with self._lock:
                 self._pending.pop(msg_id, None)
                 self._methods.pop(msg_id, None)
             raise TimeoutError(method) from None
+        kind = item[0]
+        body = item[1]
+        seq = item[2] if len(item) > 2 else 0
         if kind == "error":
             raise body
         if kind == "eof":
             raise body
-        return body
+        return body, seq
 
     def send_request(
         self,
@@ -441,6 +580,7 @@ class AcpClient:
         cancel_event: threading.Event | None = None,
         write_timeout: float | None = None,
         deadline: float | None = None,
+        require_update_seq: int | None = None,
     ) -> Any:
         """Send a request whose response is delivered on the registered queue.
 
@@ -454,6 +594,8 @@ class AcpClient:
         This does not block for the response.
         """
         self._reject_forbidden(method)
+        if pre_write_event is not None and require_update_seq is not None:
+            raise ValueError("pre_write_event cannot be combined with require_update_seq")
         if params is None:
             params = {}
         if not isinstance(params, dict):
@@ -463,6 +605,13 @@ class AcpClient:
                 raise self._terminal_exc or EOFError("agy stdout closed")
             if self._fallback_abandoned or not self._stdin_open:
                 raise ConnectionError("stdin is closed")
+            if require_update_seq is not None:
+                if isinstance(require_update_seq, bool) or not isinstance(require_update_seq, int):
+                    raise TypeError("require_update_seq must be an int")
+                if not self._atomic_handoff_locked():
+                    raise RuntimeError(
+                        "require_update_seq requires selectable non-blocking stdio pipes"
+                    )
             msg_id = self._next_id
             self._next_id += 1
             self._turn_ids.add(msg_id)
@@ -487,6 +636,7 @@ class AcpClient:
                 cancel_event=cancel_event,
                 write_timeout=write_timeout,
                 deadline=deadline,
+                require_update_seq=require_update_seq,
             )
         except AcpWriteUncertainError:
             with self._lock:
@@ -587,16 +737,20 @@ class AcpClient:
         if self._reader.is_alive() and threading.current_thread() is not self._reader:
             self._reader.join(timeout=2)
         self._shutdown_reply_worker()
-        self._close_stream(self._stdout)
-        self._stdout = None
-        self._close_fd(self._wake_r)
-        self._close_fd(self._wake_w)
-        self._wake_r = -1
-        self._wake_w = -1
         with self._lock:
+            stdout = self._stdout
+            self._stdout = None
+            self._stdout_fd = -1
+            self._stdout_selectable = False
+            rr, rw = self._wake_r, self._wake_w
+            self._wake_r = -1
+            self._wake_w = -1
             wr, ww = self._write_wake_r, self._write_wake_w
             self._write_wake_r = -1
             self._write_wake_w = -1
+        self._close_stream(stdout)
+        self._close_fd(rr)
+        self._close_fd(rw)
         self._close_fd(wr)
         self._close_fd(ww)
 
@@ -608,6 +762,7 @@ class AcpClient:
         with self._lock:
             fd = self._write_wake_w
             self._fallback_cond.notify_all()
+            self._rx_cond.notify_all()
         if fd < 0:
             return
         try:
@@ -624,7 +779,8 @@ class AcpClient:
     def _signal_reader(self) -> None:
         # Closing the stdout read end does not wake a thread blocked in os.read.
         # A byte on the wake pipe lets select return so close() can join.
-        fd = self._wake_w
+        with self._lock:
+            fd = self._wake_w
         if fd < 0:
             return
         try:
@@ -784,6 +940,7 @@ class AcpClient:
         cancel_event: threading.Event | None = None,
         write_timeout: float | None = None,
         deadline: float | None = None,
+        require_update_seq: int | None = None,
     ) -> bool:
         writer = self._write_message
         if getattr(writer, "__func__", None) is _ORIG_WRITE_MESSAGE:
@@ -792,9 +949,15 @@ class AcpClient:
                 cancel_event=cancel_event,
                 write_timeout=write_timeout,
                 deadline=deadline,
+                require_update_seq=require_update_seq,
             )
         kwargs: dict[str, Any] = {}
-        if cancel_event is not None or write_timeout is not None or deadline is not None:
+        if (
+            cancel_event is not None
+            or write_timeout is not None
+            or deadline is not None
+            or require_update_seq is not None
+        ):
             try:
                 params = inspect.signature(writer).parameters
                 has_var_kw = any(
@@ -807,6 +970,10 @@ class AcpClient:
                 kwargs["cancel_event"] = cancel_event
             if deadline is not None and ("deadline" in params or has_var_kw):
                 kwargs["deadline"] = deadline
+            if require_update_seq is not None:
+                if "require_update_seq" not in params and not has_var_kw:
+                    raise RuntimeError("write handler does not support require_update_seq")
+                kwargs["require_update_seq"] = require_update_seq
             if write_timeout is not None and ("write_timeout" in params or has_var_kw):
                 kwargs["write_timeout"] = write_timeout
             elif (
@@ -824,6 +991,7 @@ class AcpClient:
         cancel_event: threading.Event | None = None,
         write_timeout: float | None = None,
         deadline: float | None = None,
+        require_update_seq: int | None = None,
     ) -> bool:
         # NDJSON only: one JSON object and a newline. No Content-Length framing.
         line = json.dumps(message, separators=_JSON_SEPARATORS) + "\n"
@@ -856,18 +1024,24 @@ class AcpClient:
                     or self._stdin_closed
                 ):
                     return False
+                if require_update_seq is not None and not self._atomic_handoff_locked():
+                    raise RuntimeError(
+                        "require_update_seq requires selectable non-blocking stdio pipes"
+                    )
                 stdin_fd = self._stdin_fd
             if stdin_fd >= 0:
                 return self._write_selectable(
                     data,
                     cancel_event=cancel_event,
                     deadline=effective_deadline,
+                    require_update_seq=require_update_seq,
                 )
             return self._write_stream(
                 data,
                 line,
                 cancel_event=cancel_event,
                 deadline=effective_deadline,
+                require_update_seq=require_update_seq,
             )
         finally:
             self._frame_lock.release()
@@ -879,6 +1053,7 @@ class AcpClient:
         cancel_event: threading.Event | None = None,
         write_timeout: float | None = None,
         deadline: float | None = None,
+        require_update_seq: int | None = None,
     ) -> bool:
         view = memoryview(data)
         offset = 0
@@ -964,8 +1139,28 @@ class AcpClient:
                     if self._terminating or not self._stdin_open or self._stdin_closed:
                         return _fail()
                     fd = self._stdin_fd
-                if fd < 0:
-                    return _fail()
+                    if fd < 0:
+                        return _fail()
+                    if offset == 0 and require_update_seq is not None:
+                        if not self._atomic_handoff_locked():
+                            raise RuntimeError(
+                                "require_update_seq requires selectable non-blocking stdio pipes"
+                            )
+                        if (
+                            self._rx_state != _RX_IDLE
+                            or self._update_rx_seq != require_update_seq
+                        ):
+                            raise AcpUpdateSeqChangedError()
+                        try:
+                            written = os.write(fd, view[offset:])
+                        except BlockingIOError:
+                            continue
+                        except (OSError, ValueError, BrokenPipeError) as exc:
+                            return _fail(exc)
+                        if written <= 0:
+                            return _fail()
+                        offset += written
+                        continue
                 try:
                     written = os.write(fd, view[offset:])
                 except BlockingIOError:
@@ -986,6 +1181,7 @@ class AcpClient:
         *,
         cancel_event: threading.Event | None = None,
         deadline: float | None = None,
+        require_update_seq: int | None = None,
     ) -> bool:
         """Fallback writer strictly for non-OS/in-memory streams without ``fileno()``.
 
@@ -996,6 +1192,10 @@ class AcpClient:
         cannot stall the caller past its budget; on abandonment, the transport is
         permanently retired before releasing locks.
         """
+        if require_update_seq is not None:
+            raise RuntimeError(
+                "require_update_seq requires selectable non-blocking stdio pipes"
+            )
         with self._lock:
             if (
                 self._terminating
@@ -1118,6 +1318,8 @@ class AcpClient:
                         flush()
                 except AcpWriteUncertainError:
                     raise
+                except AcpUpdateSeqChangedError:
+                    raise
                 except Exception as exc:
                     self._retire_fallback_transport()
                     raise AcpWriteUncertainError(
@@ -1226,23 +1428,87 @@ class AcpClient:
                 self._tracked_set.add(req_id)
             self._permission_params[req_id] = params
 
+    def _enter_terminating_locked(self, exc: BaseException) -> BaseException:
+        """Irreversibly enter ``_RX_TERMINATING``; caller must hold ``_lock``."""
+        eof = exc if isinstance(exc, BaseException) else EOFError("agy stdout closed")
+        if self._rx_state == _RX_TERMINATING or self._terminating:
+            return self._terminal_exc or eof
+        self._rx_state = _RX_TERMINATING
+        self._terminating = True
+        self._terminal_exc = eof
+        self._stdin_open = False
+        self._finish_waiters.extend(self._pending.values())
+        self._pending.clear()
+        self._turn_ids.clear()
+        self._methods.clear()
+        self._rx_cond.notify_all()
+        self._fallback_cond.notify_all()
+        return eof
+
     def _read_loop(self) -> None:
         buf = bytearray()
         try:
             while True:
-                chunk = self._read_chunk()
+                if getattr(self._read_chunk, "__func__", None) is _ORIG_READ_CHUNK:
+                    chunk, entered = self._read_chunk_flagged(buffered_len=len(buf))
+                else:
+                    chunk = self._read_chunk()
+                    entered = False
+                    if not chunk:
+                        with self._lock:
+                            self._enter_terminating_locked(EOFError("agy stdout closed"))
+                    elif b"\n" in chunk:
+                        with self._lock:
+                            if self._rx_state != _RX_TERMINATING:
+                                self._rx_state = _RX_PROCESSING
+                                entered = True
+                    elif len(buf) + len(chunk) > self._max_frame_bytes:
+                        with self._lock:
+                            self._enter_terminating_locked(
+                                EOFError(
+                                    f"ACP frame exceeded maximum size ({self._max_frame_bytes} bytes)"
+                                )
+                            )
+                        buf.clear()
+                        self._finish(
+                            EOFError(
+                                f"ACP frame exceeded maximum size ({self._max_frame_bytes} bytes)"
+                            )
+                        )
+                        return
                 if not chunk:
-                    self._finish(EOFError("agy stdout closed"))
+                    buf.clear()
+                    with self._lock:
+                        eof = self._enter_terminating_locked(EOFError("agy stdout closed"))
+                    self._finish(eof)
                     return
                 buf.extend(chunk)
-                self._consume(buf)
+                if entered or b"\n" in buf or len(buf) > self._max_frame_bytes:
+                    self._consume(buf)
         except Exception as exc:
             buf.clear()
-            self._finish(exc if isinstance(exc, EOFError) else EOFError("agy stdout closed"))
+            err = exc if isinstance(exc, EOFError) else EOFError("agy stdout closed")
+            with self._lock:
+                eof = self._enter_terminating_locked(err)
+            self._finish(eof)
 
     def _read_chunk(self) -> bytes:
+        chunk, _entered = self._read_chunk_flagged(buffered_len=0)
+        return chunk
+
+    def _read_chunk_flagged(self, *, buffered_len: int = 0) -> tuple[bytes, bool]:
         read_size = min(65536, self._max_frame_bytes + 1)
         stdout = self._stdout
+        with self._lock:
+            stdout_fd = self._stdout_fd
+            selectable = self._stdout_selectable
+        if stdout_fd >= 0:
+            return self._read_selectable(
+                stdout_fd,
+                read_size,
+                nonblocking=selectable,
+                buffered_len=buffered_len,
+            )
         fileno = getattr(stdout, "fileno", None)
         if fileno is not None:
             try:
@@ -1250,60 +1516,331 @@ class AcpClient:
             except (OSError, ValueError, AttributeError):
                 stdout_fd = -1
             if stdout_fd >= 0:
-                return self._read_selectable(stdout_fd, read_size)
+                return self._read_selectable(
+                    stdout_fd,
+                    read_size,
+                    nonblocking=False,
+                    buffered_len=buffered_len,
+                )
         read = getattr(stdout, "read", None)
         if read is None:
-            return b""
+            with self._lock:
+                self._enter_terminating_locked(EOFError("agy stdout closed"))
+            return b"", False
         chunk = read(read_size)
         if isinstance(chunk, str):
-            return chunk.encode("utf-8")
-        return chunk or b""
+            chunk = chunk.encode("utf-8")
+        data = chunk or b""
+        if not data:
+            with self._lock:
+                self._enter_terminating_locked(EOFError("agy stdout closed"))
+        return data, False
 
-    def _read_selectable(self, stdout_fd: int, read_size: int) -> bytes:
-        wake_r = self._wake_r
+    def _read_selectable(
+        self,
+        stdout_fd: int,
+        read_size: int,
+        *,
+        nonblocking: bool = False,
+        buffered_len: int = 0,
+    ) -> tuple[bytes, bool]:
+        with self._lock:
+            wake_r = self._wake_r
         while True:
             watch = [stdout_fd] if wake_r < 0 else [stdout_fd, wake_r]
             try:
                 ready, _, _ = select.select(watch, [], [])
             except (OSError, ValueError):
-                return b""
+                with self._lock:
+                    self._enter_terminating_locked(EOFError("agy stdout closed"))
+                return b"", False
             if stdout_fd in ready:
+                if nonblocking:
+                    with self._lock:
+                        try:
+                            chunk = os.read(stdout_fd, read_size)
+                        except BlockingIOError:
+                            continue
+                        except (OSError, ValueError):
+                            self._enter_terminating_locked(EOFError("agy stdout closed"))
+                            return b"", False
+                        if not chunk:
+                            self._enter_terminating_locked(EOFError("agy stdout closed"))
+                            return b"", False
+                        if b"\n" in chunk:
+                            if self._rx_state != _RX_TERMINATING:
+                                self._rx_state = _RX_PROCESSING
+                            return chunk, True
+                        if buffered_len + len(chunk) > self._max_frame_bytes:
+                            self._enter_terminating_locked(
+                                EOFError(
+                                    f"ACP frame exceeded maximum size ({self._max_frame_bytes} bytes)"
+                                )
+                            )
+                            return b"", False
+                        return chunk, False
                 try:
-                    return os.read(stdout_fd, read_size)
+                    chunk = os.read(stdout_fd, read_size)
                 except (OSError, ValueError):
-                    return b""
+                    with self._lock:
+                        self._enter_terminating_locked(EOFError("agy stdout closed"))
+                    return b"", False
+                if not chunk:
+                    with self._lock:
+                        self._enter_terminating_locked(EOFError("agy stdout closed"))
+                    return b"", False
+                if b"\n" in chunk:
+                    with self._lock:
+                        if self._rx_state != _RX_TERMINATING:
+                            self._rx_state = _RX_PROCESSING
+                    return chunk, True
+                if buffered_len + len(chunk) > self._max_frame_bytes:
+                    with self._lock:
+                        self._enter_terminating_locked(
+                            EOFError(
+                                f"ACP frame exceeded maximum size ({self._max_frame_bytes} bytes)"
+                            )
+                        )
+                    return b"", False
+                return chunk, False
             if wake_r >= 0 and wake_r in ready:
-                return b""
+                with self._lock:
+                    self._enter_terminating_locked(EOFError("agy stdout closed"))
+                return b"", False
+
+    def _commit_batch_locked(
+        self,
+        batch: list[dict],
+        *,
+        deferred_waiters: list[tuple[queue.Queue, tuple]],
+        deferred_drains: list[Any],
+        deferred_idle_callbacks: list[tuple[Any, str, dict]],
+        deferred_server_q: list[dict],
+        deferred_permissions: list[tuple[Any, Any, dict]],
+        deferred_rejections: list[tuple[Any, Any]],
+    ) -> None:
+        """Commit one bounded decoded batch atomically while caller holds ``_lock``."""
+        for message in batch:
+            msg_id = message.get("id")
+            has_id = "id" in message and msg_id is not None
+            if has_id and ("result" in message or "error" in message):
+                self._rx_seq += 1
+                rx_seq = self._rx_seq
+                waiter = self._pending.pop(msg_id, None)
+                is_turn = msg_id in self._turn_ids
+                if is_turn:
+                    self._turn_ids.discard(msg_id)
+                method = self._methods.pop(msg_id, "")
+                error = message.get("error")
+                if error is not None:
+                    if not isinstance(error, dict):
+                        error = {"code": None, "message": str(error)}
+                    exc = AcpRpcError(
+                        method,
+                        error.get("code"),
+                        str(error.get("message") or ""),
+                        error.get("data"),
+                    )
+                    if waiter is not None:
+                        deferred_waiters.append((waiter, ("error", exc, rx_seq)))
+                    elif is_turn and self._turn_queue is not None:
+                        self._turn_queue.put_nowait(("error", exc, msg_id))
+                else:
+                    result = message.get("result")
+                    if waiter is not None:
+                        deferred_waiters.append((waiter, ("done", result, rx_seq)))
+                    elif is_turn and self._turn_queue is not None:
+                        self._turn_queue.put_nowait(("done", result, msg_id))
+                continue
+            if message.get("method") and has_id:
+                req_id = message.get("id")
+                try:
+                    hash(req_id)
+                except TypeError:
+                    continue
+                method = message.get("method")
+                params = message.get("params")
+                if not isinstance(params, dict):
+                    params = {}
+                if method != "session/request_permission":
+                    deferred_rejections.append((req_id, method))
+                    continue
+                turn_queue = self._turn_queue
+                if turn_queue is not None:
+                    if req_id not in self._tracked_set:
+                        self._tracked.append(req_id)
+                        self._tracked_set.add(req_id)
+                    self._permission_params[req_id] = params
+                    turn_queue.put_nowait(("permission", req_id, params))
+                    deferred_server_q.append(message)
+                elif callable(self._idle_handler):
+                    deferred_permissions.append((self._idle_handler, req_id, params))
+                else:
+                    if req_id not in self._tracked_set:
+                        self._tracked.append(req_id)
+                        self._tracked_set.add(req_id)
+                    self._permission_params[req_id] = params
+                    deferred_server_q.append(message)
+                continue
+            if message.get("method"):
+                params = message.get("params")
+                payload = params if isinstance(params, dict) else {}
+                self._rx_seq += 1
+                rx_seq = self._rx_seq
+                self._update_rx_seq = rx_seq
+                turn_queue = self._turn_queue
+                if turn_queue is not None:
+                    turn_queue.put_nowait(("update", payload))
+                    continue
+                handler = self._idle_handler
+                if not callable(handler):
+                    continue
+                accept_seq = getattr(handler, "buffer_update_seq", None)
+                raw_buf = getattr(handler, "buffer_update", None)
+                if callable(accept_seq) and (
+                    not callable(raw_buf)
+                    or "buffer_update" not in getattr(handler, "__dict__", {})
+                ):
+                    try:
+                        accept_seq(payload, rx_seq)
+                    except Exception:
+                        logger.debug("idle buffer failed", exc_info=True)
+                    else:
+                        if handler not in deferred_drains:
+                            deferred_drains.append(handler)
+                elif callable(raw_buf):
+                    try:
+                        raw_buf(payload)
+                    except Exception:
+                        logger.debug("idle buffer failed", exc_info=True)
+                    else:
+                        if handler not in deferred_drains:
+                            deferred_drains.append(handler)
+                else:
+                    deferred_idle_callbacks.append((handler, "update", payload))
 
     def _consume(self, buf: bytearray) -> None:
         limit = self._max_frame_bytes
-        while True:
-            nl = buf.find(b"\n")
-            if nl == -1:
-                if len(buf) > limit:
+        deferred_waiters: list[tuple[queue.Queue, tuple]] = []
+        deferred_drains: list[Any] = []
+        deferred_idle_callbacks: list[tuple[Any, str, dict]] = []
+        deferred_server_q: list[dict] = []
+        deferred_permissions: list[tuple[Any, Any, dict]] = []
+        deferred_rejections: list[tuple[Any, Any]] = []
+        fast_path = getattr(self._on_message, "__func__", None) is _ORIG_ON_MESSAGE
+        failed = False
+        try:
+            while True:
+                batch: list[dict] = []
+                while len(batch) < _CONSUME_BATCH_MAX:
+                    nl = buf.find(b"\n")
+                    if nl == -1:
+                        if len(buf) > limit:
+                            buf.clear()
+                            raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
+                        break
+                    if nl > limit:
+                        buf.clear()
+                        raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
+                    line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        message = json.loads(stripped.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if isinstance(message, dict):
+                        batch.append(message)
+                more_lines = b"\n" in buf
+                trailing_overflow = (not more_lines) and (len(buf) > limit)
+                if fast_path:
+                    with self._lock:
+                        if batch:
+                            self._commit_batch_locked(
+                                batch,
+                                deferred_waiters=deferred_waiters,
+                                deferred_drains=deferred_drains,
+                                deferred_idle_callbacks=deferred_idle_callbacks,
+                                deferred_server_q=deferred_server_q,
+                                deferred_permissions=deferred_permissions,
+                                deferred_rejections=deferred_rejections,
+                            )
+                        if (
+                            not more_lines
+                            and not trailing_overflow
+                            and self._rx_state == _RX_PROCESSING
+                        ):
+                            self._rx_state = _RX_IDLE
+                            self._rx_cond.notify_all()
+                else:
+                    for message in batch:
+                        self._on_message(message, deferred_waiters=deferred_waiters)
+                    if not more_lines and not trailing_overflow:
+                        with self._lock:
+                            if self._rx_state == _RX_PROCESSING:
+                                self._rx_state = _RX_IDLE
+                                self._rx_cond.notify_all()
+                if trailing_overflow:
                     buf.clear()
                     raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
-                return
-            if nl > limit:
-                buf.clear()
-                raise EOFError(f"ACP frame exceeded maximum size ({limit} bytes)")
-            line = bytes(buf[:nl])
-            del buf[: nl + 1]
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                message = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(message, dict):
-                self._on_message(message)
+                if not more_lines:
+                    break
+        except BaseException as exc:
+            failed = True
+            with self._lock:
+                self._enter_terminating_locked(
+                    exc if isinstance(exc, EOFError) else EOFError("agy stdout closed")
+                )
+            self._signal_writer()
+            raise
+        finally:
+            if not failed:
+                for req_id, method in deferred_rejections:
+                    self._reject_unsupported_server_request(req_id, method)
+            for message in deferred_server_q:
+                self._server_q.put(message)
+            if not failed:
+                for handler, req_id, params in deferred_permissions:
+                    on_permission = getattr(handler, "on_permission", None)
+                    if callable(on_permission):
+                        try:
+                            on_permission(req_id, params)
+                        except Exception:
+                            logger.debug("idle permission handler failed", exc_info=True)
+                            self._enqueue_reader_reply(("cancel_permission", req_id))
+                    else:
+                        self._enqueue_reader_reply(("cancel_permission", req_id))
+                        try:
+                            handler("permission", params)
+                        except Exception:
+                            logger.debug("idle handler failed", exc_info=True)
+            for handler in deferred_drains:
+                drain = getattr(handler, "drain", None)
+                if callable(drain):
+                    try:
+                        drain()
+                    except Exception:
+                        logger.debug("idle drain failed", exc_info=True)
+            for handler, kind, payload in deferred_idle_callbacks:
+                try:
+                    handler(kind, payload)
+                except Exception:
+                    logger.debug("idle handler failed", exc_info=True)
+            for waiter, item in deferred_waiters:
+                waiter.put(item)
 
-    def _on_message(self, message: dict) -> None:
+    def _on_message(
+        self,
+        message: dict,
+        *,
+        deferred_waiters: list[tuple[queue.Queue, tuple]] | None = None,
+    ) -> None:
         msg_id = message.get("id")
         has_id = "id" in message and msg_id is not None
         if has_id and ("result" in message or "error" in message):
-            self._on_response(message)
+            self._on_response(message, deferred_waiters=deferred_waiters)
             return
         if message.get("method") and has_id:
             self._on_server_request(message)
@@ -1360,9 +1897,16 @@ class AcpClient:
         self._track(req_id, params)
         self._server_q.put(message)
 
-    def _on_response(self, message: dict) -> None:
+    def _on_response(
+        self,
+        message: dict,
+        *,
+        deferred_waiters: list[tuple[queue.Queue, tuple]] | None = None,
+    ) -> None:
         msg_id = message.get("id")
         with self._lock:
+            self._rx_seq += 1
+            rx_seq = self._rx_seq
             waiter = self._pending.pop(msg_id, None)
             is_turn = msg_id in self._turn_ids
             if is_turn:
@@ -1379,33 +1923,37 @@ class AcpClient:
                 error.get("data"),
             )
             if waiter is not None:
-                waiter.put(("error", exc))
+                item: tuple = ("error", exc, rx_seq)
+                if deferred_waiters is not None:
+                    deferred_waiters.append((waiter, item))
+                else:
+                    waiter.put(item)
             elif is_turn:
                 self._emit(("error", exc, msg_id))
             return
         result = message.get("result")
         if waiter is not None:
-            waiter.put(("done", result))
+            item = ("done", result, rx_seq)
+            if deferred_waiters is not None:
+                deferred_waiters.append((waiter, item))
+            else:
+                waiter.put(item)
         elif is_turn:
             self._emit(("done", result, msg_id))
 
     def _finish(self, exc: BaseException) -> None:
-        eof = exc if isinstance(exc, BaseException) else EOFError("agy stdout closed")
         with self._lock:
-            if self._terminating:
+            eof = self._enter_terminating_locked(exc)
+            if self._finished:
                 return
-            self._terminating = True
-            self._terminal_exc = eof
-            self._stdin_open = False
-            waiters = list(self._pending.values())
-            self._pending.clear()
-            self._turn_ids.clear()
-            self._methods.clear()
+            self._finished = True
+            waiters = self._finish_waiters
+            self._finish_waiters = []
         self._signal_writer()
         self._close_stdin_synced()
         with self._lock:
             self._eof_published = True
-            self._finished = True
+            self._rx_cond.notify_all()
             turn_queue = self._turn_queue
             if turn_queue is not None:
                 turn_queue.put_nowait(("eof", eof))
@@ -1415,3 +1963,5 @@ class AcpClient:
 
 
 _ORIG_WRITE_MESSAGE = AcpClient._write_message
+_ORIG_READ_CHUNK = AcpClient._read_chunk
+_ORIG_ON_MESSAGE = AcpClient._on_message

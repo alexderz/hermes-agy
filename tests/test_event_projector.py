@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import Any
 
 import pytest
 
@@ -1556,5 +1557,411 @@ def test_retract_user_steer_removes_from_leading_deferred_and_projected_rows() -
     ]
 
 
+def _mcp_wrapper_update(
+    session_update: str,
+    *,
+    call_id: str = "mcp-1",
+    name: str | None = "call_mcp_tool",
+    raw_input: Any = None,
+    args: Any = None,
+    status: str = "in_progress",
+    raw_output: Any = None,
+    content: Any = None,
+    title: str = "MCP Tool",
+) -> dict[str, Any]:
+    update: dict[str, Any] = {
+        "sessionUpdate": session_update,
+        "toolCallId": call_id,
+        "kind": "execute",
+        "status": status,
+        "title": title,
+    }
+    if name is not None:
+        update["name"] = name
+    if raw_input is not None:
+        update["rawInput"] = raw_input
+    if args is not None:
+        update["args"] = args
+    if raw_output is not None:
+        update["rawOutput"] = raw_output
+    if content is not None:
+        update["content"] = content
+    return {"update": update}
 
 
+def _skill_patch_raw_input(
+    name: str = "demo-skill",
+    old: str = "OLD",
+    new: str = "NEW",
+    *,
+    tool_summary: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ServerName": "hermes-tools",
+        "ToolName": "skill_manage",
+        "Arguments": {
+            "operations": [
+                {"action": "patch", "name": name, "old_string": old, "new_string": new}
+            ]
+        },
+    }
+    if tool_summary is not None:
+        payload["toolSummary"] = tool_summary
+    return payload
+
+
+def _skill_patch_output(
+    *,
+    success: bool = True,
+    operations_applied: bool = True,
+    name: str = "demo-skill",
+    action: str = "patch",
+) -> str:
+    return json.dumps(
+        {
+            "success": success,
+            "operations_applied": operations_applied,
+            "results": (
+                [{"action": action, "name": name, "success": success}]
+                if operations_applied
+                else []
+            ),
+        }
+    )
+
+
+def _memory_add_raw_input(content: str = "Useful fact") -> dict[str, Any]:
+    return {
+        "ServerName": "hermes-tools",
+        "ToolName": "memory",
+        "Arguments": {"action": "add", "target": "memory", "content": content},
+    }
+
+
+def test_call_mcp_tool_unwraps_skill_manage_and_memory_for_host_summary() -> None:
+    from agent.background_review import summarize_background_review_actions
+
+    agent = RecordingAgent()
+    extra_secret = "super-secret-forwarded-token-7788"
+    projector = AcpTurnProjector(agent, extra_secrets=(extra_secret,))
+
+    skill_raw = _skill_patch_raw_input(
+        name="demo-skill",
+        old="OLD",
+        new=f"export {_SECRET_ENV} and {extra_secret}",
+        tool_summary="Patch demo-skill",
+    )
+    skill_out = _skill_patch_output(name="demo-skill")
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="sk-1", raw_input=skill_raw, status="in_progress"))
+    # Partial late update omits name and rawInput; must preserve unwrapped name/args.
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-1",
+            name=None,
+            raw_input=None,
+            status="completed",
+            raw_output=skill_out,
+            content=[{"type": "content", "content": {"type": "text", "text": skill_out}}],
+        )
+    )
+
+    mem_raw = _memory_add_raw_input("Remember this convention")
+    mem_out = json.dumps({"success": True, "target": "memory", "message": "Entry added to memory."})
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="mem-1", raw_input=mem_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="mem-1",
+            raw_input=mem_raw,
+            status="completed",
+            raw_output=mem_out,
+            content=[{"type": "text", "text": mem_out}],
+        )
+    )
+
+    # Late full wrapper after initial partial call_mcp_tool (no rawInput yet).
+    late_raw = _skill_patch_raw_input(name="late-skill")
+    late_out = _skill_patch_output(name="late-skill")
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="sk-late", raw_input=None, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-late",
+            raw_input=late_raw,
+            status="completed",
+            raw_output=late_out,
+            content=[{"type": "text", "text": late_out}],
+        )
+    )
+
+    # Failed skill_manage action must NOT be summarized as applied.
+    fail_raw = _skill_patch_raw_input(name="fail-skill")
+    fail_out = _skill_patch_output(success=False, operations_applied=False, name="fail-skill")
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="sk-fail", raw_input=fail_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-fail",
+            raw_input=fail_raw,
+            status="completed",
+            raw_output=fail_out,
+            content=[{"type": "text", "text": fail_out}],
+        )
+    )
+
+    # Prior snapshot tool_call_id must NOT be re-surfaced.
+    dup_raw = _skill_patch_raw_input(name="old-skill")
+    dup_out = _skill_patch_output(name="old-skill")
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="sk-prior", raw_input=dup_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-prior",
+            raw_input=dup_raw,
+            status="completed",
+            raw_output=dup_out,
+            content=[{"type": "text", "text": dup_out}],
+        )
+    )
+
+    projected = projector.finish().projected_messages
+    by_id = {
+        tc["id"]: tc["function"]
+        for row in projected
+        if row.get("role") == "assistant"
+        for tc in (row.get("tool_calls") or [])
+    }
+    assert by_id["sk-1"]["name"] == "skill_manage"
+    assert "toolSummary" not in json.loads(by_id["sk-1"]["arguments"])
+    assert extra_secret not in by_id["sk-1"]["arguments"]
+    assert "abc123def456ghi" not in json.dumps(agent.starts[0][2])
+    assert extra_secret not in json.dumps(agent.starts[0][2])
+    assert by_id["mem-1"]["name"] == "memory"
+    assert json.loads(by_id["mem-1"]["arguments"]) == mem_raw["Arguments"]
+    assert by_id["sk-late"]["name"] == "skill_manage"
+
+    # rawOutput MCP {"content": [...]} envelope (no top-level content).
+    env_proj = AcpTurnProjector(RecordingAgent())
+    env_raw = _skill_patch_raw_input(name="env-skill", tool_summary="Omitted summary")
+    env_out = _skill_patch_output(name="env-skill")
+    env_proj.on_update(_mcp_wrapper_update("tool_call", call_id="sk-env", raw_input=env_raw, status="in_progress"))
+    env_proj.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-env",
+            raw_input=env_raw,
+            status="completed",
+            raw_output={"content": [{"type": "text", "text": env_out}]},
+            content=None,
+        )
+    )
+    # MCP isError=true carrying fake {"success": true} text must NOT claim success.
+    err_raw = _skill_patch_raw_input(name="err-skill")
+    err_out = _skill_patch_output(name="err-skill")
+    env_proj.on_update(_mcp_wrapper_update("tool_call", call_id="sk-err", raw_input=err_raw, status="in_progress"))
+    env_proj.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="sk-err",
+            raw_input=err_raw,
+            status="completed",
+            raw_output={"isError": True, "content": [{"type": "text", "text": err_out}]},
+            content=None,
+        )
+    )
+    env_msgs = env_proj.finish().projected_messages
+    env_actions = summarize_background_review_actions(env_msgs, [], notification_mode="on")
+    assert any("env-skill" in line for line in env_actions), env_actions
+    assert not any("err-skill" in line for line in env_actions), env_actions
+    err_tool = next(m for m in env_msgs if m.get("role") == "tool" and m.get("tool_call_id") == "sk-err")
+    assert "success" not in err_tool["content"].lower() or "[mcp_error]" in err_tool["content"]
+
+    prior_snapshot = [{"role": "tool", "tool_call_id": "sk-prior", "content": dup_out}]
+    actions = summarize_background_review_actions(projected, prior_snapshot, notification_mode="on")
+    joined = " | ".join(actions)
+    assert "demo-skill" in joined
+    assert "late-skill" in joined
+    assert "memory" in joined.lower()
+    assert "fail-skill" not in joined
+    assert "old-skill" not in joined
+
+    verbose_actions = summarize_background_review_actions(projected, prior_snapshot, notification_mode="verbose")
+    verbose_joined = " | ".join(verbose_actions)
+    assert "demo-skill" in verbose_joined
+    assert "Remember this convention" in verbose_joined
+    assert "fail-skill" not in verbose_joined
+    assert "old-skill" not in verbose_joined
+
+
+def test_call_mcp_tool_rejects_foreign_malformed_conflicting_and_extra_key_envelopes() -> None:
+    from agent.background_review import summarize_background_review_actions
+
+    skill_out = _skill_patch_output(name="spoofed-skill")
+    bad_envelopes = [
+        # Foreign server name.
+        ("foreign", {"ServerName": "other-mcp", "ToolName": "skill_manage", "Arguments": {"operations": []}}, None),
+        # Whitespace-padded server name.
+        ("ws-server", {"ServerName": " hermes-tools", "ToolName": "skill_manage", "Arguments": {"operations": []}}, None),
+        # Extra top-level key.
+        ("extra-key", {**_skill_patch_raw_input(name="spoofed-skill"), "extra": 1}, None),
+        # Shell payload key.
+        ("shell-key", {**_skill_patch_raw_input(name="spoofed-skill"), "CommandLine": "id"}, None),
+        # Missing Arguments.
+        ("no-args", {"ServerName": "hermes-tools", "ToolName": "skill_manage"}, None),
+        # Non-dict Arguments.
+        ("bad-args-type", {"ServerName": "hermes-tools", "ToolName": "skill_manage", "Arguments": "not-a-dict"}, None),
+        # Non-dict rawInput.
+        ("raw-str", "call_mcp_tool raw", None),
+        # Conflicting rawInput vs args.
+        (
+            "conflict-tool",
+            _skill_patch_raw_input(name="spoofed-skill"),
+            _memory_add_raw_input("other"),
+        ),
+        (
+            "conflict-args",
+            _skill_patch_raw_input(name="spoofed-skill", new="A"),
+            _skill_patch_raw_input(name="spoofed-skill", new="B"),
+        ),
+        # Extra key hidden in args copy.
+        (
+            "extra-in-args",
+            _skill_patch_raw_input(name="spoofed-skill"),
+            {"path": "sneaky"},
+        ),
+        # Non-review tool stays wrapped.
+        (
+            "non-review",
+            {"ServerName": "hermes-tools", "ToolName": "skill_view", "Arguments": {"name": "demo"}},
+            None,
+        ),
+    ]
+
+    agent = RecordingAgent()
+    projector = AcpTurnProjector(agent)
+    for call_id, raw_input, args in bad_envelopes:
+        projector.on_update(
+            _mcp_wrapper_update("tool_call", call_id=call_id, raw_input=raw_input, args=args, status="in_progress")
+        )
+        projector.on_update(
+            _mcp_wrapper_update(
+                "tool_call_update",
+                call_id=call_id,
+                raw_input=raw_input,
+                args=args,
+                status="completed",
+                raw_output=skill_out,
+                content=[{"type": "text", "text": skill_out}],
+            )
+        )
+
+    # Initial valid envelope then conflicting late update must downgrade and NOT claim a write.
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call",
+            call_id="late-conflict",
+            raw_input=_skill_patch_raw_input(name="spoofed-skill"),
+            status="in_progress",
+        )
+    )
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="late-conflict",
+            raw_input={"ServerName": "other-mcp", "ToolName": "skill_manage", "Arguments": {"operations": []}},
+            status="completed",
+            raw_output=skill_out,
+            content=[{"type": "text", "text": skill_out}],
+        )
+    )
+
+    # Initial rejected envelope then valid late update must NOT promote into a write.
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call",
+            call_id="init-rejected",
+            raw_input={"ServerName": "other-mcp", "ToolName": "skill_manage", "Arguments": {}},
+            status="in_progress",
+        )
+    )
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="init-rejected",
+            raw_input=_skill_patch_raw_input(name="spoofed-skill"),
+            status="completed",
+            raw_output=skill_out,
+            content=[{"type": "text", "text": skill_out}],
+        )
+    )
+
+    projected = projector.finish().projected_messages
+    for row in projected:
+        if row.get("role") == "assistant":
+            for tc in row.get("tool_calls") or []:
+                assert tc["function"]["name"] == "call_mcp_tool", tc
+    assert summarize_background_review_actions(projected, [], notification_mode="on") == []
+
+
+def test_failed_and_cancelled_call_mcp_tool_never_summarize_as_success() -> None:
+    from agent.background_review import summarize_background_review_actions
+
+    mem_raw = _memory_add_raw_input("Ghost fact")
+    fake_ok = json.dumps({"success": True, "target": "memory", "message": "Entry added to memory."})
+    projector = AcpTurnProjector(RecordingAgent())
+
+    # status="failed" with no isError flag.
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="m-fail", raw_input=mem_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="m-fail",
+            raw_input=mem_raw,
+            status="failed",
+            raw_output=fake_ok,
+            content=[{"type": "text", "text": fake_ok}],
+        )
+    )
+
+    # status="cancelled" with rawOutput MCP envelope and no isError flag.
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="m-cancel", raw_input=mem_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="m-cancel",
+            raw_input=mem_raw,
+            status="cancelled",
+            raw_output={"content": [{"type": "text", "text": fake_ok}]},
+            content=None,
+        )
+    )
+
+    # Polish #1: toolSummary=None must still unwrap cleanly.
+    ok_raw = {**_memory_add_raw_input("Null summary ok"), "toolSummary": None}
+    projector.on_update(_mcp_wrapper_update("tool_call", call_id="m-ok-null-summary", raw_input=ok_raw, status="in_progress"))
+    projector.on_update(
+        _mcp_wrapper_update(
+            "tool_call_update",
+            call_id="m-ok-null-summary",
+            raw_input=ok_raw,
+            status="completed",
+            raw_output={"content": [{"type": "text", "text": fake_ok}]},
+            content=None,
+        )
+    )
+
+    projected = projector.finish().projected_messages
+    assert summarize_background_review_actions(projected, [], notification_mode="on") == ["Memory updated"]
+    assert "Ghost fact" not in " | ".join(
+        summarize_background_review_actions(projected, [], notification_mode="verbose")
+    )
+
+    # Ordinary tool rawOutput dict with list "content" AND sibling keys stays intact.
+    ordinary = {"content": ["line1"], "path": "/a/b.py", "total_lines": 99}
+    display, transcript, is_error = extract_tool_output(
+        {"status": "completed", "rawOutput": ordinary}, "read_file"
+    )
+    assert is_error is False
+    assert json.loads(display) == ordinary
+    assert json.loads(transcript) == ordinary

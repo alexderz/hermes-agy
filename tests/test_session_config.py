@@ -1484,3 +1484,24 @@ def test_session_config_exports_its_contract() -> None:
         "load_forwarded_mcp_servers",
         "mcp_servers_fingerprint",
     }
+
+
+def test_parse_session_config_rejects_unsafe_or_conflicting_dual_mode_fields() -> None:
+    from session_config import parse_session_config
+
+    cases = [
+        ({"modes": {"currentModeId": "accept-edits"}, "configOptions": [{"id": "mode", "currentValue": "default"}]}, True, False),
+        ({"modes": {"currentModeId": "default"}, "configOptions": [{"id": "mode", "currentValue": "accept-edits"}]}, True, False),
+        ({"modes": {"currentModeId": "default"}, "configOptions": [{"id": "mode", "currentValue": "plan"}]}, True, False),
+        ({"modes": {"currentModeId": None}, "configOptions": [{"id": "mode", "currentValue": "default"}]}, True, False),
+        ({"modes": {"currentModeId": "default"}, "configOptions": [{"id": "mode", "currentValue": "default"}]}, False, True),
+    ]
+    for payload, expect_unsafe, expect_has_mode in cases:
+        parsed = parse_session_config(payload)
+        assert parsed.mode_unsafe is expect_unsafe, (payload, parsed)
+        assert parsed.has_mode is expect_has_mode, (payload, parsed)
+        if expect_unsafe:
+            assert parsed.mode == ""
+            assert parsed.raw_mode not in {"default", "plan"}
+        else:
+            assert parsed.mode == "default"

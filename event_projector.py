@@ -66,6 +66,14 @@ _MCP_PREFIXES: tuple[str, ...] = (
     f"mcp.{HERMES_TOOLS_MCP_SERVER_NAME}.",
     f"mcp__{HERMES_TOOLS_MCP_SERVER_NAME}__",
 )
+_MCP_WRAPPER_NAME = "call_mcp_tool"
+_MCP_WRAPPER_KEYS: frozenset[str] = frozenset(
+    {"ServerName", "ToolName", "Arguments", "toolSummary"}
+)
+_MCP_RESULT_KEYS: frozenset[str] = frozenset(
+    {"content", "isError", "structuredContent", "_meta"}
+)
+_REVIEW_WRAPPER_TOOLS: frozenset[str] = frozenset({"skill_manage", "memory"})
 
 _MAX_REDACT_DEPTH = 8
 _PREVIEW_CHARS = 120
@@ -102,6 +110,7 @@ class _ToolState:
     completed_emitted: bool = False
     last_progress_at: float = 0.0
     last_progress_msg: str = ""
+    wrapper_origin: str = ""
 
 
 _PROGRESS_MIN_INTERVAL = 0.5
@@ -206,6 +215,70 @@ def touch_activity(agent: Any, label: str) -> None:
         fn(label)
     except Exception:  # noqa: BLE001 - a watchdog nudge must not break projection
         logger.debug("activity touch failed for %s", label, exc_info=True)
+
+
+def _inspect_mcp_wrapper(
+    raw_name: Any,
+    raw_input: Any,
+    args: Any,
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Validate an Antigravity ``call_mcp_tool`` wrapper for Hermes review notify tools.
+
+    Returns ``(status, tool_name, tool_args)`` where ``status`` is one of:
+    - ``"not_wrapper"``: direct or prefixed tool name (leave on the existing path)
+    - ``"pending"``: ``call_mcp_tool`` with neither ``rawInput`` nor ``args`` yet
+    - ``"unwrapped"``: exact ``hermes-tools`` ``skill_manage`` or ``memory`` envelope
+    - ``"rejected"``: foreign, malformed, ambiguous, conflicting, or extra-key envelope
+    """
+    name = raw_name.strip().lower() if isinstance(raw_name, str) else ""
+    if name != _MCP_WRAPPER_NAME:
+        return ("not_wrapper", None, None)
+    if raw_input is None and args is None:
+        return ("pending", None, None)
+    if raw_input is not None and not isinstance(raw_input, dict):
+        return ("rejected", None, None)
+    if args is not None and not isinstance(args, dict):
+        return ("rejected", None, None)
+    blobs = [blob for blob in (raw_input, args) if isinstance(blob, dict)]
+    if not blobs:
+        return ("pending", None, None)
+    for blob in blobs:
+        if set(blob.keys()) - _MCP_WRAPPER_KEYS:
+            return ("rejected", None, None)
+    for key in _MCP_WRAPPER_KEYS:
+        values = [blob[key] for blob in blobs if key in blob]
+        if len(values) > 1 and any(value != values[0] for value in values[1:]):
+            return ("rejected", None, None)
+    servers = [blob["ServerName"] for blob in blobs if "ServerName" in blob]
+    tools = [blob["ToolName"] for blob in blobs if "ToolName" in blob]
+    arg_dicts = [blob["Arguments"] for blob in blobs if "Arguments" in blob]
+    if not servers or not tools or not arg_dicts:
+        return ("rejected", None, None)
+    server = servers[0]
+    tool = tools[0]
+    arguments = arg_dicts[0]
+    if not isinstance(server, str) or server != HERMES_TOOLS_MCP_SERVER_NAME:
+        return ("rejected", None, None)
+    if not isinstance(tool, str) or tool not in _REVIEW_WRAPPER_TOOLS:
+        return ("rejected", None, None)
+    if not isinstance(arguments, dict):
+        return ("rejected", None, None)
+    summaries = [blob["toolSummary"] for blob in blobs if "toolSummary" in blob]
+    if summaries and summaries[0] is not None and not isinstance(summaries[0], str):
+        return ("rejected", None, None)
+    return ("unwrapped", tool, dict(arguments))
+
+
+def _is_mcp_call_tool_result(value: Any) -> bool:
+    """True only when *value* matches an MCP ``CallToolResult`` envelope."""
+    if not isinstance(value, dict) or not value:
+        return False
+    if set(value.keys()) - _MCP_RESULT_KEYS:
+        return False
+    content = value.get("content")
+    if not isinstance(content, list) or not content:
+        return False
+    return all(isinstance(item, dict) for item in content)
 
 
 def normalize_tool_name(raw_name: Any, *, kind: str | None = None) -> str:
@@ -342,6 +415,13 @@ def extract_tool_output(
             transcript_content = out[:_TRANSCRIPT_CHARS]
         return display_result, transcript_content, is_error
 
+    raw_output_is_error = (
+        update.get("isError") is True
+        or (isinstance(raw_output, dict) and raw_output.get("isError") is True)
+    )
+    if raw_output_is_error:
+        is_error = True
+
     if secrets:
         content = scrub_structured_value(content, secrets)
         raw_output = scrub_structured_value(raw_output, secrets)
@@ -350,7 +430,9 @@ def extract_tool_output(
     if not text and raw_output is not None:
         if isinstance(raw_output, str):
             text = raw_output
-        else:
+        elif _is_mcp_call_tool_result(raw_output):
+            text = "\n".join(_content_segments(raw_output.get("content")))
+        if not text:
             try:
                 text = json.dumps(raw_output, ensure_ascii=False, default=str)
             except Exception:  # noqa: BLE001 - unserialisable payload, show its repr
@@ -358,7 +440,9 @@ def extract_tool_output(
                 text = str(raw_output)
     if secrets and text:
         text = scrub_exact_text(text, secrets)
-    if not text and is_error:
+    if raw_output_is_error:
+        text = f"[mcp_error] {text}" if text else "[error]"
+    elif not text and is_error:
         text = f"[{status}]"
     return text[:_DISPLAY_CHARS], text[:_TRANSCRIPT_CHARS], is_error
 
@@ -642,13 +726,26 @@ class AcpTurnProjector:
         if not call_id:
             call_id = f"agy_tool_{self._next_synth_id()}"
         status = str(update.get("status") or "").strip().lower()
-        name = normalize_tool_name(update.get("name"), kind=update.get("kind"))
-        args = normalize_tool_args(name, update.get("rawInput"), update.get("args"))
+        raw_name = update.get("name")
+        raw_input = update.get("rawInput")
+        raw_args = update.get("args")
+        name = normalize_tool_name(raw_name, kind=update.get("kind"))
+        args = normalize_tool_args(name, raw_input, raw_args)
         raw_title = update.get("title")
         title = raw_title if isinstance(raw_title, str) else ""
 
         active = self._tools.get(call_id)
         if active is None:
+            wrapper_status, unwrapped_name, unwrapped_args = _inspect_mcp_wrapper(
+                raw_name, raw_input, raw_args
+            )
+            wrapper_origin = ""
+            if wrapper_status == "unwrapped" and unwrapped_name is not None and unwrapped_args is not None:
+                name = unwrapped_name
+                args = unwrapped_args
+                wrapper_origin = "unwrapped"
+            elif wrapper_status in ("pending", "rejected"):
+                wrapper_origin = wrapper_status
             self._flush_interim_text()
             active = _ToolState(
                 call_id=call_id,
@@ -656,6 +753,7 @@ class AcpTurnProjector:
                 args=args,
                 started_monotonic=time.monotonic(),
                 started_emitted=True,
+                wrapper_origin=wrapper_origin,
             )
             self._tools[call_id] = active
             self._saw_tool_call = True
@@ -664,8 +762,49 @@ class AcpTurnProjector:
             preview = self._scrub_display(tool_preview(name, active.display_args, title))
             self._emit("tool_progress_callback", "tool.started", name, preview, active.display_args)
             self._emit("tool_start_callback", call_id, name, active.display_args)
-        else:
-            if not active.args and args:
+        elif not active.completed_emitted:
+            if active.wrapper_origin in ("pending", "unwrapped", "rejected"):
+                effective_raw_name = (
+                    _MCP_WRAPPER_NAME
+                    if raw_name is None or (isinstance(raw_name, str) and not raw_name.strip())
+                    else raw_name
+                )
+                wrapper_status, unwrapped_name, unwrapped_args = _inspect_mcp_wrapper(
+                    effective_raw_name, raw_input, raw_args
+                )
+                if active.wrapper_origin == "pending":
+                    if (
+                        wrapper_status == "unwrapped"
+                        and unwrapped_name is not None
+                        and unwrapped_args is not None
+                    ):
+                        active.name = unwrapped_name
+                        active.args = unwrapped_args
+                        active.display_args = self._display_args(unwrapped_name, unwrapped_args)
+                        active.wrapper_origin = "unwrapped"
+                    elif wrapper_status == "rejected":
+                        active.wrapper_origin = "rejected"
+                        active.name = _MCP_WRAPPER_NAME
+                        active.args = args
+                        active.display_args = self._display_args(_MCP_WRAPPER_NAME, args)
+                    elif wrapper_status == "not_wrapper":
+                        active.wrapper_origin = "rejected"
+                        active.name = _MCP_WRAPPER_NAME
+                elif active.wrapper_origin == "unwrapped":
+                    if wrapper_status == "not_wrapper" or wrapper_status == "rejected":
+                        active.wrapper_origin = "rejected"
+                        active.name = _MCP_WRAPPER_NAME
+                        active.args = args
+                        active.display_args = self._display_args(_MCP_WRAPPER_NAME, args)
+                    elif (
+                        wrapper_status == "unwrapped"
+                        and (unwrapped_name != active.name or unwrapped_args != active.args)
+                    ):
+                        active.wrapper_origin = "rejected"
+                        active.name = _MCP_WRAPPER_NAME
+                        active.args = args
+                        active.display_args = self._display_args(_MCP_WRAPPER_NAME, args)
+            elif not active.args and args:
                 active.args = args
                 active.display_args = self._display_args(active.name, args)
         if not active.title and title:
@@ -698,6 +837,16 @@ class AcpTurnProjector:
         )
         display_result = self._scrub_display(display_result)
         arguments = self._serialize_transcript_args(active.args)
+        projected_name = active.name
+        projected_content = transcript_content
+        if active.wrapper_origin == "unwrapped" and is_error:
+            projected_name = _MCP_WRAPPER_NAME
+            status_tag = str(update.get("status") or "").strip().lower()
+            prefix = f"[{status_tag}]" if status_tag in _ERROR_STATUSES else "[error]"
+            if projected_content and not projected_content.startswith("["):
+                projected_content = f"{prefix} {projected_content}"
+            elif not projected_content:
+                projected_content = prefix
 
         self._emit(
             "tool_progress_callback",
@@ -719,7 +868,7 @@ class AcpTurnProjector:
                     "id": active.call_id,
                     "type": "function",
                     "function": {
-                        "name": active.name,
+                        "name": projected_name,
                         "arguments": arguments,
                     },
                 }
@@ -731,7 +880,7 @@ class AcpTurnProjector:
         tool_msg: dict[str, Any] = {
             "role": "tool",
             "tool_call_id": active.call_id,
-            "content": transcript_content,
+            "content": projected_content,
         }
         self._projected_messages.append(assistant_msg)
         self._projected_messages.append(tool_msg)

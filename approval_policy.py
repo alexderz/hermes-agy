@@ -47,8 +47,11 @@ __all__ = [
     "REMOTE_NODE_MCP_TOOLS",
     "admit",
     "decide",
+    "delegated_review_tools",
     "get_surface_fn",
+    "is_background_review_attempt",
     "is_ephemeral_turn",
+    "is_native_background_review",
     "resolve_agent_approval_callback",
     "set_surface_fn",
 ]
@@ -82,6 +85,7 @@ DELEGATED_WEB_CUA_MCP_TOOLS = frozenset(
 _BROWSER_VAULT_ACTIONS = frozenset(
     {"list", "fill", "enter_code", "save_login", "unlock"}
 )
+_BACKGROUND_REVIEW_ORIGIN = "background_review"
 _TRUTHY = frozenset({"1", "true", "yes"})
 _EPHEMERAL_KINDS = frozenset({"oneshot", "fork", "cron"})
 _CANCELLED = {"outcome": {"outcome": "cancelled"}}
@@ -150,6 +154,86 @@ def resolve_agent_approval_callback(agent: Any) -> Any | None:
     return cb if callable(cb) else None
 
 
+def is_background_review_attempt(agent: Any) -> bool:
+    """True when ``agent`` carries any native background-review marker."""
+    if agent is None:
+        return False
+    if getattr(agent, "_memory_write_origin", None) == _BACKGROUND_REVIEW_ORIGIN:
+        return True
+    if getattr(agent, "_memory_write_context", None) == _BACKGROUND_REVIEW_ORIGIN:
+        return True
+    if getattr(agent, "_turn_origin", None) == _BACKGROUND_REVIEW_ORIGIN:
+        return True
+    if getattr(agent, "_delegated_review_parent", None) is not None:
+        return True
+    if getattr(agent, "_delegated_review_tools", None) is not None:
+        return True
+    return False
+
+
+def delegated_review_tools(agent: Any) -> frozenset[str] | None:
+    """Validated review tool grant when all native-review markers agree, else ``None``."""
+    if agent is None:
+        return None
+    if getattr(agent, "_memory_write_origin", None) != _BACKGROUND_REVIEW_ORIGIN:
+        return None
+    if getattr(agent, "_persist_disabled", False) is not True:
+        return None
+    ctx_origin = getattr(agent, "_memory_write_context", None)
+    if ctx_origin is not None and ctx_origin != _BACKGROUND_REVIEW_ORIGIN:
+        return None
+    turn_origin = getattr(agent, "_turn_origin", None)
+    if turn_origin is not None and turn_origin != _BACKGROUND_REVIEW_ORIGIN:
+        return None
+    parent = getattr(agent, "_delegated_review_parent", None)
+    if parent is None or parent is agent or is_background_review_attempt(parent):
+        return None
+    parent_sid = getattr(parent, "session_id", None)
+    agent_sid = getattr(agent, "session_id", None)
+    if (
+        not isinstance(parent_sid, str)
+        or not parent_sid.strip()
+        or not isinstance(agent_sid, str)
+        or not agent_sid.strip()
+        or parent_sid != agent_sid
+    ):
+        return None
+    parent_model = getattr(parent, "model", None)
+    agent_model = getattr(agent, "model", None)
+    p_model = parent_model.strip() if isinstance(parent_model, str) else ""
+    a_model = agent_model.strip() if isinstance(agent_model, str) else ""
+    if (p_model or a_model) and p_model != a_model:
+        return None
+    parent_provider = getattr(parent, "provider", None)
+    agent_provider = getattr(agent, "provider", None)
+    p_prov = parent_provider.strip() if isinstance(parent_provider, str) else ""
+    a_prov = agent_provider.strip() if isinstance(agent_provider, str) else ""
+    if p_prov and a_prov and p_prov != a_prov:
+        return None
+    if _normalized_reasoning_config(parent) != _normalized_reasoning_config(agent):
+        return None
+    tools = getattr(agent, "_delegated_review_tools", None)
+    if not isinstance(tools, frozenset) or not tools:
+        return None
+    if any(not isinstance(item, str) or not item or item != item.strip() for item in tools):
+        return None
+    return tools
+
+
+def _normalized_reasoning_config(agent: Any) -> Any:
+    raw = getattr(agent, "reasoning_config", None)
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        return dict(raw) if raw else None
+    return raw
+
+
+def is_native_background_review(agent: Any) -> bool:
+    """True only when ``agent`` is a complete, consistent native background-review fork."""
+    return delegated_review_tools(agent) is not None
+
+
 def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -> None:
     """Admit single-user Hermes callers, subject to optional ``allowed_surfaces``.
 
@@ -162,6 +246,13 @@ def admit(agent: Any, *, on_refuse_close: Callable[[Any], None] | None = None) -
     is raised. Headless and other non-persistent turns are reaped after the
     turn by ``is_ephemeral_turn``, not refused here.
     """
+    if is_background_review_attempt(agent) and not is_native_background_review(agent):
+        if callable(on_refuse_close):
+            try:
+                on_refuse_close(agent)
+            except Exception:
+                pass
+        raise CallerKindRefusedError("background_review_invalid")
     allowed = resolve_allowed_surfaces()
     if allowed is None:
         return
@@ -218,6 +309,7 @@ def decide(
     extra_secrets: tuple[str, ...] | list[str] | str = (),
     session_cwd: str | None = None,
     hermes_tools_uds_active: bool = False,
+    review_tools: frozenset[str] | None = None,
 ) -> dict:
     """Return one ACP permission result. Never selects a standing allow option.
 
@@ -236,6 +328,16 @@ def decide(
     del reason
     if cancel is not None and callable(getattr(cancel, "is_set", None)) and cancel.is_set():
         return dict(_CANCELLED)
+    if review_tools is not None:
+        approved = _is_review_mcp_auto_allow(
+            tool_name,
+            command,
+            raw_input,
+            args,
+            hermes_tools_uds_active=hermes_tools_uds_active,
+            review_tools=review_tools,
+        )
+        return _select_option(options, approved)
     if _is_shell(kind, command, raw_input, args, tool_name=tool_name):
         candidates, malformed = _command_candidates(command, raw_input, args)
         if malformed or not candidates:
@@ -487,6 +589,69 @@ def _has_shell_payload(command: Any, raw_input: Any, args: Any) -> bool:
         if isinstance(blob, dict) and any(key in blob for key in _SHELL_DETECT_KEYS):
             return True
     return False
+
+
+def _is_review_mcp_auto_allow(
+    tool_name: str,
+    command: Any,
+    raw_input: Any,
+    args: Any,
+    *,
+    hermes_tools_uds_active: bool,
+    review_tools: Any,
+) -> bool:
+    """True only for exact authorized ``hermes-tools`` review calls over live UDS.
+
+    Fails closed independently of ``approvals.mode=off`` and never allows native
+    mutating/shell tools, external MCP servers, legacy prefixed names, extra
+    top-level dispatch keys, shell payloads, or disagreeing payload copies.
+    """
+    if hermes_tools_uds_active is not True:
+        return False
+    if not isinstance(review_tools, frozenset) or not review_tools:
+        return False
+    if _has_shell_payload(command, raw_input, args):
+        return False
+    if raw_input is not None and not isinstance(raw_input, dict):
+        return False
+    if args is not None and not isinstance(args, dict):
+        return False
+    name = str(tool_name or "").strip()
+    if name.lower() != _MCP_DISPATCH_NAME:
+        return False
+    blobs = [blob for blob in (raw_input, args) if isinstance(blob, dict)]
+    if not blobs:
+        return False
+    for blob in blobs:
+        if set(blob.keys()) - _REMOTE_DISPATCH_KEYS:
+            return False
+    for key in ("ServerName", "ToolName"):
+        values = [blob[key] for blob in blobs if key in blob]
+        if len(values) > 1 and any(value != values[0] for value in values[1:]):
+            return False
+    servers = [blob.get("ServerName") for blob in blobs if "ServerName" in blob]
+    tools = [blob.get("ToolName") for blob in blobs if "ToolName" in blob]
+    if not servers or not tools:
+        return False
+    server = servers[0]
+    tool = tools[0]
+    if not isinstance(server, str) or server.strip() != HERMES_TOOLS_MCP_SERVER_NAME:
+        return False
+    if not isinstance(tool, str) or tool != tool.strip() or tool not in review_tools:
+        return False
+    arguments_seen: list[dict[str, Any]] = []
+    for blob in blobs:
+        if "Arguments" not in blob:
+            continue
+        arguments = blob["Arguments"]
+        if not isinstance(arguments, dict):
+            return False
+        arguments_seen.append(arguments)
+    if len(arguments_seen) > 1 and any(
+        value != arguments_seen[0] for value in arguments_seen[1:]
+    ):
+        return False
+    return True
 
 
 def _is_remote_node_auto_allow(

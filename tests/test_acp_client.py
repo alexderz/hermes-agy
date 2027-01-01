@@ -1673,6 +1673,1078 @@ def test_r7_1_fallback_blocked_flush_aborts_within_deadline_and_retires_transpor
         client.close()
 
 
+def test_consume_same_chunk_buffers_trailing_update_before_waking_waiter(pair) -> None:
+    peer, client = pair
+    events: list[tuple] = []
+
+    class _SeqIdle:
+        def __call__(self, _kind: str, _payload: dict) -> None:
+            pass
+
+        def buffer_update_seq(self, payload: dict, rx_seq: int) -> None:
+            events.append(("buffer", rx_seq, payload))
+
+        def drain(self) -> None:
+            events.append(("drain", client.update_rx_seq))
+
+    client.set_idle_handler(_SeqIdle())
+    result_box: list[tuple[dict, int]] = []
+
+    def _call() -> None:
+        result_box.append(client.request_with_seq("session/set_config_option", {"configId": "mode"}, timeout=2))
+
+    t = threading.Thread(target=_call, daemon=True)
+    t.start()
+    raw = peer.queue.get(timeout=2)
+    assert raw is not None
+    req = json.loads(raw)
+    # Deliver RPC reply and trailing unsafe update in the exact same chunk.
+    chunk = (
+        json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"configOptions": [{"id": "mode", "currentValue": "default"}]}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}}})
+        + "\n"
+    ).encode("utf-8")
+    peer._out_w_raw(chunk) if hasattr(peer, "_out_w_raw") else client._consume(bytearray(chunk))
+    t.join(timeout=2)
+    assert len(result_box) == 1
+    body, reply_seq = result_box[0]
+    assert body == {"configOptions": [{"id": "mode", "currentValue": "default"}]}
+    assert reply_seq >= 1
+    assert client.update_rx_seq > reply_seq
+    assert events[0][0] == "buffer"
+    assert events[0][1] == client.update_rx_seq
+    assert events[1] == ("drain", client.update_rx_seq)
 
 
+def test_send_request_require_update_seq_aborts_zero_bytes_on_pipe_and_stream() -> None:
+    import os
 
+    # 1) Selectable OS pipe: update arrives during on_allocated AND during _frame_lock contention.
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_stream = os.fdopen(in_w, "wb", buffering=0)
+    out_stream = os.fdopen(out_r, "rb", buffering=0)
+    client = AcpClient(in_stream, out_stream, version="1.2.3")
+    try:
+        turn_q: queue.Queue = queue.Queue()
+        client.register_queue(turn_q)
+        snap = client.update_rx_seq
+
+        def _alloc(_msg_id: int) -> None:
+            upd = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+            }).encode("utf-8") + b"\n"
+            os.write(out_w, upd)
+            item = turn_q.get(timeout=2)
+            assert item[0] == "update"
+
+        with pytest.raises(acp_client.AcpUpdateSeqChangedError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s1", "prompt": [{"type": "text", "text": "x"}]},
+                on_allocated=_alloc,
+                require_update_seq=snap,
+                write_timeout=2.0,
+            )
+        # Zero bytes reached the pipe; reader/transport remain healthy.
+        import select
+        ready, _, _ = select.select([in_r], [], [], 0.0)
+        assert ready == []
+        assert client.transport_retired is False
+
+        # Contention window: hold _frame_lock while a new update arrives.
+        snap2 = client.update_rx_seq
+        entered = threading.Event()
+        err_box: list[BaseException] = []
+
+        def _contend() -> None:
+            entered.set()
+            try:
+                client.send_request(
+                    "session/prompt",
+                    {"sessionId": "s1", "prompt": [{"type": "text", "text": "y"}]},
+                    require_update_seq=snap2,
+                    write_timeout=2.0,
+                )
+            except BaseException as exc:
+                err_box.append(exc)
+
+        client._frame_lock.acquire()
+        try:
+            t = threading.Thread(target=_contend, daemon=True)
+            t.start()
+            assert entered.wait(timeout=2)
+            upd2 = json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+            }).encode("utf-8") + b"\n"
+            os.write(out_w, upd2)
+            item2 = turn_q.get(timeout=2)
+            assert item2[0] == "update"
+        finally:
+            client._frame_lock.release()
+        t.join(timeout=2)
+        assert len(err_box) == 1
+        assert isinstance(err_box[0], acp_client.AcpUpdateSeqChangedError)
+        ready, _, _ = select.select([in_r], [], [], 0.0)
+        assert ready == []
+        assert client.transport_retired is False
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+    # 2) Fallback in-memory stream (no fileno): zero bytes written, transport NOT retired.
+    class _MemIn:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _MemOut:
+        def __init__(self) -> None:
+            self._q: queue.Queue[bytes] = queue.Queue()
+
+        def read(self, _n: int) -> bytes:
+            return self._q.get()
+
+        def push(self, data: bytes) -> None:
+            self._q.put(data)
+
+        def close(self) -> None:
+            self._q.put(b"")
+
+    mem_in = _MemIn()
+    mem_out = _MemOut()
+    mclient = AcpClient(mem_in, mem_out, version="1.2.3")
+    try:
+        mq: queue.Queue = queue.Queue()
+        mclient.register_queue(mq)
+        msnap = mclient.update_rx_seq
+
+        def _malloc(_mid: int) -> None:
+            raise AssertionError("on_allocated must not run on non-atomic fallback transport")
+
+        with pytest.raises(RuntimeError):
+            mclient.send_request(
+                "session/prompt",
+                {"sessionId": "s2", "prompt": [{"type": "text", "text": "z"}]},
+                on_allocated=_malloc,
+                require_update_seq=msnap,
+                write_timeout=2.0,
+            )
+        with pytest.raises(RuntimeError):
+            mclient._write_message(
+                {"jsonrpc": "2.0", "id": 999, "method": "session/prompt", "params": {}},
+                require_update_seq=msnap,
+                write_timeout=2.0,
+            )
+        assert mem_in.writes == []
+        assert mclient.transport_retired is False
+    finally:
+        mclient.close()
+
+
+def test_normal_request_and_update_shape_remain_compatible(pair) -> None:
+    peer, client = pair
+    q: queue.Queue = queue.Queue()
+    client.register_queue(q)
+    peer.send({"jsonrpc": "2.0", "method": "session/update", "params": {"text": "ok"}})
+    ev = q.get(timeout=2)
+    assert ev == ("update", {"text": "ok"})
+
+    def _reply() -> None:
+        raw = peer.queue.get(timeout=2)
+        assert raw is not None
+        msg = json.loads(raw)
+        peer.send({"jsonrpc": "2.0", "id": msg["id"], "result": {"ok": True}})
+
+    threading.Thread(target=_reply, daemon=True).start()
+    assert client.request("ping", {}, timeout=2) == {"ok": True}
+
+
+def test_r5_b2_real_pipe_single_and_multi_frame_read_to_write_handoff() -> None:
+    import os
+    import select
+
+    def _pipe_pair():
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        in_s = os.fdopen(in_w, "wb", buffering=0)
+        out_s = os.fdopen(out_r, "rb", buffering=0)
+        c = AcpClient(in_s, out_s, version="1.2.3")
+        return in_r, out_w, c
+
+    # 1) Single-frame read gap (P1a): complete unsafe update already returned by os.read,
+    #    paused immediately before _consume runs. Writer with require_update_seq=0 must
+    #    NOT write a single byte of session/prompt to the pipe.
+    in_r, out_w, client = _pipe_pair()
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        consume_entered = threading.Event()
+        release_consume = threading.Event()
+        orig_consume = client._consume
+
+        def _paused_consume(buf: bytearray, *args, **kwargs) -> None:
+            if b"accept-edits" in buf and not consume_entered.is_set():
+                consume_entered.set()
+                release_consume.wait(timeout=3.0)
+            return orig_consume(buf, *args, **kwargs)
+
+        client._consume = _paused_consume  # type: ignore[method-assign]
+        frame = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+            })
+            + "\n"
+        ).encode("utf-8")
+        os.write(out_w, frame)
+        assert consume_entered.wait(timeout=3.0)
+
+        writer_err: list[BaseException] = []
+        writer_ok: list[int] = []
+        try:
+            writer_ok.append(
+                client.send_request(
+                    "session/prompt",
+                    {"sessionId": "s-p1a", "prompt": [{"type": "text", "text": "x"}]},
+                    require_update_seq=0,
+                    write_timeout=1.0,
+                )
+            )
+        except BaseException as exc:
+            writer_err.append(exc)
+        finally:
+            release_consume.set()
+
+        ready, _, _ = select.select([in_r], [], [], 0.0)
+        assert ready == [], "prompt bytes leaked to pipe after os.read returned unsafe update"
+        assert writer_ok == []
+        assert len(writer_err) == 1
+        assert isinstance(writer_err[0], acp_client.AcpUpdateSeqChangedError)
+        assert tq.get(timeout=2.0)[0] == "update"
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+    # 2) Multi-frame chunk (P1b): [usage_update, current_mode_update("accept-edits")] in ONE
+    #    os.read chunk. Writer must NOT slip between frame 0 and frame 1.
+    in_r, out_w, client = _pipe_pair()
+    try:
+        tq2: queue.Queue = queue.Queue()
+        client.register_queue(tq2)
+        chunk = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "usage_update", "used": 1, "size": 100}},
+            })
+            + "\n"
+            + json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "current_mode_update", "currentModeId": "accept-edits"}},
+            })
+            + "\n"
+        ).encode("utf-8")
+        hit_first = threading.Event()
+        release_first = threading.Event()
+        orig_on_msg = client._on_message
+
+        def _pause_between(msg: dict, *args, **kwargs) -> None:
+            orig_on_msg(msg, *args, **kwargs)
+            if (
+                msg.get("params", {}).get("update", {}).get("sessionUpdate") == "usage_update"
+                and not hit_first.is_set()
+            ):
+                hit_first.set()
+                release_first.wait(timeout=3.0)
+
+        client._on_message = _pause_between  # type: ignore[method-assign]
+        os.write(out_w, chunk)
+        assert hit_first.wait(timeout=3.0)
+        writer_ok2: list[int] = []
+        writer_err2: list[BaseException] = []
+        try:
+            writer_ok2.append(
+                client.send_request(
+                    "session/prompt",
+                    {"sessionId": "s-p1b", "prompt": [{"type": "text", "text": "x"}]},
+                    require_update_seq=client.update_rx_seq,
+                    write_timeout=1.0,
+                )
+            )
+        except BaseException as exc:
+            writer_err2.append(exc)
+        finally:
+            release_first.set()
+
+        ready, _, _ = select.select([in_r], [], [], 0.0)
+        assert ready == [], "prompt bytes leaked between frames of a single os.read chunk"
+        assert writer_ok2 == []
+        assert len(writer_err2) == 1
+        assert isinstance(writer_err2[0], acp_client.AcpUpdateSeqChangedError)
+        got = [tq2.get(timeout=2.0), tq2.get(timeout=2.0)]
+        assert [g[0] for g in got] == ["update", "update"]
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+def test_r5_b2_incomplete_frame_does_not_block_and_n6_rejects_combo() -> None:
+    import os
+    import select
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_s = os.fdopen(in_w, "wb", buffering=0)
+    out_s = os.fdopen(out_r, "rb", buffering=0)
+    client = AcpClient(in_s, out_s, version="1.2.3")
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        # Incomplete frame (no newline) must NOT hold up the sender.
+        os.write(out_w, b'{"jsonrpc":"2.0","method":"session/update"')
+        msg_id = client.send_request(
+            "session/prompt",
+            {"sessionId": "s-partial", "prompt": [{"type": "text", "text": "ok"}]},
+            require_update_seq=0,
+            write_timeout=1.0,
+        )
+        assert msg_id >= 1
+        ready, _, _ = select.select([in_r], [], [], 1.0)
+        assert ready != []
+
+        # N6: combining pre_write_event with require_update_seq raises ValueError.
+        with pytest.raises(ValueError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-n6", "prompt": [{"type": "text", "text": "bad"}]},
+                pre_write_event=("pre",),
+                require_update_seq=0,
+            )
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+def test_r5_n3_fallback_stream_reports_no_atomic_handoff() -> None:
+    class _MemIn:
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _MemOut:
+        def __init__(self) -> None:
+            self._q: queue.Queue[bytes] = queue.Queue()
+
+        def read(self, _n: int) -> bytes:
+            return self._q.get()
+
+        def close(self) -> None:
+            self._q.put(b"")
+
+    client = AcpClient(_MemIn(), _MemOut(), version="1.2.3")
+    try:
+        assert client.has_atomic_rx_write_handoff is False
+    finally:
+        client.close()
+
+
+def test_r5_n5_consume_wakes_deferred_waiters_on_batch_exception(pair) -> None:
+    _peer, client = pair
+    waiter: queue.Queue = queue.Queue(maxsize=1)
+    with client._lock:
+        client._pending[99] = waiter
+        client._methods[99] = "ping"
+    # Second frame triggers an error inside _on_message via monkeypatch.
+    orig_on_msg = client._on_message
+    calls = {"n": 0}
+
+    def _boom(msg: dict, *args, **kwargs) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom")
+        return orig_on_msg(msg, *args, **kwargs)
+
+    client._on_message = _boom  # type: ignore[method-assign]
+    raw = (
+        json.dumps({"jsonrpc": "2.0", "id": 99, "result": {"ok": True}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"text": "x"}})
+        + "\n"
+    ).encode("utf-8")
+    with pytest.raises(RuntimeError, match="boom"):
+        client._consume(bytearray(raw))
+    item = waiter.get(timeout=1.0)
+    assert item[0] == "done" and item[1] == {"ok": True}
+
+
+def test_r5_b2_wait_for_rx_idle_no_deadlock_with_permission_and_eof() -> None:
+    import os
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_s = os.fdopen(in_w, "wb", buffering=0)
+    out_s = os.fdopen(out_r, "rb", buffering=0)
+    client = AcpClient(in_s, out_s, version="1.2.3")
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        consume_entered = threading.Event()
+        release_consume = threading.Event()
+        orig_consume = client._consume
+
+        def _paused(buf: bytearray, *args, **kwargs) -> None:
+            if b"usage_update" in buf and not consume_entered.is_set():
+                consume_entered.set()
+                release_consume.wait(timeout=3.0)
+            return orig_consume(buf, *args, **kwargs)
+
+        client._consume = _paused  # type: ignore[method-assign]
+        frame = (
+            json.dumps({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"update": {"sessionUpdate": "usage_update", "used": 2, "size": 100}},
+            })
+            + "\n"
+        ).encode("utf-8")
+        os.write(out_w, frame)
+        assert consume_entered.wait(timeout=3.0)
+
+        # Writer waiting for rx idle holds NO write locks, so permission reply succeeds immediately.
+        wait_done = threading.Event()
+        wait_result: list[bool] = []
+
+        def _waiter() -> None:
+            wait_result.append(client.wait_for_rx_idle(deadline=time.monotonic() + 3.0))
+            wait_done.set()
+
+        wt = threading.Thread(target=_waiter, daemon=True)
+        wt.start()
+        assert client.send_permission_result(
+            77,
+            {"outcome": {"outcome": "cancelled"}},
+            write_timeout=1.0,
+        ) is True
+        release_consume.set()
+        assert wait_done.wait(timeout=2.0)
+        assert wait_result == [True]
+        assert tq.get(timeout=2.0)[0] == "update"
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+def _r6_pipe_client(max_frame_bytes: int = acp_client.MAX_FRAME_BYTES):
+    import os
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_s = os.fdopen(in_w, "wb", buffering=0)
+    out_s = os.fdopen(out_r, "rb", buffering=0)
+    client = AcpClient(in_s, out_s, version="1.2.3", max_frame_bytes=max_frame_bytes)
+    assert client.has_atomic_rx_write_handoff is True
+    assert getattr(client._on_message, "__func__", None) is acp_client._ORIG_ON_MESSAGE
+    assert getattr(client._read_chunk, "__func__", None) is acp_client._ORIG_READ_CHUNK
+    return in_r, out_w, client
+
+
+def _r6_accept_edits_frame() -> bytes:
+    return (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {
+                        "sessionUpdate": "current_mode_update",
+                        "currentModeId": "accept-edits",
+                    }
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _r6_usage_frame(used: int) -> bytes:
+    return (
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "update": {"sessionUpdate": "usage_update", "used": used, "size": 1000}
+                },
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        + b"\n"
+    )
+
+
+def _r6_read_all_available(fd: int) -> bytes:
+    import os
+    import select
+
+    chunks: list[bytes] = []
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.0)
+        if not ready:
+            break
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        chunks.append(data)
+    return b"".join(chunks)
+
+
+def _r6_race_until_finish(
+    client: AcpClient,
+    in_r: int,
+    trigger,
+    *,
+    session_id: str,
+    require_seq: int = 0,
+    pause_consume_on: bytes | None = None,
+) -> tuple[bytes, bytes, list[int], list[BaseException]]:
+    """Gate ``_finish`` before its body and race a guarded send through shutdown."""
+    finish_entered = threading.Event()
+    release_finish = threading.Event()
+    orig_finish = client._finish
+    pause_consume = threading.Event()
+    release_consume = threading.Event()
+    orig_consume = client._consume
+
+    def _paused_finish(exc: BaseException) -> None:
+        finish_entered.set()
+        assert release_finish.wait(timeout=3.0), "timed out waiting to release _finish gate"
+        return orig_finish(exc)
+
+    def _paused_consume(buf: bytearray, *args, **kwargs) -> None:
+        if pause_consume_on is not None and pause_consume_on in buf and not pause_consume.is_set():
+            pause_consume.set()
+            assert release_consume.wait(timeout=3.0), "timed out waiting to release _consume gate"
+        return orig_consume(buf, *args, **kwargs)
+
+    client._finish = _paused_finish  # type: ignore[method-assign]
+    if pause_consume_on is not None:
+        client._consume = _paused_consume  # type: ignore[method-assign]
+
+    w_ok: list[int] = []
+    w_err: list[BaseException] = []
+    attempt_done = threading.Event()
+
+    def _try_write() -> None:
+        try:
+            for _ in range(2):
+                try:
+                    w_ok.append(
+                        client.send_request(
+                            "session/prompt",
+                            {"sessionId": session_id, "prompt": [{"type": "text", "text": "race"}]},
+                            require_update_seq=require_seq,
+                            write_timeout=1.0,
+                        )
+                    )
+                    return
+                except acp_client.AcpUpdateSeqChangedError:
+                    release_consume.set()
+                    client.wait_for_rx_idle(deadline=time.monotonic() + 2.0)
+                except BaseException as exc:
+                    w_err.append(exc)
+                    return
+        finally:
+            attempt_done.set()
+
+    try:
+        trigger()
+        if pause_consume_on is not None:
+            assert pause_consume.wait(timeout=2.0)
+        else:
+            assert finish_entered.wait(timeout=2.0)
+        wt = threading.Thread(target=_try_write, daemon=True)
+        wt.start()
+        if pause_consume_on is not None:
+            assert finish_entered.wait(timeout=2.0) or attempt_done.is_set()
+        # Event-driven wait: observe completion of the guarded write attempt (leak or
+        # refusal) strictly while _finish is still held before its body (no sleep/window).
+        assert attempt_done.wait(timeout=3.0)
+        leaked_before_finish = _r6_read_all_available(in_r)
+        release_finish.set()
+        wt.join(timeout=3.0)
+        assert not wt.is_alive()
+        leaked_after_finish = _r6_read_all_available(in_r)
+        return leaked_before_finish, leaked_after_finish, w_ok, w_err
+    finally:
+        release_consume.set()
+        release_finish.set()
+
+
+def test_r6_e2a_terminal_chunk_with_newline_and_unsafe_update_leaks_zero_bytes(
+    monkeypatch,
+) -> None:
+    import os
+
+    # max_frame_bytes=200 => read_size=201.
+    # Write 1: 200 non-newline bytes (valid incomplete fragment; must NOT block writer).
+    # Write 2: b"X\n" + complete accept-edits update (146 bytes <= 201 in one os.read).
+    in_r, out_w, client = _r6_pipe_client(max_frame_bytes=200)
+    real_read = os.read
+    reads: list[tuple[int, int]] = []
+    first_read_done = threading.Event()
+    second_read_done = threading.Event()
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        if fd == client._stdout.fileno():
+            reads.append((n, len(data)))
+            if len(reads) == 1:
+                first_read_done.set()
+            elif len(reads) == 2:
+                second_read_done.set()
+        return data
+
+    monkeypatch.setattr(acp_client.os, "read", _spy_read)
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        os.write(out_w, b"A" * 200)
+        assert first_read_done.wait(timeout=2.0)
+        assert reads == [(201, 200)]
+
+        unsafe = _r6_accept_edits_frame()
+        payload2 = b"X\n" + unsafe
+        assert len(payload2) <= 201
+
+        def _trigger() -> None:
+            os.write(out_w, payload2)
+            assert second_read_done.wait(timeout=2.0)
+
+        leaked_before, leaked_after, w_ok, w_err = _r6_race_until_finish(
+            client, in_r, _trigger, session_id="s-e2a", pause_consume_on=b"accept-edits"
+        )
+        assert leaked_before == b"", f"leaked before _finish: {leaked_before!r}"
+        assert leaked_after == b""
+        assert w_ok == []
+        assert len(w_err) == 1 and isinstance(w_err[0], EOFError)
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+@pytest.mark.parametrize("case", ["single", "cumulative"])
+def test_r6_e2b_and_cumulative_overflow_without_newline_terminate_atomically(
+    monkeypatch, case: str
+) -> None:
+    import os
+
+    real_read = os.read
+    in_r, out_w, client = _r6_pipe_client(max_frame_bytes=200)
+    reads: list[tuple[int, int]] = []
+    first_seen = threading.Event()
+    second_seen = threading.Event()
+
+    def _spy_read(fd: int, n: int) -> bytes:
+        data = real_read(fd, n)
+        if fd == client._stdout.fileno() and data:
+            reads.append((n, len(data)))
+            if len(reads) == 1:
+                first_seen.set()
+            elif len(reads) == 2:
+                second_seen.set()
+        return data
+
+    monkeypatch.setattr(acp_client.os, "read", _spy_read)
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        if case == "single":
+            def _trigger_single() -> None:
+                os.write(out_w, b"Z" * 240)
+                assert first_seen.wait(timeout=2.0)
+
+            leaked_before, leaked_after, w_ok, w_err = _r6_race_until_finish(
+                client, in_r, _trigger_single, session_id="s-e2b"
+            )
+            assert reads[0] == (201, 201)
+            assert leaked_before == b"", f"E2B leaked before _finish: {leaked_before!r}"
+            assert leaked_after == b""
+            assert w_ok == []
+            assert len(w_err) == 1 and isinstance(w_err[0], EOFError)
+        else:
+            os.write(out_w, b"Q" * 150)
+            assert first_seen.wait(timeout=2.0)
+            assert reads == [(201, 150)]
+            # Positive fragment control: 150 non-newline bytes stays writable.
+            msg_id = client.send_request(
+                "session/prompt",
+                {"sessionId": "s-cum-ok", "prompt": [{"type": "text", "text": "ok"}]},
+                require_update_seq=0,
+                write_timeout=1.0,
+            )
+            assert msg_id >= 1
+            assert b"s-cum-ok" in _r6_read_all_available(in_r)
+
+            def _trigger_cum() -> None:
+                os.write(out_w, b"R" * 51)
+                assert second_seen.wait(timeout=2.0)
+
+            leaked_before, leaked_after, w_ok, w_err = _r6_race_until_finish(
+                client, in_r, _trigger_cum, session_id="s-cum-bad"
+            )
+            assert reads == [(201, 150), (201, 51)]
+            assert leaked_before == b"", f"cumulative E2B leaked before _finish: {leaked_before!r}"
+            assert leaked_after == b""
+            assert w_ok == []
+            assert len(w_err) == 1 and isinstance(w_err[0], EOFError)
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+@pytest.mark.parametrize("case", ["eof", "oserror"])
+def test_r6_concurrent_clean_eof_and_read_oserror_refuse_through_shutdown(
+    monkeypatch, case: str
+) -> None:
+    import errno
+    import os
+
+    in_r, out_w, client = _r6_pipe_client()
+    out_closed = False
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        if case == "eof":
+            def _eof() -> None:
+                nonlocal out_closed
+                os.close(out_w)
+                out_closed = True
+
+            leaked_before, leaked_after, w_ok, w_err = _r6_race_until_finish(
+                client, in_r, _eof, session_id="s-eof"
+            )
+            assert leaked_before == b"", f"clean EOF leaked before _finish: {leaked_before!r}"
+        else:
+            real_read = os.read
+            read_failed = threading.Event()
+
+            def _failing_read(fd: int, n: int) -> bytes:
+                if fd == client._stdout.fileno() and not read_failed.is_set():
+                    read_failed.set()
+                    raise OSError(errno.EIO, "simulated stdout read failure")
+                return real_read(fd, n)
+
+            monkeypatch.setattr(acp_client.os, "read", _failing_read)
+
+            def _trigger_err() -> None:
+                os.write(out_w, b"x")
+                assert read_failed.wait(timeout=2.0)
+
+            leaked_before, leaked_after, w_ok, w_err = _r6_race_until_finish(
+                client, in_r, _trigger_err, session_id="s-eio"
+            )
+            assert leaked_before == b"", f"read OSError leaked before _finish: {leaked_before!r}"
+        assert leaked_after == b""
+        assert w_ok == []
+        assert len(w_err) == 1 and isinstance(w_err[0], EOFError)
+    finally:
+        client.close()
+        if not out_closed:
+            os.close(out_w)
+        os.close(in_r)
+
+
+def test_r6_direct_buffered_consume_batch2_overflow_preserves_popped_waiter() -> None:
+    import os
+
+    # Direct buffered _consume test (explicitly labeled per §6 #3): batch 1 commits 64 frames
+    # including a waiter response; trailing non-newline fragment exceeds limit (>200).
+    in_r, out_w, client = _r6_pipe_client(max_frame_bytes=200)
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        popped_waiter: queue.Queue = queue.Queue(maxsize=1)
+        unpopped_waiter: queue.Queue = queue.Queue(maxsize=1)
+        with client._lock:
+            client._pending[10] = popped_waiter
+            client._methods[10] = "ping"
+            client._pending[20] = unpopped_waiter
+            client._methods[20] = "later"
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 10, "result": {"ok": 10}}, separators=(",", ":")).encode() + b"\n"
+        ]
+        for i in range(63):
+            lines.append(_r6_usage_frame(i))
+        lines.append(b"O" * 205)  # Trailing non-newline overflow (>200) after 64-frame batch 1
+        buf = bytearray(b"".join(lines))
+        with pytest.raises(EOFError):
+            client._consume(buf)
+        # Committed waiter got its done result; client is already terminating; zero prompt bytes.
+        done = popped_waiter.get(timeout=1.0)
+        assert done[0] == "done" and done[1] == {"ok": 10}
+        with pytest.raises(EOFError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-b2-ovf", "prompt": [{"type": "text", "text": "no"}]},
+                require_update_seq=client.update_rx_seq,
+                write_timeout=1.0,
+            )
+        assert _r6_read_all_available(in_r) == b""
+        # Triggering _finish wakes remaining unpopped waiter with eof exactly once.
+        client._finish(EOFError("overflow"))
+        eof_item = unpopped_waiter.get(timeout=1.0)
+        assert eof_item[0] == "eof"
+        assert unpopped_waiter.empty()
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+def test_r6_fast_path_2f_65f_unsafe_70_benign_and_mid_batch_contention(
+    monkeypatch,
+) -> None:
+    import os
+
+    # 1) Multi-frame contention BEFORE batch 2 on real fast path (_ORIG_ON_MESSAGE and
+    #    _ORIG_READ_CHUNK untouched). The pause happens in json.loads while decoding the
+    #    65th frame — OUTSIDE client._lock — so client.update_rx_seq reads 64 cleanly
+    #    without contention/timeout, proving the guard rejects on _RX_PROCESSING (not stale seq).
+    in_r, out_w, client = _r6_pipe_client()
+    batch2_entered = threading.Event()
+    release_batch2 = threading.Event()
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        batch_sizes: list[int] = []
+        orig_commit = client._commit_batch_locked
+        real_loads = json.loads
+        gate_errors: list[BaseException] = []
+
+        def _spy_commit(batch: list[dict], **kwargs) -> None:
+            batch_sizes.append(len(batch))
+            return orig_commit(batch, **kwargs)
+
+        def _gated_loads(s, *args, **kwargs):
+            obj = real_loads(s, *args, **kwargs)
+            if (
+                threading.current_thread() is client._reader
+                and isinstance(obj, dict)
+                and obj.get("params", {}).get("update", {}).get("currentModeId") == "accept-edits"
+                and not batch2_entered.is_set()
+            ):
+                batch2_entered.set()
+                if not release_batch2.wait(timeout=3.0):
+                    gate_errors.append(AssertionError("batch2 gate timed out"))
+            return obj
+
+        client._commit_batch_locked = _spy_commit  # type: ignore[method-assign]
+        monkeypatch.setattr(acp_client.json, "loads", _gated_loads)
+        frames65 = [_r6_usage_frame(i) for i in range(64)] + [_r6_accept_edits_frame()]
+        assert len(b"".join(frames65)) <= 65536
+        os.write(out_w, b"".join(frames65))
+        assert batch2_entered.wait(timeout=2.0), "reader did not pause decoding 65th frame"
+        fresh_seq = client.update_rx_seq
+        assert fresh_seq == 64
+        with pytest.raises(acp_client.AcpUpdateSeqChangedError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-65-fresh", "prompt": [{"type": "text", "text": "no"}]},
+                require_update_seq=fresh_seq,
+                write_timeout=1.0,
+            )
+        assert client.update_rx_seq == 64
+        assert _r6_read_all_available(in_r) == b""
+        assert not release_batch2.is_set()
+        release_batch2.set()
+        for _ in range(65):
+            assert tq.get(timeout=2.0)[0] == "update"
+        assert client.update_rx_seq == 65
+        assert batch_sizes == [64, 1]
+        assert gate_errors == []
+    finally:
+        release_batch2.set()
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+    # 2) 2-frame [usage, accept-edits] chunk on unpatched fast path.
+    in_r2, out_w2, client2 = _r6_pipe_client()
+    try:
+        tq2: queue.Queue = queue.Queue()
+        client2.register_queue(tq2)
+        os.write(out_w2, _r6_usage_frame(1) + _r6_accept_edits_frame())
+        ev1 = tq2.get(timeout=2.0)
+        ev2 = tq2.get(timeout=2.0)
+        assert ev1[0] == "update" and ev2[0] == "update"
+        assert ev2[1].get("update", {}).get("currentModeId") == "accept-edits"
+        with pytest.raises(acp_client.AcpUpdateSeqChangedError):
+            client2.send_request(
+                "session/prompt",
+                {"sessionId": "s-2", "prompt": [{"type": "text", "text": "no"}]},
+                require_update_seq=0,
+                write_timeout=1.0,
+            )
+        assert _r6_read_all_available(in_r2) == b""
+    finally:
+        client2.close()
+        os.close(out_w2)
+        os.close(in_r2)
+
+    # 3) 70 benign frames allow exactly 1 prompt.
+    in_r, out_w, client = _r6_pipe_client()
+    try:
+        tq: queue.Queue = queue.Queue()
+        client.register_queue(tq)
+        os.write(out_w, b"".join(_r6_usage_frame(i) for i in range(70)))
+        for _ in range(70):
+            assert tq.get(timeout=2.0)[0] == "update"
+        seq = client.update_rx_seq
+        assert seq == 70
+        msg_id = client.send_request(
+            "session/prompt",
+            {"sessionId": "s-70", "prompt": [{"type": "text", "text": "ok"}]},
+            require_update_seq=seq,
+            write_timeout=1.0,
+        )
+        assert msg_id >= 1
+        wire = _r6_read_all_available(in_r)
+        assert wire.count(b'"method":"session/prompt"') == 1
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+    # 4) Dispatch wrapper refuses to strip require_update_seq from incompatible callable.
+    in_r, out_w, client = _r6_pipe_client()
+    try:
+        def _incompatible(message: dict) -> bool:
+            raise AssertionError("incompatible _write_message must never be called")
+
+        client._write_message = _incompatible  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError):
+            client.send_request(
+                "session/prompt",
+                {"sessionId": "s-strip", "prompt": [{"type": "text", "text": "no"}]},
+                require_update_seq=0,
+            )
+        assert _r6_read_all_available(in_r) == b""
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+    # 5) Re-entrant and concurrent close() never deadlock or raise EBADF.
+    in_r, out_w, client = _r6_pipe_client()
+    try:
+        closed_ok = threading.Event()
+
+        def _reentrant(_kind: str, _payload: dict) -> None:
+            client.close()
+            closed_ok.set()
+
+        client.set_idle_handler(_reentrant)
+        os.write(out_w, _r6_usage_frame(1))
+        assert closed_ok.wait(timeout=2.0)
+        threads = [threading.Thread(target=client.close) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+    finally:
+        client.close()
+        os.close(out_w)
+        os.close(in_r)
+
+
+@pytest.mark.parametrize("fail_at", ["responder_start", "reader_start", "thread_ctor"])
+def test_r7_init_cleanup_on_thread_constructor_and_start_failures(
+    monkeypatch, fail_at: str
+) -> None:
+    import os
+
+    def _open_fds() -> set[int]:
+        return {int(name) for name in os.listdir("/proc/self/fd") if name.isdigit()}
+
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_s = os.fdopen(in_w, "wb", buffering=0)
+    out_s = os.fdopen(out_r, "rb", buffering=0)
+    real_thread = threading.Thread
+    orig_start = real_thread.start
+    fds_before = _open_fds()
+    threads_before = {t.ident for t in threading.enumerate()}
+    created: list[threading.Thread] = []
+
+    class _FailThread(real_thread):
+        def __init__(self, *args, **kwargs) -> None:
+            if fail_at == "thread_ctor" and kwargs.get("name") == "agy-acp-reply":
+                raise RuntimeError("boom_thread_ctor")
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+        def start(self) -> None:
+            if fail_at == "responder_start" and self.name == "agy-acp-reply":
+                raise RuntimeError("boom_reply_start")
+            if fail_at == "reader_start" and self.name == "agy-acp-read":
+                raise RuntimeError("boom_read_start")
+            return orig_start(self)
+
+    monkeypatch.setattr(acp_client.threading, "Thread", _FailThread)
+    try:
+        expected = {
+            "responder_start": "boom_reply_start",
+            "reader_start": "boom_read_start",
+            "thread_ctor": "boom_thread_ctor",
+        }[fail_at]
+        with pytest.raises(RuntimeError, match=expected):
+            AcpClient(in_s, out_s, version="1.2.3")
+        # Caller retains ownership of passed streams (still open).
+        assert not in_s.closed and not out_s.closed
+        # Owned wake descriptors closed; no background thread survives construction failure.
+        fds_after = _open_fds()
+        assert fds_after - fds_before == set(), f"leaked fds: {sorted(fds_after - fds_before)}"
+        surviving = [
+            t.name for t in threading.enumerate()
+            if t.ident not in threads_before and t.name in {"agy-acp-read", "agy-acp-reply"}
+        ]
+        assert surviving == [], f"surviving threads: {surviving}"
+    finally:
+        in_s.close()
+        out_s.close()
+        os.close(out_w)
+        os.close(in_r)

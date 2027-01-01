@@ -129,6 +129,7 @@ def attachment(
     include_forwarded_mcp: bool = False,
     hermes_python: str | None = None,
     hermes_root: str | None = None,
+    background_review: bool = False,
 ) -> Attachment:
     """Return the ``mcpServers`` list, degraded when no listener is held.
 
@@ -136,7 +137,8 @@ def attachment(
     ``include_forwarded_mcp`` reads the host ``config.yaml``, else nothing is
     forwarded. The default therefore never touches host ``config.yaml`` or its
     secrets, so a caller (or a test) cannot pick up live MCP credentials by
-    accident.
+    accident. ``background_review=True`` appends ``--background-review`` to the
+    ``hermes-tools`` entry and drops all forwarded servers.
 
     A ``True`` acquire that then fails in ``register_child`` or ``bridge_path``
     releases that acquire before the exception propagates.
@@ -144,9 +146,12 @@ def attachment(
     command = hermes_python or sys.executable
     root = hermes_root if hermes_root is not None else _DEFAULT_HERMES_ROOT
     argv = _add_dirs_argv(add_dirs)
-    forwarded = _forwarded(forwarded_mcp, include_forwarded_mcp)
+    if background_review:
+        forwarded = ForwardedMcpConfig(entries=(), fingerprint="", secrets=())
+    else:
+        forwarded = _forwarded(forwarded_mcp, include_forwarded_mcp)
     if not acquire_listener():
-        entry = _entry(command, _base_env(root))
+        entry = _entry(command, _base_env(root), background_review=background_review)
         return _attachment(
             entry=entry,
             argv=argv,
@@ -164,7 +169,7 @@ def attachment(
             *_base_env(root),
         ]
         return _attachment(
-            entry=_entry(command, env),
+            entry=_entry(command, env, background_review=background_review),
             argv=argv,
             listener_acquired=True,
             forwarded=forwarded,
@@ -311,11 +316,19 @@ def _base_env(root: str) -> list[dict[str, str]]:
     ]
 
 
-def _entry(command: str, env: list[dict[str, str]]) -> dict:
+def _entry(
+    command: str,
+    env: list[dict[str, str]],
+    *,
+    background_review: bool = False,
+) -> dict:
+    args = ["-m", "agent.transports.hermes_tools_mcp_server"]
+    if background_review:
+        args.append("--background-review")
     return {
         "name": HERMES_TOOLS_MCP_SERVER_NAME,
         "command": command,
-        "args": ["-m", "agent.transports.hermes_tools_mcp_server"],
+        "args": args,
         "env": env,
     }
 

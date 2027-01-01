@@ -587,7 +587,7 @@ class _Server:
             forked = self.cfg.get("fork_session_id")
             if not isinstance(forked, str) or not forked:
                 forked = "acp-forked"
-            return {"sessionId": forked}
+            return self._session_payload(forked)
         if method == "session/close":
             return {}
         return {}
