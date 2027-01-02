@@ -6,30 +6,41 @@ Derived from antigravity-subscription-directsdk (MIT)
 
 The process map is keyed by the real Hermes home plus the Hermes session id.
 A blank session id uses ``ephemeral:<agent id>`` so concurrent oneshots do not
-share one map entry. A blank session id or ``_persist_disabled`` skips the
-``state.db`` binding. The ACP session id is a bearer handle: it is stored in
-the profile binding and is not written to info logs. Process-group reaping
-sends ``SIGTERM``, waits, then ``SIGKILL``.
+share one map entry. A blank session id or ``_persist_disabled`` never writes
+the ``state.db`` binding. A detached ``_persist_disabled`` fork never writes or
+resumes a parent session and never uses the parent's native thread: parent
+identity comes from a trusted host ``_inherited_model_config`` snapshot when
+supplied (no shared-store read; an explicit empty legacy snapshot retains only
+in-process live identity/history protections), otherwise from a read-only,
+identity-only lookup of the same logical/physical parent binding in the shared
+profile store (both cold and live-parent paths); an unreadable or corrupt
+parent record refuses instead of opening a default login. The ACP session id is a bearer handle: it is stored in the profile
+binding and is not written to info logs. Process-group reaping sends
+``SIGTERM``, waits, then ``SIGKILL``.
 """
 
 from __future__ import annotations
 
 import atexit
+import copy
 import inspect
 import json
 import logging
 import math
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from datetime import UTC, datetime
+from typing import Any, Callable, Sequence
 
 from agent.runtime_cwd import resolve_agent_cwd
 from agent.redact import redact_sensitive_text
@@ -78,9 +89,12 @@ try:
         AgyPromptTimeoutError,
         AuthRequiredError,
         CallerKindRefusedError,
+        LoginBoundaryPersistenceError,
         classify_error_text,
+        classify_native_failure_text,
         is_auth_failure_text,
         is_cold_mcp_preload_warning,
+        native_warning_reset_seconds,
     )
 except ImportError:
     from errors import (
@@ -91,9 +105,12 @@ except ImportError:
         AgyPromptTimeoutError,
         AuthRequiredError,
         CallerKindRefusedError,
+        LoginBoundaryPersistenceError,
         classify_error_text,
+        classify_native_failure_text,
         is_auth_failure_text,
         is_cold_mcp_preload_warning,
+        native_warning_reset_seconds,
     )
 
 try:
@@ -117,9 +134,36 @@ except ImportError:
     )
 
 try:
-    from .model_catalog import child_env, supported_reasoning_efforts
+    from .model_catalog import base_model_id, child_env, supported_reasoning_efforts
 except ImportError:
-    from model_catalog import child_env, supported_reasoning_efforts
+    from model_catalog import base_model_id, child_env, supported_reasoning_efforts
+
+try:
+    from .login_accounts import (
+        DEFAULT_LOGIN as _DEFAULT_LOGIN,
+        LoginUnavailable,
+        accounts_configured as _accounts_configured,
+        configured_logins as _configured_logins,
+        decide_turn_login as _decide_turn_login,
+        select_login as _select_login,
+    )
+except ImportError:
+    from login_accounts import (
+        DEFAULT_LOGIN as _DEFAULT_LOGIN,
+        LoginUnavailable,
+        accounts_configured as _accounts_configured,
+        configured_logins as _configured_logins,
+        decide_turn_login as _decide_turn_login,
+        select_login as _select_login,
+    )
+
+try:
+    from . import reservation_store as _reservation_store
+except ImportError:
+    try:
+        import reservation_store as _reservation_store
+    except ImportError:  # pragma: no cover - reserve support absent
+        _reservation_store = None
 
 try:
     from .project_dirs import (
@@ -218,16 +262,36 @@ __all__ = [
     "get_session_tier",
     "has_live",
     "list_commands",
+    "mark_login_history_crossed",
     "persist_binding",
     "prompt",
     "reap_idle_procs",
+    "route_assignment",
+    "set_verified_host_identity_resolver",
     "steer",
+    "validate_turn_identity_response",
+    "make_host_turn_identity_resolver",
 ]
 
 logger = logging.getLogger(__name__)
 
 _BINDING_KEY = "hermes_agy_acp"
 _BINDING_IDENTITY_KEYS = ("session_id", "cwd", "dirs_fingerprint", "prompt_fingerprint", "mcp_fingerprint")
+_LOGIN_KEYS = ("login_id", "login_root_id", "login_model")
+_HISTORY_CROSSED_KEY = "login_history_crossed"
+_OVERRIDE_KEY = "login_override"
+_OVERRIDE_SOURCES = frozenset({"grant", "fallback"})
+_NATIVE_BINDING_KEYS = (
+    "session_id",
+    "acp_session_id",
+    "cwd",
+    "dirs_fingerprint",
+    "prompt_fingerprint",
+    "mcp_fingerprint",
+    "agy_version",
+    "cli_fingerprint",
+)
+_LOGIN_DEFAULT_ID = "default"
 _RATE_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit", "overloaded"})
 _RPC_REJECT = frozenset({-32601, -32602})
 _ADMISSION_REJECTION_CODES = frozenset({-32600, -32601, -32602})
@@ -255,7 +319,7 @@ SESSION_CLOSE_TIMEOUT = 3.0
 IDLE_REAP_SECONDS = 900.0
 _DEFAULT_IDLE_REAP_SECONDS = IDLE_REAP_SECONDS
 _IDLE_REAPER_MAX_POLL_SECONDS = 30.0
-_CLIENT_VERSION = "0.2.19"
+_CLIENT_VERSION = "0.2.20"
 _USAGE_COUNTER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("inputTokens", ("inputTokens", "input_tokens")),
     ("outputTokens", ("outputTokens", "output_tokens")),
@@ -295,11 +359,58 @@ _IDLE_REAPER_STOP: threading.Event | None = None
 _TURN_LOCAL = threading.local()
 
 
+_SAFE_LOGIN_ID_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+
+
+def _safe_login_id(value: Any) -> str:
+    """A configured login ID (or ``default``) only; never a path or free text."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "default" or _SAFE_LOGIN_ID_RE.match(text):
+            return text
+    return ""
+
+
+def _native_signal_kind(text: str) -> tuple[str | None, float | None]:
+    """Structured native failure kind + reset seconds from error text.
+
+    Only these sanitized values leave the classifier; the text itself is never
+    attached to the exception, its cause, logs, history or UI.
+    """
+    kind = classify_native_failure_text(text)
+    if kind not in ("quota", "auth"):
+        return None, None
+    seconds = native_warning_reset_seconds(text) if kind == "quota" else None
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        seconds = None
+    elif not math.isfinite(float(seconds)) or float(seconds) <= 0.0:
+        seconds = None
+    return kind, (float(seconds) if seconds is not None else None)
+
+
 class TransportSignal(Exception):
     """A classified transport or account reason the runtime maps onto ``error``."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        native_kind: str | None = None,
+        native_reset_seconds: float | None = None,
+        login_id: str = "",
+    ) -> None:
         self.reason = reason
+        self.native_kind = native_kind if native_kind in ("quota", "auth") else None
+        if isinstance(native_reset_seconds, bool) or not isinstance(
+            native_reset_seconds, (int, float)
+        ):
+            native_reset_seconds = None
+        elif not math.isfinite(float(native_reset_seconds)) or float(native_reset_seconds) <= 0.0:
+            native_reset_seconds = None
+        self.native_reset_seconds = (
+            float(native_reset_seconds) if native_reset_seconds is not None else None
+        )
+        self.login_id = _safe_login_id(login_id)
         super().__init__(reason)
 
 
@@ -464,6 +575,18 @@ class Proc:
     idle_delivery: Any = None
     scope_unit: str | None = None
     last_activity_monotonic: float = field(default_factory=time.monotonic)
+    # Resolved Antigravity login identity for this child (selector ``Login``).
+    login: Any = None
+    login_id: str = _LOGIN_DEFAULT_ID
+    login_root_id: str = _LOGIN_DEFAULT_ID
+    login_label: str = _LOGIN_DEFAULT_ID
+    login_model: str = ""
+    # Additive binding keys written on persist; ``None`` keeps the legacy
+    # single-account binding shape byte-identical.
+    login_pin: dict[str, str] | None = None
+    login_override: dict[str, str] | None = None
+    login_source: str = "ordinary"
+    history_restricted: bool = False
 
 
 @dataclass
@@ -478,10 +601,16 @@ class _TurnFrame:
 
 @dataclass
 class EnsureResult:
-    """The process ``ensure`` kept and whether this turn must seed history."""
+    """The process ``ensure`` kept and the trusted login boundary for seeding."""
 
     proc: Proc
     is_new_session: bool
+    prior_login_root_id: str = ""
+    login_root_id: str = ""
+    login_root_changed: bool = False
+    history_seed_allowed: bool = True
+    seed_blocked_reason: str = ""
+    login_notice: str = ""
 
 
 def _realpath(path: str) -> str:
@@ -678,6 +807,71 @@ def active_turn(agent: Any, proc: Proc | None = None, *, close_on_exit: bool = F
         _exit_turn_frame(agent, frames, frame)
 
 
+def _live_compact_login_matches(proc: "Proc", login: _ResolvedLogin) -> bool:
+    """Whether the cached live child's effective login is the currently authorized login."""
+    proc_id = str(getattr(proc, "login_id", "") or "")
+    proc_root = str(getattr(proc, "login_root_id", "") or "")
+    resolved_id = str(getattr(login, "id", "") or "")
+    resolved_root = str(getattr(login, "root_id", "") or "")
+    if not proc_id or not proc_root or proc_id != resolved_id or proc_root != resolved_root:
+        return False
+    proc_override = getattr(proc, "login_override", None)
+    proc_source = str(getattr(proc, "login_source", "") or "")
+    temporary_proc = proc_override is not None or proc_source in ("grant", "fallback")
+    resolved_source = str(getattr(login, "source", "") or "")
+    resolved_override = getattr(login, "override", None)
+    if temporary_proc:
+        if not isinstance(proc_override, Mapping) or not isinstance(resolved_override, Mapping):
+            return False
+        if resolved_source not in ("grant", "fallback"):
+            return False
+        return (
+            str(resolved_override.get("login_id", "")) == str(proc_override.get("login_id", ""))
+            and str(resolved_override.get("login_root_id", ""))
+            == str(proc_override.get("login_root_id", ""))
+        )
+    if resolved_source in ("grant", "fallback") or resolved_override is not None:
+        return False
+    return True
+
+
+def _validate_live_compact_login(agent: Any, proc: "Proc") -> None:
+    """Revalidate the actual cached child's effective root and fresh authority before compact."""
+    configured = _login_accounts_configured()
+    binding = _session_identity_binding(
+        agent,
+        review_attempt=False,
+        review_parent_binding=None,
+        cand=proc,
+        configured=configured,
+    )
+    model_base = _login_base_model(
+        getattr(agent, "model", None) or getattr(proc, "login_model", None)
+    )
+    proc_login_id = str(getattr(proc, "login_id", "") or "")
+    try:
+        resolved = _resolve_login_for_turn(
+            model_base=model_base,
+            identity_binding=binding,
+            session_id=_hermes_session_id(agent),
+            agent=agent,
+            warm_login=proc_login_id,
+        )
+    except LoginUnavailable:
+        raise
+    except Exception as exc:
+        raise LoginUnavailable("unknown", login_id=proc_login_id) from exc
+    if not _live_compact_login_matches(proc, resolved):
+        raise LoginUnavailable(
+            "missing",
+            login_id=proc_login_id,
+            message=(
+                "The active Antigravity login is no longer authorized for this session; "
+                "refusing live compaction."
+            ),
+        )
+
+
 @contextmanager
 def _compact_turn(agent: Any):
     """Atomically validate and pin a live child for ``/compact``, or yield ``None``."""
@@ -707,12 +901,19 @@ def _compact_turn(agent: Any):
         if not _alive(proc):
             yield None
         else:
+            _validate_live_compact_login(agent, proc)
             yield proc
     finally:
         _exit_turn_frame(agent, frames, frame)
 
 
-def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) -> EnsureResult:
+def ensure(
+    agent: Any,
+    *,
+    agy_bin: str | None = None,
+    model: str | None = None,
+    history_present: bool = False,
+) -> EnsureResult:
     """Reuse a matching live child or start one, then open the ACP session.
 
     The identity of a child is ``(cwd, dirs_fingerprint, prompt_fingerprint,
@@ -784,6 +985,7 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
     if model is None:
         model = getattr(agent, "model", None)
     model_id = model.strip() if isinstance(model, str) and model.strip() else None
+    model_base = _login_base_model(model_id)
     key = _map_key(agent)
     with _hold_key(key):
         current: Proc | None = None
@@ -791,6 +993,38 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
         pinned_frame: _TurnFrame | None = None
         with _GUARD:
             cand = _PROCS.get(key)
+        configured_logins = _login_accounts_configured()
+        identity_binding = _session_identity_binding(
+            agent,
+            review_attempt=review_attempt,
+            review_parent_binding=review_parent_binding,
+            cand=cand,
+            configured=configured_logins,
+        )
+        login = _resolve_login_for_turn(
+            model_base=model_base,
+            identity_binding=identity_binding,
+            session_id=_hermes_session_id(agent),
+            locked_identity=review_attempt or _is_detached_fork(agent),
+            agent=agent,
+            warm_login=(cand.login_id if cand is not None else None),
+        )
+        if review_attempt:
+            _require_review_parent_identity(review_parent_binding, login)
+        boundary = _seed_boundary(
+            identity_binding,
+            login,
+            configured=bool(configured_logins),
+        )
+        restrict_history = bool(
+            _history_restricted(identity_binding)
+            or boundary.seed_blocked_reason in ("login_root_changed", "history_crossed")
+            or (
+                boundary.seed_blocked_reason == "identity_unknown"
+                and bool(history_present)
+            )
+        )
+        with _GUARD:
             # ``agent_ref`` is also the UDS bridge registration identity, so a
             # child started by another agent object is never adopted: it is
             # retired below and this agent starts (and resumes) its own child.
@@ -802,6 +1036,8 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                 and not cand.retire_on_idle
                 and not cand.reaped
                 and not cand.starting
+                and cand.login_id == login.id
+                and cand.login_root_id == login.root_id
                 and cand.cwd == cwd
                 and cand.dirs_fingerprint == dirs_fp
                 and cand.mcp_fingerprint == mcp_fp
@@ -823,13 +1059,26 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                 if prompt_ok and current.cli_fingerprint == cli_fp:
                     _select_model(agent, current, model_id)
                     _apply_session_mode(agent, current)
+                    if login.pin is not None and current.login_model != login.pin.get(
+                        "login_model", ""
+                    ):
+                        _note_login_model_change(agent, current, login)
                     _touch_activity(current)
                     if pinned_for_reuse:
                         with _GUARD:
                             current.active_turns = max(current.active_turns - 1, 0)
                             current.last_activity_monotonic = time.monotonic()
                             pinned_for_reuse = False
-                    return EnsureResult(current, False)
+                    return EnsureResult(
+                        current,
+                        False,
+                        prior_login_root_id=boundary.prior_login_root_id,
+                        login_root_id=boundary.login_root_id,
+                        login_root_changed=boundary.login_root_changed,
+                        history_seed_allowed=boundary.history_seed_allowed,
+                        seed_blocked_reason=boundary.seed_blocked_reason,
+                        login_notice=login.notice,
+                    )
                 if prompt_ok:
                     cli_rotate = True
                 else:
@@ -891,6 +1140,8 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
                 (popped.retire_on_idle or owner_rotate)
                 and not popped.stale
                 and _alive(popped)
+                and popped.login_id == login.id
+                and popped.login_root_id == login.root_id
                 and popped.cwd == cwd
                 and popped.dirs_fingerprint == dirs_fp
                 and popped.mcp_fingerprint == mcp_fp
@@ -901,7 +1152,7 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
             _reap_proc(agent, popped, claimed=True)
         if should_clear_binding:
             clear_binding(agent)
-        return _start(
+        result = _start(
             agent,
             key,
             cwd,
@@ -914,7 +1165,16 @@ def ensure(agent: Any, *, agy_bin: str | None = None, model: str | None = None) 
             cli_argv=cli_argv,
             review_tools=review_tools,
             parent_binding=review_parent_binding,
+            login=login,
+            restrict_history=restrict_history,
         )
+        result.prior_login_root_id = boundary.prior_login_root_id
+        result.login_root_id = boundary.login_root_id
+        result.login_root_changed = boundary.login_root_changed
+        result.history_seed_allowed = boundary.history_seed_allowed
+        result.seed_blocked_reason = boundary.seed_blocked_reason
+        result.login_notice = login.notice
+        return result
 
 
 def _forwarded_mcp() -> ForwardedMcpConfig:
@@ -1792,6 +2052,121 @@ def cancel(agent: Any) -> None:
             active.turn_queue.put(("cancel_undelivered",))
 
 
+def route_assignment(
+    *,
+    event: Any,
+    active: Any,
+    session_id: Any,
+    profile_id: Any = None,
+    model: Any = None,
+    provider: Any = None,
+    base_url: Any = None,
+    api_mode: Any = None,
+    previous_model: Any = None,
+    previous_provider: Any = None,
+    previous_base_url: Any = None,
+    previous_api_mode: Any = None,
+    existing_model_config: Any = None,
+    creation_identity: Any = None,
+    **_: Any,
+) -> dict[str, Any] | None:
+    """Pure-data ``route_assignment`` callback for the host commit seam.
+
+    Returns ``{"hermes_agy_acp": <full value or None>}`` for the host to patch
+    in the same transaction as the route commit, or ``None`` for no change.
+    Never writes a store. Raises ``LoginUnavailable`` to refuse pre-commit.
+    """
+    del provider, base_url
+    existing = existing_model_config if isinstance(existing_model_config, dict) else {}
+    if active is not True:
+        if existing.get(_BINDING_KEY) is not None:
+            return {_BINDING_KEY: None}
+        return None
+    if event not in ("session_created", "model_changed"):
+        return None
+    base = _login_base_model(model)
+    if event == "session_created":
+        if not _login_accounts_configured():
+            return None
+        sid = session_id.strip() if isinstance(session_id, str) else ""
+        try:
+            login = _select_login_for(
+                base, binding=None, pinned=False, session_id=sid, pin=True
+            )
+        except LoginUnavailable as ordinary_error:
+            identity = _creation_identity(
+                creation_identity,
+                profile_id=profile_id,
+                session_id=session_id if isinstance(session_id, str) else "",
+            )
+            if (
+                identity is not None
+                and sid
+                and _has_creation_project_grant(identity)
+            ):
+                # Explicit opt-in deferral: no reserve is written as ordinary;
+                # ensure revalidates authority before the first prompt.
+                return {_BINDING_KEY: None}
+            raise ordinary_error
+        return {_BINDING_KEY: dict(login.pin or {})}
+    binding = _as_binding(existing.get(_BINDING_KEY))
+    sid = session_id.strip() if isinstance(session_id, str) else ""
+    pin = _login_pin_fields(binding)
+    configured = _login_accounts_configured()
+    prev_api = previous_api_mode.strip() if isinstance(previous_api_mode, str) else ""
+    prev_provider = previous_provider.strip() if isinstance(previous_provider, str) else ""
+    other_runtime = (bool(prev_api) and prev_api != "agy_acp_delegated") or (
+        bool(prev_provider) and prev_provider != "hermes-agy"
+    )
+    if other_runtime:
+        if not configured:
+            # Known return from another provider after settings disappeared:
+            # persist only the no-seed marker, never an old pin/handle/override.
+            return {_BINDING_KEY: {_HISTORY_CROSSED_KEY: True}}
+        login = _select_login_for(
+            base, binding=None, pinned=False, session_id=sid, pin=True
+        )
+        return {_BINDING_KEY: _restricted_pin_patch(login.pin)}
+    if not configured and pin is None:
+        return None
+    stored_model = pin.get("login_model", "") if pin is not None else ""
+    prev_base = _login_base_model(previous_model)
+    if stored_model:
+        if not base or base.casefold() == stored_model.casefold():
+            return None
+    elif not base or not prev_base or base.casefold() == prev_base.casefold():
+        return None
+    if not configured:
+        # Named pin with removed accounts must fail closed; a default pin keeps
+        # its identity and only records the new base model.
+        login = _select_login_for(
+            base,
+            binding=binding if isinstance(binding, dict) else None,
+            pinned=True,
+            session_id=sid,
+            pin=False,
+        )
+        if login.id == _LOGIN_DEFAULT_ID and login.root_id == _LOGIN_DEFAULT_ID:
+            merged = dict(binding or {})
+            merged.update(
+                {
+                    "login_id": _LOGIN_DEFAULT_ID,
+                    "login_root_id": _LOGIN_DEFAULT_ID,
+                    "login_model": base,
+                }
+            )
+            return {_BINDING_KEY: merged}
+        return None
+    login = _select_login_for(
+        base, binding=None, pinned=False, session_id=sid, pin=True
+    )
+    if _same_proven_root(binding, login):
+        merged = dict(binding or {})
+        merged.update(login.pin or {})
+        return {_BINDING_KEY: merged}
+    return {_BINDING_KEY: _pin_patch_for_transition(login.pin, binding)}
+
+
 def close_session(agent: Any, *, proc: Proc | None = None) -> None:
     """Reap this session's child once. The persisted binding stays.
 
@@ -1847,18 +2222,44 @@ def compact_session(
     del force, approx_tokens, task_id
     prompt_text = _compact_prompt_text(focus_topic)
     if agent is not None:
-        with _compact_turn(agent) as proc:
-            if proc is not None:
-                outcome = prompt(agent, proc, prompt_text, timeout=timeout)
-                summary = _compact_summary(outcome, agent=agent, proc=proc)
-                if summary.get("compacted"):
-                    _note_compaction(agent, summary)
-                return summary
+        entered = False
+        try:
+            with _compact_turn(agent) as proc:
+                entered = True
+                if proc is not None:
+                    outcome = prompt(agent, proc, prompt_text, timeout=timeout)
+                    summary = _compact_summary(outcome, agent=agent, proc=proc)
+                    if summary.get("compacted"):
+                        _note_compaction(agent, summary)
+                    return summary
+        except LoginUnavailable:
+            if not entered:
+                # Warm preflight denied before any compaction bytes were sent.
+                return _compact_preflight_refused()
+            raise
     binding = _lookup_compact_binding(agent, session_id=session_id, persistence=persistence)
     if binding is None:
         return _compact_noop()
+    acp_id = _binding_acp_id(binding)
+    effective_cwd = _usable_cwd(cwd) or _usable_cwd(binding.get("cwd"))
+    if not acp_id or not effective_cwd:
+        return _compact_noop()
     try:
-        outcome = _cold_compact(binding, prompt_text, cwd=cwd, timeout=timeout, agent=agent)
+        resolved_login = _resolve_login_for_ephemeral(binding)
+    except LoginUnavailable:
+        # Cold preflight denied before any child spawn or compact request.
+        return _compact_preflight_refused()
+    try:
+        outcome = _cold_compact(
+            binding,
+            prompt_text,
+            cwd=cwd,
+            timeout=timeout,
+            agent=agent,
+            _resolved_login=resolved_login,
+        )
+    except LoginUnavailable:
+        raise
     except Exception:
         logger.warning("cold Antigravity compaction failed", exc_info=True)
         return {
@@ -1911,6 +2312,25 @@ def _compact_noop() -> dict[str, Any]:
         "token_line": "",
         "note": "",
         "error": "no_live_session",
+        "reply_text": "",
+    }
+
+
+def _compact_preflight_refused() -> dict[str, Any]:
+    """Definite non-mutating compact result for a denied preflight check.
+
+    Uses the gateway's explicit noop contract (noop True, no error/abort) with
+    truthful public wording and no account/handle/authority details. Callers
+    can clear a proven no-effect reservation and never claim compaction ran.
+    """
+    return {
+        "compacted": False,
+        "noop": True,
+        "aborted": False,
+        "headline": "Compaction did not run.",
+        "token_line": "",
+        "note": "The request was refused before any compaction was sent; nothing changed.",
+        "error": "",
         "reply_text": "",
     }
 
@@ -2078,6 +2498,1193 @@ def _usable_cwd(path: Any) -> str:
     return ""
 
 
+@dataclass
+class _ResolvedLogin:
+    """One resolved login identity for a child spawn or bind."""
+
+    id: str
+    root_id: str
+    label: str
+    model: str
+    pin: dict[str, str] | None
+    acp_args: tuple[str, ...]
+    raw: Any = None
+    source: str = "ordinary"
+    override: dict[str, str] | None = None
+    notice: str = ""
+
+
+def _login_base_model(model_id: Any) -> str:
+    """Base Antigravity model id with a shipped effort suffix stripped."""
+    if not isinstance(model_id, str):
+        return ""
+    try:
+        return base_model_id(model_id)
+    except Exception:
+        family, _ = split_model_effort(model_id)
+        return family
+
+
+def _login_pin_fields(binding: Any) -> dict[str, str] | None:
+    """The stored login pin keys of a binding, or ``None`` when none exist."""
+    if not isinstance(binding, dict):
+        return None
+    if not any(key in binding for key in _LOGIN_KEYS):
+        return None
+    out: dict[str, str] = {}
+    for key in _LOGIN_KEYS:
+        value = binding.get(key)
+        out[key] = value if isinstance(value, str) else ""
+    return out
+
+
+def _binding_login_identity(binding: Any) -> tuple[str, str]:
+    """Normalized ``(login_id, root_id)`` identity for a binding or proc pin."""
+    pin = _login_pin_fields(binding)
+    if pin is None:
+        return (_LOGIN_DEFAULT_ID, _LOGIN_DEFAULT_ID)
+    login_id = pin["login_id"].strip()
+    root_id = pin["login_root_id"].strip()
+    if not login_id:
+        if root_id in ("", _LOGIN_DEFAULT_ID):
+            return (_LOGIN_DEFAULT_ID, _LOGIN_DEFAULT_ID)
+        return ("", root_id)
+    if login_id == _LOGIN_DEFAULT_ID and root_id in ("", _LOGIN_DEFAULT_ID):
+        return (_LOGIN_DEFAULT_ID, _LOGIN_DEFAULT_ID)
+    return (login_id, root_id)
+
+
+def _valid_override(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, Mapping):
+        return None
+    login_id = value.get("login_id")
+    root_id = value.get("login_root_id")
+    source = value.get("source")
+    if not all(
+        isinstance(item, str) and item.strip()
+        for item in (login_id, root_id, source)
+    ):
+        return None
+    if source.strip() not in _OVERRIDE_SOURCES:
+        return None
+    return {
+        "login_id": login_id.strip(),
+        "login_root_id": root_id.strip(),
+        "source": source.strip(),
+    }
+
+
+def _stored_override(binding: Any) -> dict[str, str] | None:
+    if not isinstance(binding, dict) or _OVERRIDE_KEY not in binding:
+        return None
+    raw = binding.get(_OVERRIDE_KEY)
+    if raw is None:
+        return None
+    return _valid_override(raw)
+
+
+def _override_malformed(binding: Any) -> bool:
+    if not isinstance(binding, dict) or _OVERRIDE_KEY not in binding:
+        return False
+    raw = binding.get(_OVERRIDE_KEY)
+    if raw is None:
+        return False
+    return _valid_override(raw) is None
+
+
+def _temporary_identity_present(binding: Any) -> bool:
+    """True when the binding carries temporary override identity (valid or malformed).
+
+    A reserve-only binding has no ordinary pin; its override is the only account
+    identity. Any override key (even a null one without an ordinary pin) makes
+    this a temporary binding rather than original legacy default.
+    """
+    if not isinstance(binding, dict) or _OVERRIDE_KEY not in binding:
+        return False
+    raw = binding.get(_OVERRIDE_KEY)
+    if raw is not None:
+        return True
+    return _login_pin_fields(binding) is None
+
+
+def _ordinary_binding_for_decision(binding: Any) -> dict[str, Any] | None:
+    if not isinstance(binding, dict) or not binding:
+        return None
+    pin = _login_pin_fields(binding)
+    if pin is not None:
+        return dict(pin)
+    if _stored_override(binding) is not None or _override_malformed(binding):
+        return None
+    native_id = _binding_acp_id(binding)
+    return {"session_id": native_id} if native_id else None
+
+
+def _binding_effective_root(binding: Any) -> tuple[bool, str]:
+    if not isinstance(binding, dict) or not binding:
+        return (False, "")
+    if _override_malformed(binding):
+        return (False, "")
+    override = _stored_override(binding)
+    if override is not None:
+        return (True, override["login_root_id"])
+    pin = _login_pin_fields(binding)
+    if pin is not None:
+        _login_id, root_id = _binding_login_identity(binding)
+        return (bool(root_id), root_id)
+    return (True, _LOGIN_DEFAULT_ID)
+
+
+def _binding_effective_identity(binding: Any) -> tuple[bool, str, str]:
+    """``(trusted, login_id, root_id)`` of a binding's effective login (override or pin)."""
+    if not isinstance(binding, dict) or not binding:
+        return (False, "", "")
+    if _override_malformed(binding):
+        return (False, "", "")
+    override = _stored_override(binding)
+    if override is not None:
+        login_id = str(override.get("login_id") or "").strip()
+        root_id = str(override.get("login_root_id") or "").strip()
+        return (bool(login_id and root_id), login_id, root_id)
+    pin = _login_pin_fields(binding)
+    if pin is not None:
+        login_id, root_id = _binding_login_identity(binding)
+        return (bool(login_id and root_id), login_id, root_id)
+    return (True, _LOGIN_DEFAULT_ID, _LOGIN_DEFAULT_ID)
+
+
+def _require_review_parent_identity(binding: Any, login: Any) -> None:
+    """Refuse a background review whose fresh login differs from its parent thread identity."""
+    trusted, parent_id, parent_root = _binding_effective_identity(binding)
+    login_id = str(getattr(login, "id", "") or "").strip()
+    login_root = str(getattr(login, "root_id", "") or "").strip()
+    if not trusted or not login_id or not login_root:
+        raise LoginUnavailable(
+            "unknown",
+            login_id=login_id,
+            message="Background review parent login binding is unreadable.",
+        )
+    if login_id != parent_id or login_root != parent_root:
+        raise LoginUnavailable(
+            "unknown",
+            login_id=login_id,
+            message=(
+                "Background review refused: effective login does not match the parent "
+                "thread's login root."
+            ),
+        )
+
+
+_HOST_IDENTITY_RESOLVER: Callable[[Any], Any] | None = None
+
+
+def set_verified_host_identity_resolver(resolver: Any) -> None:
+    """Install the one trusted host-identity source for grant decisions.
+
+    Contract: ``resolver(agent)`` returns a mapping with non-empty string
+    ``profile_id`` and ``session_id`` (equal to the agent's session id), and
+    an explicit ``project_id`` that is either a non-empty string or ``None``
+    for verified project absence. Absence, exceptions and malformed values
+    return no identity and therefore never grant reserve use. The resolver
+    must come from a trusted host/authority surface, never from chat text,
+    titles, cwd, roles or model metadata.
+    """
+    global _HOST_IDENTITY_RESOLVER
+    if resolver is not None and not callable(resolver):
+        raise TypeError("verified host identity resolver must be callable or None")
+    _HOST_IDENTITY_RESOLVER = resolver
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _valid_identity_fact(value: Any) -> bool:
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, Mapping):
+        return bool(value)
+    if isinstance(value, (list, tuple)):
+        return bool(value) and all(
+            isinstance(item, str) and bool(item.strip()) for item in value
+        )
+    return False
+
+
+def validate_turn_identity_response(
+    response: Any,
+    *,
+    expected_session_id: Any,
+    expected_profile_id: Any,
+) -> dict[str, Any] | None:
+    """Validate the host SDK turn-identity response strictly; None denies reserve use."""
+    if not isinstance(response, Mapping):
+        return None
+    schema = response.get("schema")
+    if type(schema) is not int or schema != 1:
+        return None
+    if response.get("verified") is not True:
+        return None
+    if response.get("reason") != "ok":
+        return None
+    if not isinstance(expected_session_id, str) or not expected_session_id:
+        return None
+    if (
+        not isinstance(expected_profile_id, str)
+        or not expected_profile_id.strip()
+    ):
+        return None
+    profile = response.get("profile_id")
+    session = response.get("session_id")
+    if not isinstance(profile, str) or not profile.strip():
+        return None
+    if not isinstance(session, str) or not session.strip():
+        return None
+    if profile != expected_profile_id or session != expected_session_id:
+        return None
+    if "project_state" not in response or "project_id" not in response:
+        return None
+    state = response.get("project_state")
+    raw_project = response.get("project_id")
+    if state == "assigned":
+        if not isinstance(raw_project, str) or not raw_project.strip():
+            return None
+        project: str | None = raw_project.strip()
+        if "project_active" in response and response.get("project_active") is not True:
+            return None
+    elif state in ("detached", "auto"):
+        if raw_project is not None:
+            return None
+        project = None
+    else:
+        return None
+    source = response.get("source")
+    lineage = response.get("lineage")
+    if not _valid_identity_fact(source) or not _valid_identity_fact(lineage):
+        return None
+    return {
+        "profile_id": profile,
+        "project_id": project,
+        "session_id": session,
+    }
+
+
+def make_host_turn_identity_resolver(
+    turn_identity: Callable[..., Any], *, expected_profile_id: Any
+) -> Callable[[Any], Any]:
+    """Per-call SDK-backed resolver; no caching across turns/reloads."""
+
+    def resolve(agent: Any) -> Any:
+        session_id = _hermes_session_id(agent)
+        if not session_id:
+            return None
+        try:
+            response = turn_identity(expected_session_id=session_id)
+        except Exception:
+            return None
+        return validate_turn_identity_response(
+            response,
+            expected_session_id=session_id,
+            expected_profile_id=expected_profile_id,
+        )
+
+    return resolve
+
+
+def _verified_host_identity(agent: Any) -> dict[str, Any] | None:
+    resolver = _HOST_IDENTITY_RESOLVER
+    if resolver is None or agent is None:
+        return None
+    try:
+        raw = resolver(agent)
+    except Exception:
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    profile = raw.get("profile_id")
+    session = raw.get("session_id")
+    if not isinstance(profile, str) or not profile.strip():
+        return None
+    if not isinstance(session, str) or not session.strip():
+        return None
+    if "project_id" not in raw:
+        return None
+    project_raw = raw.get("project_id")
+    if project_raw is None:
+        project: str | None = None
+    elif isinstance(project_raw, str) and project_raw.strip():
+        project = project_raw.strip()
+    else:
+        return None
+    agent_session = _hermes_session_id(agent)
+    if not agent_session or agent_session != session.strip():
+        return None
+    return {
+        "profile_id": profile.strip(),
+        "project_id": project,
+        "session_id": session.strip(),
+    }
+
+
+def _fresh_authority_scope(
+    agent: Any, now: datetime
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    identity = _verified_host_identity(agent)
+    if identity is None or _reservation_store is None:
+        return (None, identity)
+    try:
+        scope = _reservation_store.authority_scope(
+            profile_id=identity["profile_id"],
+            project_id=identity["project_id"],
+            session_id=identity["session_id"],
+            now=now,
+        )
+    except Exception:
+        return (None, identity)
+    if not isinstance(scope, dict):
+        return (None, identity)
+    return (scope, identity)
+
+
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _creation_profile_matches(reference: Any, claimed_profile: str) -> bool:
+    if not isinstance(reference, str) or not reference.strip() or not claimed_profile:
+        return False
+    ref = reference.strip()
+    if ref == claimed_profile:
+        return True
+    try:
+        home = os.path.realpath(str(get_hermes_home()))
+        if os.path.realpath(os.path.expanduser(ref)) != home:
+            return False
+        try:
+            from hermes_constants import profile_layout_name
+
+            normalized = profile_layout_name(home) or "default"
+        except Exception:
+            normalized = "default"
+        return normalized == claimed_profile
+    except Exception:
+        return False
+
+
+def _creation_identity(
+    value: Any, *, profile_id: Any, session_id: Any
+) -> dict[str, str] | None:
+    """Validate the opt-in host creation facts; None means no deferral authority."""
+    if not isinstance(value, Mapping):
+        return None
+    if value.get("verified") is not True:
+        return None
+    ident_profile = value.get("profile_id")
+    ident_session = value.get("session_id")
+    if not isinstance(ident_profile, str) or not ident_profile.strip():
+        return None
+    if not isinstance(ident_session, str) or not ident_session.strip():
+        return None
+    if "project_id" not in value:
+        return None
+    ident_project = value.get("project_id")
+    if not isinstance(ident_project, str) or not ident_project.strip():
+        return None
+    if not _creation_profile_matches(profile_id, ident_profile.strip()):
+        return None
+    if not isinstance(session_id, str) or session_id != ident_session:
+        return None
+    return {
+        "profile_id": ident_profile.strip(),
+        "session_id": ident_session,
+        "project_id": ident_project.strip(),
+    }
+
+
+def _has_creation_project_grant(identity: Mapping[str, str]) -> bool:
+    """Fresh read-only store check for exactly one matching active project grant."""
+    if _reservation_store is None:
+        return False
+    try:
+        if not _reservation_store.store_path().exists():
+            # No store file means no grants; avoid the read API creating files
+            # in an empty home on the pure preparation path.
+            return False
+    except Exception:
+        return False
+    now = _utcnow()
+    try:
+        scope = _reservation_store.authority_scope(
+            profile_id=identity["profile_id"],
+            project_id=identity["project_id"],
+            session_id=identity["session_id"],
+            now=now,
+        )
+    except Exception:
+        return False
+    if not isinstance(scope, Mapping):
+        return False
+    if scope.get("profile_id") != identity["profile_id"]:
+        return False
+    if scope.get("session_id") != identity["session_id"]:
+        return False
+    if scope.get("project_id") != identity["project_id"]:
+        return False
+    valid_until = scope.get("valid_until")
+    if valid_until is not None:
+        parsed_lease = _parse_iso_utc(valid_until)
+        if parsed_lease is None or parsed_lease <= now:
+            return False
+    grants = scope.get("grants")
+    if not isinstance(grants, (list, tuple)):
+        return False
+    try:
+        logins = _configured_logins()
+    except Exception:
+        return False
+    reserves = [login for login in logins if bool(getattr(login, "reserve", False))]
+    matches: list[str] = []
+    for login in reserves:
+        for grant in grants:
+            if not isinstance(grant, Mapping):
+                return False
+            if grant.get("revoked_at") is not None:
+                continue
+            if grant.get("login_id") != login.id:
+                continue
+            if grant.get("login_root_id") != login.root_id:
+                continue
+            if grant.get("profile_id") != identity["profile_id"]:
+                continue
+            if grant.get("scope_kind") != "project":
+                continue
+            if grant.get("scope_id") != identity["project_id"]:
+                continue
+            granted_at = _parse_iso_utc(grant.get("granted_at"))
+            expires_at = _parse_iso_utc(grant.get("expires_at"))
+            if granted_at is None or expires_at is None or expires_at <= granted_at:
+                continue
+            if not (granted_at <= now < expires_at):
+                continue
+            matches.append(login.id)
+    return len(matches) == 1
+
+
+def _history_restricted(binding: Any) -> bool:
+    """True when the binding forbids prior-transcript seeding.
+
+    Absent or explicit ``False`` is unrestricted. Canonical ``True`` and any
+    malformed non-boolean value fail closed as restricted.
+    """
+    if not isinstance(binding, dict) or _HISTORY_CROSSED_KEY not in binding:
+        return False
+    value = binding.get(_HISTORY_CROSSED_KEY)
+    if value is True:
+        return True
+    if value is False:
+        return False
+    return True
+
+
+_RESTRICTED_UNCONFIGURED_MESSAGE = (
+    "This session's Antigravity history is protected by a login boundary and its configured "
+    "login accounts are unavailable; refusing to open the default login. Restore the previous "
+    "named login configuration or start a new session."
+)
+
+
+def _refuse_restricted_unconfigured(binding: Any, configured: bool) -> None:
+    """Refuse before any client startup when a protected binding lost its accounts."""
+    if _history_restricted(binding) and not configured:
+        raise LoginUnavailable("missing", "", None, message=_RESTRICTED_UNCONFIGURED_MESSAGE)
+
+
+def _binding_prior_root(binding: Any) -> tuple[bool, str]:
+    """``(trusted, root_id)`` for a stored binding's login boundary.
+
+    A legacy binding without login keys belongs to the original default login.
+    A pin with no usable root id, or an empty mapping, is untrusted, never default.
+    """
+    if not isinstance(binding, dict) or not binding:
+        return (False, "")
+    pin = _login_pin_fields(binding)
+    if pin is None:
+        return (True, _LOGIN_DEFAULT_ID)
+    _login_id, root_id = _binding_login_identity(binding)
+    return (bool(root_id), root_id)
+
+
+def _same_proven_root(binding: Any, login: "_ResolvedLogin") -> bool:
+    if not isinstance(binding, dict) or not binding:
+        return False
+    if _override_malformed(binding):
+        return False
+    if _stored_override(binding) is not None and _login_pin_fields(binding) is None:
+        return False
+    trusted, prior_root = _binding_prior_root(binding)
+    current_root = str(getattr(login, "root_id", "") or "")
+    return bool(trusted and current_root and prior_root == current_root)
+
+
+def _restricted_pin_patch(pin: dict[str, str] | None) -> dict[str, str]:
+    out = dict(pin or {})
+    out[_HISTORY_CROSSED_KEY] = True
+    return out
+
+
+def _pin_patch_for_transition(pin: dict[str, str] | None, existing: Any) -> dict[str, str]:
+    """New login pin patch for a transition with no proven same root."""
+    out = _restricted_pin_patch(pin)
+    override = _stored_override(existing)
+    if override is not None:
+        out[_OVERRIDE_KEY] = dict(override)
+    return out
+
+
+@dataclass(frozen=True)
+class _SeedBoundary:
+    prior_login_root_id: str = ""
+    login_root_id: str = ""
+    login_root_changed: bool = False
+    history_seed_allowed: bool = True
+    seed_blocked_reason: str = ""
+
+
+def _seed_boundary(
+    identity_binding: Any,
+    login: "_ResolvedLogin",
+    *,
+    configured: bool = True,
+) -> _SeedBoundary:
+    """Trusted login-boundary decision for prior-transcript seeding.
+
+    Consumes only persisted binding identity fields written by the plugin/host
+    transaction. Message text, cwd, titles, meter, provider/model strings and
+    selector policy never grant permission to seed.
+    """
+    current_root = str(getattr(login, "root_id", "") or "")
+    if isinstance(identity_binding, dict):
+        trusted, prior_root = _binding_effective_root(identity_binding)
+    else:
+        trusted, prior_root = (False, "")
+    if (
+        not configured
+        and not isinstance(identity_binding, dict)
+        and getattr(login, "pin", None) is None
+    ):
+        # Genuine single-login legacy session with no binding or pin: only the
+        # original default login exists, so same-account seeding is preserved.
+        trusted, prior_root = (True, current_root or _LOGIN_DEFAULT_ID)
+    changed = bool(trusted and current_root and prior_root != current_root)
+    restricted = _history_restricted(identity_binding)
+    if restricted:
+        reason = "history_crossed"
+    elif changed:
+        reason = "login_root_changed"
+    elif not trusted or not current_root:
+        reason = "identity_unknown"
+    else:
+        reason = ""
+    return _SeedBoundary(
+        prior_login_root_id=prior_root if trusted else "",
+        login_root_id=current_root,
+        login_root_changed=changed,
+        history_seed_allowed=not reason,
+        seed_blocked_reason=reason,
+    )
+
+
+def mark_login_history_crossed(agent: Any) -> bool:
+    """Persist that this session transcript must not be seeded (crossed/unknown)."""
+    if _binding_skipped(agent):
+        return False
+    stored = _read_binding(agent)
+    if not isinstance(stored, dict):
+        return False
+    if stored.get(_HISTORY_CROSSED_KEY) is True:
+        return False
+    merged = dict(stored)
+    merged[_HISTORY_CROSSED_KEY] = True
+    return _write_binding_value(agent, merged)
+
+
+def _login_accounts_configured() -> bool:
+    try:
+        return bool(_accounts_configured())
+    except Exception:
+        return False
+
+
+def _resolved_login_from(
+    selected: Any, model: str, *, pin: bool
+) -> _ResolvedLogin:
+    login_id = str(getattr(selected, "id", "") or "")
+    root_id = str(getattr(selected, "root_id", "") or "")
+    label = str(getattr(selected, "label", "") or login_id)
+    try:
+        acp_args = tuple(str(part) for part in selected.acp_args() if isinstance(part, str))
+    except Exception:
+        acp_args = ()
+    pin_dict = None
+    if pin:
+        pin_dict = {
+            "login_id": login_id,
+            "login_root_id": root_id,
+            "login_model": model if isinstance(model, str) else "",
+        }
+    return _ResolvedLogin(
+        id=login_id,
+        root_id=root_id,
+        label=label,
+        model=pin_dict["login_model"] if pin_dict else (model if isinstance(model, str) else ""),
+        pin=pin_dict,
+        acp_args=acp_args,
+        raw=selected,
+    )
+
+
+def _select_login_for(
+    model_base: str,
+    *,
+    binding: dict | None,
+    pinned: bool,
+    session_id: str,
+    pin: bool,
+) -> _ResolvedLogin:
+    base = model_base if isinstance(model_base, str) else ""
+    selected = _select_login(
+        base,
+        binding=binding,
+        pinned=pinned,
+        session_id=session_id if isinstance(session_id, str) else "",
+        now=_utcnow(),
+    )
+    return _resolved_login_from(selected, base, pin=pin)
+
+
+def _legacy_resolved_login(model_base: str) -> _ResolvedLogin:
+    login = _DEFAULT_LOGIN
+    return _ResolvedLogin(
+        id=str(getattr(login, "id", _LOGIN_DEFAULT_ID)),
+        root_id=str(getattr(login, "root_id", _LOGIN_DEFAULT_ID)),
+        label=str(getattr(login, "label", _LOGIN_DEFAULT_ID)),
+        model=model_base if isinstance(model_base, str) else "",
+        pin=None,
+        acp_args=(),
+        raw=login,
+    )
+
+
+def _resolve_login_for_turn(
+    *,
+    model_base: str,
+    identity_binding: Any,
+    session_id: str,
+    locked_identity: bool = False,
+    agent: Any = None,
+    warm_login: Any = None,
+    now: datetime | None = None,
+) -> _ResolvedLogin:
+    """Resolve the effective login for one ``ensure`` turn.
+
+    Consumes the fresh store authority snapshot and the hardened selector's
+    ``decide_turn_login`` every turn. The stored ordinary pin stays separate
+    from any temporary grant override; no role/fallback inputs are passed.
+    """
+    pin_fields = _login_pin_fields(identity_binding)
+    pin_present = pin_fields is not None
+    configured = _login_accounts_configured()
+    base = model_base if isinstance(model_base, str) else ""
+    stored_model = pin_fields.get("login_model", "") if pin_present else ""
+    if _override_malformed(identity_binding):
+        raise LoginUnavailable(
+            "unknown",
+            "",
+            None,
+            message=(
+                "Stored Antigravity login override state is unreadable; refusing "
+                "to select a login or carry prior transcript."
+            ),
+        )
+    _refuse_restricted_unconfigured(identity_binding, configured)
+    current_override = _stored_override(identity_binding)
+    if not configured and not pin_present and current_override is None:
+        return _legacy_resolved_login(base)
+    if not configured and current_override is not None:
+        raise LoginUnavailable("missing", login_id=current_override["login_id"])
+    ordinary_binding = _ordinary_binding_for_decision(identity_binding)
+    model_changed = (
+        not locked_identity
+        and pin_present
+        and bool(base)
+        and bool(stored_model)
+        and base.casefold() != stored_model.casefold()
+    )
+    if model_changed:
+        ordinary_binding = None
+    now_dt = now if isinstance(now, datetime) else _utcnow()
+    authority_scope, host_identity = _fresh_authority_scope(agent, now_dt)
+    request_session = (
+        host_identity["session_id"]
+        if host_identity is not None
+        else (session_id if isinstance(session_id, str) else "")
+    )
+    request_profile = host_identity["profile_id"] if host_identity is not None else ""
+    request_project = host_identity["project_id"] if host_identity is not None else ""
+    try:
+        decision = _decide_turn_login(
+            base,
+            binding=ordinary_binding,
+            current_override=current_override,
+            warm_login=warm_login,
+            gateway_eligibility=None,
+            authority_scope=authority_scope,
+            session_id=request_session,
+            profile_id=request_profile,
+            project_id=request_project,
+            now=now_dt,
+        )
+    except TypeError:
+        raise
+    selected = decision.login
+    source = str(getattr(decision, "source", "") or "")
+    override = _valid_override(getattr(decision, "override", None))
+    notice = str(getattr(decision, "notice", "") or "")
+    if source not in ("ordinary", "return", "grant", "fallback"):
+        raise LoginUnavailable("unknown", "", None)
+    if source in ("ordinary", "return"):
+        if bool(getattr(selected, "reserve", False)):
+            raise LoginUnavailable(
+                "unknown",
+                login_id=str(getattr(selected, "id", "") or ""),
+                message=(
+                    "Ordinary Antigravity selection resolved a reserved login; "
+                    "refusing to treat a reserve as an ordinary assignment."
+                ),
+            )
+        override = None
+        ordinary_pin = {
+            "login_id": str(getattr(selected, "id", "") or ""),
+            "login_root_id": str(getattr(selected, "root_id", "") or ""),
+            "login_model": base,
+        }
+    else:
+        if override is None:
+            raise LoginUnavailable("unknown", "", None)
+        ordinary_pin = dict(pin_fields) if pin_present else None
+    resolved = _resolved_login_from(selected, base, pin=False)
+    resolved.pin = ordinary_pin
+    resolved.model = base or stored_model
+    resolved.source = source
+    resolved.override = override
+    resolved.notice = notice
+    return resolved
+
+
+def _open_ephemeral_proc(cwd: str, login: _ResolvedLogin) -> Any:
+    """Open an ephemeral child; the legacy unflagged spawn keeps the old call shape."""
+    if login.pin is None and not login.acp_args and login.id == _LOGIN_DEFAULT_ID:
+        return _ephemeral_proc(cwd)
+    return _ephemeral_proc(cwd, login)
+
+
+def _resolve_login_for_ephemeral(binding: Any) -> _ResolvedLogin:
+    """Pinned login for a short-lived child (cold compact, durable fork)."""
+    if _temporary_identity_present(binding):
+        override = _stored_override(binding)
+        raise LoginUnavailable(
+            "missing",
+            login_id=override["login_id"] if override is not None else "",
+        )
+    pin_fields = _login_pin_fields(binding)
+    configured = _login_accounts_configured()
+    base = pin_fields.get("login_model", "") if pin_fields is not None else ""
+    _refuse_restricted_unconfigured(binding, configured)
+    if not configured and pin_fields is None:
+        return _legacy_resolved_login(base)
+    selected = _select_login(
+        base,
+        binding=binding if isinstance(binding, dict) else None,
+        pinned=True,
+        session_id="",
+        now=_utcnow(),
+    )
+    return _resolved_login_from(selected, base, pin=False)
+
+
+_PARENT_SNAPSHOT_ERROR_MESSAGE = (
+    "Parent session login binding could not be read; refusing to fall back to the default "
+    "login. Retry from the parent session."
+)
+
+
+def _parent_snapshot_state(agent: Any) -> tuple[str, dict | None]:
+    """Classify the host parent snapshot attached to a detached fork.
+
+    Host contract: ``_inherited_model_config`` is a dict holding only the
+    parent runtime's own binding key (or ``{}`` for a genuine absent/legacy
+    parent); ``_inherited_model_config_error is True`` is set only when the
+    parent lookup could not be read honestly. Returns ``("unreadable", None)``
+    for that marker (or a malformed snapshot shape), ``("ok", binding_or_None)``
+    for a readable snapshot, or ``("absent", None)`` when no carrier exists.
+    """
+    if getattr(agent, "_inherited_model_config_error", None) is True:
+        return ("unreadable", None)
+    if not hasattr(agent, "_inherited_model_config"):
+        return ("absent", None)
+    snapshot = getattr(agent, "_inherited_model_config")
+    if not isinstance(snapshot, dict):
+        return ("unreadable", None)
+    raw = snapshot.get(_BINDING_KEY)
+    if raw is None:
+        return ("ok", None)
+    parsed = _as_binding(raw)
+    if parsed is None:
+        return ("unreadable", None)
+    return ("ok", parsed)
+
+
+def _strict_parent_model_config(raw: Any) -> tuple[bool, dict | None]:
+    """Strictly decode a stored model_config cell: (readable, mapping_or_None).
+
+    Non-blank text that is not valid JSON is corrupt/unreadable, never absence.
+    """
+    if raw is None:
+        return (True, {})
+    if isinstance(raw, Mapping):
+        return (True, dict(raw))
+    if not isinstance(raw, str):
+        return (False, None)
+    if not raw.strip():
+        return (True, {})
+    try:
+        decoded = json.loads(raw)
+    except (ValueError, RecursionError):
+        return (False, None)
+    if isinstance(decoded, Mapping):
+        return (True, dict(decoded))
+    return (True, {})
+
+
+def _parent_store_binding_identity(agent: Any, sid: str) -> tuple[bool, dict | None]:
+    """Read-only parent identity lookup: (readable, binding_or_None).
+
+    A missing row is readable absence. A reader exception or a present but
+    malformed/corrupt binding value is unreadable, never absence. Real stores
+    are read once through their authoritative session getter so a corrupt
+    outer model_config cell is not masked by a tolerant keyed getter; keyed-only
+    stores keep the legacy keyed read.
+    """
+    for store in _iter_stores(agent, for_write=False):
+        getter = _store_method(store, "get")
+        if getter is not None:
+            try:
+                record = getter(sid)
+            except Exception:
+                return (False, None)
+            if record is None:
+                continue
+            if isinstance(record, Mapping):
+                if bool(record.get("model_config_corrupt")):
+                    return (False, None)
+                raw_config = record.get("model_config")
+                if raw_config is None and "model_config_json" in record:
+                    raw_config = record.get("model_config_json")
+            else:
+                if bool(getattr(record, "model_config_corrupt", False)):
+                    return (False, None)
+                raw_config = getattr(record, "model_config", None)
+            readable, config = _strict_parent_model_config(raw_config)
+            if not readable:
+                return (False, None)
+            value = (config or {}).get(_BINDING_KEY)
+            if value is None:
+                continue
+            parsed = _as_binding(value)
+            if parsed is None:
+                return (False, None)
+            return (True, parsed)
+        session_getter = _store_method(store, "get_session")
+        if session_getter is not None:
+            try:
+                row = session_getter(sid)
+            except Exception:
+                return (False, None)
+            if row is None:
+                continue
+            if isinstance(row, Mapping):
+                raw_config = row.get("model_config")
+            else:
+                raw_config = getattr(row, "model_config", None)
+            readable, config = _strict_parent_model_config(raw_config)
+            if not readable:
+                return (False, None)
+            value = (config or {}).get(_BINDING_KEY)
+            if value is None:
+                continue
+            parsed = _as_binding(value)
+            if parsed is None:
+                return (False, None)
+            return (True, parsed)
+        readers = []
+        for method in ("get_model_config_value", "get_session_model_config_value"):
+            reader = _store_method(store, method)
+            if reader is not None:
+                readers.append(reader)
+        if not readers:
+            continue
+        for reader in readers:
+            try:
+                value = _call_get(reader, sid, _BINDING_KEY)
+            except Exception:
+                return (False, None)
+            if value is None:
+                continue
+            parsed = _as_binding(value)
+            if parsed is None:
+                return (False, None)
+            return (True, parsed)
+    return (True, None)
+
+
+def _live_parent_identity_protection(sid: str) -> dict | None:
+    """In-memory live parent identity/history protection, with no store read."""
+    if not sid:
+        return None
+    live = _live_binding(sid)
+    return dict(live) if isinstance(live, dict) else None
+
+
+def _parent_identity_binding(
+    agent: Any, *, configured: bool, read_unconfigured: bool = False
+) -> dict | None:
+    """Identity binding for a detached (persist-disabled) fork of a session.
+
+    A fork with no inherited snapshot carrier may still share the physical
+    parent store; when configured accounts are absent, read that parent binding
+    read-only so a stored restriction is not missed. A live parent binding also
+    reads the stored restriction through the strict read-only helper, so an
+    unreadable/corrupt record refuses instead of hiding behind the live child.
+    An explicitly supplied legacy empty snapshot resolves through the live
+    in-process protection helper only and never reads shared storage.
+    """
+    sid = _hermes_session_id(agent)
+    if not sid:
+        return None
+    live = _live_binding(sid)
+    if live is not None:
+        readable, stored_binding = _parent_store_binding_identity(agent, sid)
+        if not readable:
+            raise LoginUnavailable(
+                "unknown", "", message=_PARENT_SNAPSHOT_ERROR_MESSAGE
+            )
+        if _history_restricted(stored_binding) and not _history_restricted(live):
+            merged = dict(live)
+            merged[_HISTORY_CROSSED_KEY] = True
+            return merged
+        return live
+    if not configured and not read_unconfigured:
+        return None
+    readable, parsed = _parent_store_binding_identity(agent, sid)
+    if not readable:
+        raise LoginUnavailable("unknown", "", message=_PARENT_SNAPSHOT_ERROR_MESSAGE)
+    return parsed
+
+
+def _session_identity_binding(
+    agent: Any,
+    *,
+    review_attempt: bool,
+    review_parent_binding: dict | None,
+    cand: "Proc | None",
+    configured: bool,
+) -> Any:
+    if getattr(agent, "_inherited_model_config_error", None) is True:
+        raise LoginUnavailable(
+            "unknown", "", message=_PARENT_SNAPSHOT_ERROR_MESSAGE
+        )
+    if review_attempt:
+        binding = review_parent_binding
+    elif _is_detached_fork(agent):
+        snapshot_state, snapshot_binding = _parent_snapshot_state(agent)
+        if snapshot_state == "unreadable":
+            raise LoginUnavailable(
+                "unknown", "", message=_PARENT_SNAPSHOT_ERROR_MESSAGE
+            )
+        if snapshot_state == "ok":
+            binding = snapshot_binding
+            if binding is None:
+                binding = _live_parent_identity_protection(_hermes_session_id(agent))
+        else:
+            binding = _parent_identity_binding(
+                agent, configured=configured, read_unconfigured=True
+            )
+    else:
+        binding = _read_binding(agent)
+    if (
+        _login_pin_fields(binding) is None
+        and cand is not None
+        and isinstance(cand.login_pin, dict)
+    ):
+        substitute = dict(cand.login_pin)
+        if _history_restricted(binding) or bool(getattr(cand, "history_restricted", False)):
+            substitute[_HISTORY_CROSSED_KEY] = True
+        binding = substitute
+    if (
+        cand is not None
+        and bool(getattr(cand, "history_restricted", False))
+        and not _history_restricted(binding)
+    ):
+        binding = dict(binding) if isinstance(binding, dict) else {}
+        binding[_HISTORY_CROSSED_KEY] = True
+    return binding
+
+
+def _merge_login_pin(agent: Any, pin: dict[str, str] | None) -> bool:
+    """Merge login pin keys into the stored binding, keeping the ACP thread id."""
+    if not pin or _binding_skipped(agent):
+        return False
+    stored = _read_binding(agent)
+    merged = dict(stored) if isinstance(stored, dict) else {}
+    merged.update({key: pin[key] for key in _LOGIN_KEYS if key in pin})
+    return _write_binding_value(agent, merged)
+
+
+def _restriction_persisted(agent: Any) -> bool:
+    stored = _read_binding(agent)
+    return isinstance(stored, dict) and stored.get(_HISTORY_CROSSED_KEY) is True
+
+
+def _cleared_binding_value(stored: Any) -> dict[str, Any] | None:
+    """Value written by ``clear_binding``: keep the login identity, drop thread.
+
+    Ordinary pin and restriction survive as before. A temporary override
+    binding also keeps its override identity and gains a hardened history
+    restriction, so losing the native thread can never turn it into a clean
+    legacy default binding.
+    """
+    pin = _login_pin_fields(stored)
+    value: dict[str, Any] | None = dict(pin) if pin is not None else None
+    if _temporary_identity_present(stored):
+        value = dict(value or {})
+        raw_override = stored.get(_OVERRIDE_KEY)
+        if raw_override is not None:
+            try:
+                value[_OVERRIDE_KEY] = copy.deepcopy(raw_override)
+            except Exception:
+                pass
+        value[_HISTORY_CROSSED_KEY] = True
+        return value
+    if _history_restricted(stored):
+        value = dict(value or {})
+        value[_HISTORY_CROSSED_KEY] = True
+    return value
+
+
+def _persist_restricted_or_refuse(
+    agent: Any, value: dict[str, Any], login: _ResolvedLogin
+) -> bool:
+    landed = _write_binding_value(agent, value)
+    if landed and _restriction_persisted(agent):
+        return True
+    # Never leave a clean pin/thread behind when the restriction could not land.
+    stored = _read_binding(agent)
+    if isinstance(stored, dict) and not _history_restricted(stored):
+        fallback = (
+            _cleared_binding_value(stored)
+            if _temporary_identity_present(stored)
+            else None
+        )
+        _write_binding_value(agent, fallback)
+    raise LoginBoundaryPersistenceError(str(getattr(login, "id", "") or ""))
+
+
+def _persist_login_assignment(
+    agent: Any, login: _ResolvedLogin, *, restrict_history: bool = False
+) -> bool:
+    """Write ordinary pin/override/native identity boundary before first use.
+
+    The ordinary pin stays separate from a temporary grant override. Native
+    ACP thread fields survive only while the effective login root is unchanged;
+    either direction of an account switch is cold and atomically restricted.
+    """
+    if _binding_skipped(agent):
+        return False
+    ordinary_pin = dict(login.pin) if login.pin is not None else None
+    new_override = dict(login.override) if login.override is not None else None
+    if ordinary_pin is None and new_override is None:
+        return False
+    stored = _read_binding(agent)
+    stored_dict = stored if isinstance(stored, dict) and stored else None
+    restricted_existing = _history_restricted(stored)
+    require_restriction = bool(restrict_history or restricted_existing)
+    if stored_dict is not None:
+        prior_trusted, prior_root = _binding_effective_root(stored_dict)
+    else:
+        prior_trusted, prior_root = (False, "")
+    new_root = str(getattr(login, "root_id", "") or "")
+    same_effective = bool(stored_dict is not None and prior_trusted and prior_root == new_root)
+    if same_effective and stored_dict is not None:
+        merged = dict(stored_dict)
+        if ordinary_pin is not None:
+            merged.update(ordinary_pin)
+        if new_override is not None:
+            merged[_OVERRIDE_KEY] = new_override
+        else:
+            merged.pop(_OVERRIDE_KEY, None)
+        if require_restriction:
+            merged[_HISTORY_CROSSED_KEY] = True
+        if merged == stored_dict:
+            return False
+        if require_restriction:
+            return _persist_restricted_or_refuse(agent, merged, login)
+        return _write_binding_value(agent, merged)
+    new_binding: dict[str, Any] = {}
+    if ordinary_pin is not None:
+        new_binding.update(ordinary_pin)
+    if new_override is not None:
+        new_binding[_OVERRIDE_KEY] = new_override
+    if stored_dict is not None:
+        new_binding[_HISTORY_CROSSED_KEY] = True
+        require_restriction = True
+    if require_restriction:
+        new_binding[_HISTORY_CROSSED_KEY] = True
+    if require_restriction:
+        return _persist_restricted_or_refuse(agent, new_binding, login)
+    return _write_binding_value(agent, new_binding)
+
+
+def _note_login_model_change(agent: Any, proc: "Proc", login: _ResolvedLogin) -> None:
+    """Record a same-login base-model change on the live child and binding."""
+    proc.login_model = (
+        login.pin.get("login_model", "") if login.pin is not None else ""
+    ) or proc.login_model or login.model
+    proc.login_id = login.id
+    proc.login_root_id = login.root_id
+    proc.login_label = login.label
+    if login.raw is not None:
+        proc.login = login.raw
+    proc.login_override = dict(login.override) if login.override is not None else None
+    proc.login_source = login.source
+    if login.pin is not None:
+        proc.login_pin = dict(login.pin)
+        _merge_login_pin(agent, proc.login_pin)
+    stored = _read_binding(agent)
+    if isinstance(stored, dict):
+        if login.override is not None:
+            stored = dict(stored)
+            stored[_OVERRIDE_KEY] = dict(login.override)
+            _write_binding_value(agent, stored)
+
+
 def _lookup_compact_binding(
     agent: Any,
     *,
@@ -2142,13 +3749,17 @@ def _cold_compact(
     cwd: str | None,
     timeout: float | None,
     agent: Any = None,
+    _resolved_login: _ResolvedLogin | None = None,
 ) -> dict[str, Any]:
     acp_id = _binding_acp_id(binding)
     effective_cwd = _usable_cwd(cwd) or _usable_cwd(binding.get("cwd"))
     if not acp_id or not effective_cwd:
         return _compact_noop()
     limit = timeout if timeout is not None else PROMPT_TIMEOUT
-    with _ephemeral_proc(effective_cwd) as proc:
+    login = _resolved_login
+    if login is None:
+        login = _resolve_login_for_ephemeral(binding)
+    with _open_ephemeral_proc(effective_cwd, login) as proc:
         _initialize(proc)
         resumed = _try_existing(proc, "session/resume", acp_id, effective_cwd, [], limit, "")
         if resumed is None:
@@ -2186,11 +3797,16 @@ def fork_session(
     acp_id = _binding_acp_id(binding)
     if binding is None or not acp_id:
         return None
+    if _stored_override(binding) is not None or _override_malformed(binding):
+        # A temporary grant override is not inherited native authority; the
+        # host falls back to its ordinary pin + restriction projection.
+        return None
     effective_cwd = _usable_cwd(cwd) or _usable_cwd(binding.get("cwd"))
     if not effective_cwd:
         return None
+    login = _resolve_login_for_ephemeral(binding)
     try:
-        with _ephemeral_proc(effective_cwd) as proc:
+        with _open_ephemeral_proc(effective_cwd, login) as proc:
             client = proc.client
             if client is None:
                 return None
@@ -2268,12 +3884,20 @@ def _fork_parent_binding(
 ) -> dict | None:
     live = _live_binding(parent_session_id)
     if live is not None:
+        stored = _read_named_binding(
+            parent_session_id, persistence=persistence,
+            agent=agent if agent is not None and getattr(agent, "session_id", None) == parent_session_id else None,
+        )
+        if _history_restricted(stored) and not _history_restricted(live):
+            merged = dict(live)
+            merged[_HISTORY_CROSSED_KEY] = True
+            return merged
         return live
     return _read_named_binding(parent_session_id, persistence=persistence, agent=agent)
 
 
-def _proc_binding_dict(proc: Proc) -> dict[str, str]:
-    return {
+def _proc_binding_dict(proc: Proc) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "session_id": proc.acp_session_id,
         "acp_session_id": proc.acp_session_id,
         "cwd": proc.cwd,
@@ -2283,6 +3907,13 @@ def _proc_binding_dict(proc: Proc) -> dict[str, str]:
         "cli_fingerprint": proc.cli_fingerprint,
         "agy_version": proc.agy_version,
     }
+    if proc.login_pin:
+        out.update({key: str(proc.login_pin[key]) for key in _LOGIN_KEYS if key in proc.login_pin})
+    if getattr(proc, "login_override", None):
+        out[_OVERRIDE_KEY] = dict(proc.login_override)
+    if getattr(proc, "history_restricted", False):
+        out[_HISTORY_CROSSED_KEY] = True
+    return out
 
 
 def _live_binding_for_parent(
@@ -2294,6 +3925,7 @@ def _live_binding_for_parent(
     """Return the exact parent agent's live ACP binding within ``home``."""
     with _GUARD:
         cand = _PROCS.get((home, parent_session_id))
+        binding: dict[str, Any] | None = None
         if (
             cand is not None
             and cand.agent_ref is parent
@@ -2303,18 +3935,28 @@ def _live_binding_for_parent(
             and not cand.reaped
             and _alive(cand)
         ):
-            return _proc_binding_dict(cand)
-        for detached in _DETACHED_BY_KEY.get((home, parent_session_id), ()):
-            if (
-                detached.agent_ref is parent
-                and detached.hermes_session_id == parent_session_id
-                and bool(detached.acp_session_id)
-                and not detached.stale
-                and not detached.reaped
-                and _alive(detached)
-            ):
-                return _proc_binding_dict(detached)
-    return None
+            binding = _proc_binding_dict(cand)
+        else:
+            for detached in _DETACHED_BY_KEY.get((home, parent_session_id), ()):
+                if (
+                    detached.agent_ref is parent
+                    and detached.hermes_session_id == parent_session_id
+                    and bool(detached.acp_session_id)
+                    and not detached.stale
+                    and not detached.reaped
+                    and _alive(detached)
+                ):
+                    binding = _proc_binding_dict(detached)
+                    break
+    if isinstance(binding, dict):
+        try:
+            stored = _read_binding(parent)
+        except Exception:
+            stored = None
+        if _history_restricted(stored) and not _history_restricted(binding):
+            binding = dict(binding)
+            binding[_HISTORY_CROSSED_KEY] = True
+    return binding
 
 
 def _live_binding(parent_session_id: str) -> dict | None:
@@ -2818,13 +4460,15 @@ def _drain_ephemeral_prompt(
 
 
 @contextmanager
-def _ephemeral_proc(cwd: str):
+def _ephemeral_proc(cwd: str, login: _ResolvedLogin | None = None):
     """Spawn a short-lived ``agy acp`` child and always reap it."""
     popen = None
     client = None
     proc: Proc | None = None
+    if login is None:
+        login = _legacy_resolved_login("")
     try:
-        popen = _spawn(None, [])
+        popen = _spawn(None, [], login_args=login.acp_args)
         client = AcpClient(popen.stdin, popen.stdout, version=_CLIENT_VERSION)
         warn_queue: queue.Queue = queue.Queue()
         proc = Proc(
@@ -2835,6 +4479,11 @@ def _ephemeral_proc(cwd: str):
             warn_queue=warn_queue,
             cli_fingerprint=resolve_cli_spawn_options().fingerprint(),
             scope_unit=getattr(popen, "_hermes_agy_scope_unit", None),
+            login=login.raw,
+            login_id=login.id,
+            login_root_id=login.root_id,
+            login_label=login.label,
+            login_model=login.model,
         )
         setter = getattr(client, "set_idle_handler", None)
         if callable(setter):
@@ -3306,13 +4955,18 @@ def _start(
     cli_argv: list[str] | None = None,
     review_tools: frozenset[str] | None = None,
     parent_binding: dict[str, Any] | None = None,
+    login: "_ResolvedLogin | None" = None,
+    restrict_history: bool = False,
 ) -> EnsureResult:
     att: Any = None
     popen: Any = None
     proc: Proc | None = None
     published = False
     is_review = review_tools is not None
+    if login is None:
+        login = _legacy_resolved_login(_login_base_model(model_id))
     try:
+        _persist_login_assignment(agent, login, restrict_history=restrict_history)
         with _GUARD:
             start_epoch = _UNLOAD_EPOCH
         if is_review:
@@ -3334,7 +4988,12 @@ def _start(
         )
         prompt_fp = prompt_fingerprint(system_prompt)
         mcp_fp = str(att.get("mcp_fingerprint") or "")
-        popen = _spawn(agy_bin, att.get("add_dirs_argv") or [], cli_argv=cli_argv)
+        popen = _spawn(
+            agy_bin,
+            att.get("add_dirs_argv") or [],
+            cli_argv=cli_argv,
+            login_args=login.acp_args,
+        )
         client = AcpClient(popen.stdin, popen.stdout, version=_CLIENT_VERSION)
         startup = _OrderedIdleDelivery(client)
         client.set_idle_handler(startup)
@@ -3358,6 +5017,15 @@ def _start(
             idle_delivery=startup,
             scope_unit=getattr(popen, "_hermes_agy_scope_unit", None),
             review_tools=review_tools,
+            login=login.raw,
+            login_id=login.id,
+            login_root_id=login.root_id,
+            login_label=login.label,
+            login_model=login.model,
+            login_pin=dict(login.pin) if login.pin is not None else None,
+            login_override=dict(login.override) if login.override is not None else None,
+            login_source=login.source,
+            history_restricted=bool(restrict_history),
         )
         if is_review and not _has_atomic_review_handoff(client):
             raise AgyAcpError(
@@ -3521,6 +5189,30 @@ def _open_review_fork_session(
     parent_acp_id = _binding_acp_id(binding)
     if not parent_acp_id:
         raise AgyAcpError("background review parent ACP binding is unavailable")
+    trusted, parent_id, parent_root = _binding_effective_identity(binding)
+    if not trusted:
+        raise LoginUnavailable(
+            "unknown", message="Background review parent login binding is unreadable.",
+        )
+    if str(getattr(proc, "login_id", "") or "").strip() != parent_id or str(
+        getattr(proc, "login_root_id", "") or ""
+    ).strip() != parent_root:
+        raise LoginUnavailable(
+            "unknown", login_id=str(getattr(proc, "login_id", "") or ""),
+            message="Background review refused: review client login does not match parent root.",
+        )
+    model_base = _login_base_model(
+        getattr(agent, "model", None) or getattr(proc, "login_model", None)
+    )
+    fresh_login = _resolve_login_for_turn(
+        model_base=model_base,
+        identity_binding=binding,
+        session_id=_hermes_session_id(agent),
+        locked_identity=True,
+        agent=agent,
+        warm_login=getattr(proc, "login_id", None),
+    )
+    _require_review_parent_identity(binding, fresh_login)
     params: dict[str, Any] = {
         "sessionId": parent_acp_id,
         "cwd": cwd,
@@ -3917,7 +5609,10 @@ def _supported_efforts_for(proc: Proc, family: str) -> tuple[str, ...] | None:
         return None
     if family_key in proc.family_efforts:
         return proc.family_efforts[family_key]
-    return supported_reasoning_efforts(family)
+    account_key = getattr(proc, "login_root_id", None)
+    if not isinstance(account_key, str) or not account_key:
+        return None
+    return supported_reasoning_efforts(family, account_key=account_key)
 
 
 def _model_already_current(proc: Proc, wire_model_id: str) -> bool:
@@ -4169,7 +5864,7 @@ def _select_model(
                 _raise_dead(proc, where="session/set_model")
             message = exc.rpc_message or str(exc)
             if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
-                raise AuthRequiredError() from exc
+                raise AuthRequiredError(login_id=getattr(proc, "login_id", "")) from exc
         except TimeoutError:
             if not _alive(proc):
                 _raise_dead(proc, where="session/set_model")
@@ -4284,7 +5979,7 @@ def _set_config_option(proc: Proc, config_id: str, value: str) -> bool:
             _raise_dead(proc, where="session/set_config_option")
         message = exc.rpc_message or str(exc)
         if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
-            raise AuthRequiredError() from exc
+            raise AuthRequiredError(login_id=getattr(proc, "login_id", "")) from exc
         logger.debug("set_config_option %s was refused", config_id, exc_info=True)
         return False
     except TimeoutError:
@@ -4352,11 +6047,20 @@ def _raise_if_startup_cancelled(proc: Proc) -> None:
 
 def _raise_rpc(proc: Proc, method: str, exc: AcpRpcError) -> None:
     message = exc.rpc_message or str(exc)
-    if is_auth_failure_text(message) or is_auth_failure_text(_stderr_text(proc)):
-        raise AuthRequiredError() from exc
+    stderr_text = _stderr_text(proc)
+    if is_auth_failure_text(message) or is_auth_failure_text(stderr_text):
+        raise AuthRequiredError(login_id=getattr(proc, "login_id", "")) from exc
     reason, _eligible = classify_error_text(message)
     if reason in _RATE_REASONS:
-        raise TransportSignal(reason) from exc
+        # Only the explicit RPC error body may name a native quota notice;
+        # incidental or historical stderr never overrides an RPC result.
+        native_kind, native_reset = _native_signal_kind(message)
+        raise TransportSignal(
+            reason,
+            native_kind=native_kind,
+            native_reset_seconds=native_reset,
+            login_id=getattr(proc, "login_id", ""),
+        ) from exc
     code = exc.code
     rpc_code = code if isinstance(code, int) else None
     if code in _RPC_REJECT or str(code) in {"-32601", "-32602"}:
@@ -4455,10 +6159,16 @@ def _raise_dead(proc: Proc, *, where: str = "prompt") -> None:
     proc.stderr_done.wait(timeout=1.0)
     text = _stderr_text(proc)
     if is_auth_failure_text(text):
-        raise AuthRequiredError()
+        raise AuthRequiredError(login_id=getattr(proc, "login_id", ""))
     reason, _eligible = classify_error_text(text)
     if reason in _RATE_REASONS:
-        raise TransportSignal(reason)
+        native_kind, native_reset = _native_signal_kind(text)
+        raise TransportSignal(
+            reason,
+            native_kind=native_kind,
+            native_reset_seconds=native_reset,
+            login_id=getattr(proc, "login_id", ""),
+        )
     raise _agy_exited(proc, where=where)
 
 
@@ -5637,6 +7347,7 @@ def _spawn(
     add_dirs_argv: list,
     *,
     cli_argv: list[str] | None = None,
+    login_args: Sequence[str] = (),
 ) -> subprocess.Popen:
     if agy_bin:
         agy = agy_bin
@@ -5646,7 +7357,14 @@ def _spawn(
             raise AgyNotFoundError()
         agy = found
     flags = list(cli_argv) if cli_argv is not None else list(resolve_cli_spawn_options().argv())
-    argv = [agy, "acp", *[str(part) for part in flags], *[str(part) for part in add_dirs_argv]]
+    account_args = [str(part) for part in login_args]
+    argv = [
+        agy,
+        "acp",
+        *account_args,
+        *[str(part) for part in flags],
+        *[str(part) for part in add_dirs_argv],
+    ]
     env = child_env()
     scope_enabled = resolve_scope_isolation()
     scope_unit: str | None = None
@@ -5807,19 +7525,52 @@ def persist_binding(agent: Any, proc: Proc) -> bool:
         "mcp_fingerprint": str(getattr(proc, "mcp_fingerprint", "") or ""),
         "agy_version": str(getattr(proc, "agy_version", "") or ""),
     }
+    login_pin = getattr(proc, "login_pin", None)
+    if isinstance(login_pin, dict):
+        binding.update({key: str(login_pin[key]) for key in _LOGIN_KEYS if key in login_pin})
+    login_override = getattr(proc, "login_override", None)
+    if isinstance(login_override, dict):
+        override = _valid_override(login_override)
+        if override is not None:
+            binding[_OVERRIDE_KEY] = override
+    if getattr(proc, "history_restricted", False) or _history_restricted(
+        _read_binding(agent)
+    ):
+        binding[_HISTORY_CROSSED_KEY] = True
     return _write_binding_value(agent, binding)
 
 
 def clear_binding(agent: Any) -> bool:
-    """Drop the stored binding; ``True`` when at least one store accepted it."""
+    """Drop the stored ACP thread binding; the effective login identity survives.
+
+    Ordinary pins and restrictions survive as before; temporary override
+    bindings keep their override identity and a history restriction so they can
+    never degrade into clean same-account legacy default bindings.
+    ``True`` when at least one store accepted the write.
+    """
     if _binding_skipped(agent):
         return False
-    return _write_binding_value(agent, None)
+    stored = _read_binding(agent)
+    value = _cleared_binding_value(stored)
+    landed = _write_binding_value(agent, value)
+    if _temporary_identity_present(stored) and not landed:
+        after = _read_binding(agent)
+        if not isinstance(after, dict) or not (
+            _history_restricted(after) or _temporary_identity_present(after)
+        ):
+            _write_binding_value(agent, value)
+    return landed
 
 
 def _write_binding_value(agent: Any, value: dict | None) -> bool:
     """Patch every writable store, verifying the value it reads back."""
     if _binding_skipped(agent):
+        return False
+    previous = _read_binding(agent)
+    if _history_restricted(previous) and not (
+        isinstance(value, dict) and _history_restricted(value)
+    ):
+        logger.debug("refusing to rewrite a restricted binding without its restriction")
         return False
     session_id = _hermes_session_id(agent)
     patch = {_BINDING_KEY: value}
@@ -5857,7 +7608,22 @@ def _binding_landed(store: Any, session_id: str, binding: dict | None) -> bool:
         return stored is None
     if stored is None:
         return False
-    return all(stored.get(key) == binding.get(key) for key in _BINDING_IDENTITY_KEYS)
+    if not all(stored.get(key) == binding.get(key) for key in _BINDING_IDENTITY_KEYS):
+        return False
+    if binding.get(_HISTORY_CROSSED_KEY) is True and stored.get(_HISTORY_CROSSED_KEY) is not True:
+        return False
+    if _history_restricted(binding) and not _history_restricted(stored):
+        return False
+    if _history_restricted(stored) and not _history_restricted(binding):
+        return False
+    if _OVERRIDE_KEY in binding:
+        if stored.get(_OVERRIDE_KEY) != binding.get(_OVERRIDE_KEY):
+            return False
+    elif stored.get(_OVERRIDE_KEY) is not None:
+        # The requested binding removed the temporary override; a stale stored
+        # override means the write did not land as requested.
+        return False
+    return True
 
 
 def _stored_binding(store: Any, session_id: str) -> dict | None:

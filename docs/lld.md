@@ -149,7 +149,7 @@ class AcpClient:
     def fail_unclaimed(self, outcome: str) -> None: ...
 ```
 
-`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.19"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
+`initialize` params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "hermes-agy", "version": "0.2.20"}}`. The process owner passes that plugin version. The ACP client default is only a fallback.
 
 Result keys: `protocolVersion` (int 1), `agentInfo` `{name, version}`, `agentCapabilities`, `authMethods`. Ids seen: `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`. No active-method field.
 
@@ -330,7 +330,7 @@ The worker's result is written only when `claim_permission(req_id)` returns true
 
 Map key is `(os.path.realpath(str(get_hermes_home())), session_id)`. A blank session id uses `(home, f"ephemeral:{id(agent)}")` so concurrent oneshots never share `(home, "")`. `close_session` drops that ephemeral key from `_LOCKS` when it is the last holder and the process entry is gone. Do not import `hermes_home_key`.
 
-Binding `{session_id, cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. Read and write are skipped when the Hermes session id is blank or `_persist_disabled` is true, so a fork or a session-less turn cannot read or overwrite another session's `hermes_agy_acp` row. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
+Binding `{session_id, cwd, dirs_fingerprint, prompt_fingerprint, mcp_fingerprint, agy_version}` via `get_model_config_value` / `patch_model_config` or `db.get_session_model_config_value` / `db.patch_session_model_config`. No private `_` database method. Writes are skipped when the Hermes session id is blank or `_persist_disabled` is true. A detached `_persist_disabled` fork never writes or resumes a parent session and never uses the parent's native thread: with a trusted host `_inherited_model_config` snapshot it resolves identity from that snapshot (no shared-store read; an explicit empty legacy snapshot retains only in-process live identity/history protections); when the carrier is absent it performs a read-only identity-only lookup of the same logical/physical parent binding in the shared profile store (cold and live-parent paths), and an unreadable or corrupt parent record refuses rather than opening a default login. The ACP `sessionId` is a bearer handle for agy's store under the shared OS `HOME`. It is not written to info logs. Resume sends only an id read from this profile's binding.
 
 `persist_binding(agent, proc)` writes all six keys and returns true only when a read-back matches the five identity keys. A v0.1.2 row without fingerprints matches when both are `""`. `clear_binding(agent)` writes `None` through the same writers. Neither is called from `ensure`: the runtime writes the binding after `_persist_turn` succeeds, so a turn that fails to commit is never resumed. Any retire path (`cwd`, dirs, prompt, MCP mismatch, stale, dead) clears the binding before the replacement child opens a session.
 
@@ -439,11 +439,11 @@ Refusal and `auth_required` strings do not contain `429`, `rate`, `quota`, `bill
 ```yaml
 name: hermes-agy
 manifest_version: 2
-version: "0.2.19"
+version: "0.2.20"
 kind: standalone
 description: >-
   Delegated Antigravity ACP provider. Antigravity stays the agent. Hermes hosts
-  Hermes tools and approvals. Fork-only for v0.2.19 (upstream catalog PR held):
+  Hermes tools and approvals. Fork-only for v0.2.20 (upstream catalog PR held):
   requires alexderz/hermes-agent (>=0.23.4); stock upstream
   NousResearch/hermes-agent (including v0.23.6) lacks agent.delegated_runtime
   and agent.delegated_mcp_scope until upstream PRs #163847 and #163848 land.
@@ -461,9 +461,9 @@ provides_hooks:
   - on_session_prompt_settled
 ```
 
-**Fork-only compatibility (`v0.2.19`).** `hermes-agy` `v0.2.19` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned. Native background review and full-tip session branching also require the companion Hermes fork update.
+**Fork-only compatibility (`v0.2.20`).** `hermes-agy` `v0.2.20` targets [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) (`requires_hermes: ">=0.23.4"`). Stock upstream `NousResearch/hermes-agent` (including `v0.23.6`) does not yet ship `agent.delegated_runtime` or `agent.delegated_mcp_scope`, which this plugin imports unconditionally. Both standalone `plugin.yaml` and `catalog-entry.yaml` carry this fork-only compatibility notice in their user-visible descriptions. Upstream Plugin Catalog submission remains blocked until the upstream PRs (`#163847` and `#163848`) adding `agent.delegated_runtime` and `agent.delegated_mcp_scope` land in an upstream release, at which point `requires_hermes` will be updated to that supporting release and the catalog entry repinned. Native background review and full-tip session branching also require the companion Hermes fork update; named login assignment and explicit reservations require that companion fork update too.
 
-`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.19`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.19"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
+`catalog-entry.yaml` matches `scripts/validate_plugin_catalog.py`: `name`, `repo` `https://github.com/alexderz/hermes-agy`, `sha` (40 hex, pinned at publish), `description` with both the fork-only compatibility notice (`alexderz/hermes-agent`, upstream catalog PR held, stock upstream `NousResearch/hermes-agent` including `v0.23.6` lacking `agent.delegated_runtime` and `agent.delegated_mcp_scope` until upstream PRs `#163847` and `#163848` land) and a `Disclosure —` paragraph (official `agy` CLI, personal OAuth third-party terms, zero token and keychain access, local stdio `hermes-tools` bridge), `maintainer: alexderz`, `tier: community`, `category: models`, `requires_hermes: ">=0.23.4"` (fork-only floor for `v0.2.20`), `docs_url: https://github.com/alexderz/hermes-agy#readme`, `version: "0.2.20"`, `readme: true`, `platforms: [linux, macos]`, `capabilities: {provides_tools: [], provides_hooks: [], provides_middleware: [], requires_env: []}`.
 
 `ProviderProfile.auth_type` is `oauth_external` and `base_url` is `agy://local`. Neither field is a catalog-entry key. `supports_streaming` is true, `supports_health_check` is false, and `supports_model_listing` is true. `account_card`, `account_status`, and `picker_catalog` are profile hooks, not manifest keys.
 

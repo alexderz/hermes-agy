@@ -376,7 +376,10 @@ def _ok_prompt(*chunks: str) -> dict:
     return {"prompts": [{"updates_before": [text], "stopReason": "end_turn"} for text in chunks]}
 
 
-def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("fork_carrier", ["host_snapshot", "no_carrier"])
+def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(
+    monkeypatch, tmp_path: Path, fork_carrier: str
+) -> None:
     def _two(world, surface: str) -> None:
         set_surface_fn(lambda: surface)
         world.write(_ok_prompt("ok", "again"))
@@ -416,10 +419,23 @@ def test_j3_ephemeral_callers_reap_and_persistent_callers_reuse(monkeypatch, tmp
 
     fork = boot(monkeypatch, tmp_path, name="fork", session_id="sess-fork")
     fork.agent._persist_disabled = True
+    if fork_carrier == "host_snapshot":
+        fork.agent._inherited_model_config = {}
     fork.write(_ok_prompt("fork-ok"))
     assert runtime.run_turn(fork.agent, user_message="hi", messages=[])["error"] is None
     assert has_live(fork.agent) is False
-    assert fork.agent.session_db.calls == []
+    assert fork.spawns() == 1
+    names = _methods(fork.report())
+    assert "session/resume" not in names
+    assert "session/load" not in names
+    assert "session/new" in names
+    if fork_carrier == "host_snapshot":
+        assert fork.agent.session_db.calls == []
+    else:
+        assert fork.agent.session_db.calls == [
+            ("get", fork.agent.session_id, "hermes_agy_acp")
+        ]
+        assert all(call[0] != "patch" for call in fork.agent.session_db.calls)
     assert fork.agent.session_db.values == {}
 
     slot: dict[str, str | None] = {"bin": None}

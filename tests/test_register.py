@@ -161,7 +161,7 @@ def test_package_register_gates_capability_and_unloads(monkeypatch) -> None:
         assert profile.account_card is not module.AGY_ACCOUNT_CARD
         assert profile.account_status is module.agy_account_status
         assert profile.picker_catalog is module.fetch_picker_models
-        assert profile.setup_reasoning_efforts is module.supported_reasoning_efforts
+        assert profile.setup_reasoning_efforts is module._unbound_reasoning_efforts
         assert profile.aliases == ()
         assert profile.env_vars == ()
         assert profile.process_command == "agy"

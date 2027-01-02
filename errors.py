@@ -16,6 +16,8 @@ text explicitly names rate-limit, billing, or quota exhaustion.
 
 from __future__ import annotations
 
+import re
+
 __all__ = [
     "AgyAcpError",
     "AgyExitedError",
@@ -24,9 +26,13 @@ __all__ = [
     "AcpRejectedError",
     "AuthRequiredError",
     "CallerKindRefusedError",
+    "LoginUnavailable",
     "classify_error_text",
+    "classify_native_failure_text",
+    "classify_native_warning",
     "is_auth_failure_text",
     "is_cold_mcp_preload_warning",
+    "native_warning_reset_seconds",
 ]
 
 _FALLBACK_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit"})
@@ -129,6 +135,16 @@ class AgyNotFoundError(AgyAcpError):
         super().__init__(message)
 
 
+_SAFE_LOGIN_ID = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+
+
+def _safe_login_id(value: object) -> str:
+    """A configured login ID (or ``default``) only; never a path or free text."""
+    if isinstance(value, str) and (value == "default" or _SAFE_LOGIN_ID.fullmatch(value)):
+        return value
+    return ""
+
+
 class AuthRequiredError(AgyAcpError):
     """agy has no usable sign-in for this process."""
 
@@ -137,8 +153,11 @@ class AuthRequiredError(AgyAcpError):
     def __init__(
         self,
         message: str = "Antigravity sign-in is required before this profile can start an agy session.",
+        *,
+        login_id: str = "",
     ) -> None:
         self.code = "auth_required"
+        self.login_id = _safe_login_id(login_id)
         super().__init__(message)
 
 
@@ -184,6 +203,255 @@ class AgyPromptTimeoutError(AgyAcpError):
         if message is None:
             message = "The agy prompt timed out and the process was still alive."
         super().__init__(message)
+
+
+_LOGIN_REASONS = frozenset({"signed_out", "weekly", "5h", "quota", "missing", "unknown"})
+_LOGIN_REFRESH_INSTRUCTIONS = (
+    "No fresh Antigravity login usage data is available. Refresh the usage meter "
+    "(run 'hermes model-routing collect' or use the usage meter's Refresh action) "
+    "and retry."
+)
+
+
+class LoginBoundaryPersistenceError(AgyAcpError):
+    """The cold login boundary restriction could not be persisted."""
+
+    code = "login_boundary_unpersisted"
+
+    def __init__(self, login_id: str = "") -> None:
+        self.login_id = _safe_login_id(login_id)
+        super().__init__(
+            "The cold login boundary for this session could not be saved, so the prior "
+            "transcript was not carried into a new Antigravity session. Check session "
+            "storage and retry, or start a new session."
+        )
+
+
+class LoginUnavailable(AgyAcpError):
+    """The selected or pinned Antigravity login cannot take this model now.
+
+    Raised by ``login_accounts.select_login``; ``reason`` is one of
+    ``signed_out``, ``weekly``, ``5h``, ``quota``, ``missing`` or ``unknown``.
+    Messages never carry a directory, hash, e-mail address or credential.
+    """
+
+    code = "login_unavailable"
+
+    def __init__(
+        self,
+        reason: str,
+        login_id: str = "",
+        reset_at: str | None = None,
+        *,
+        message: str | None = None,
+    ) -> None:
+        normalized = reason if reason in _LOGIN_REASONS else "unknown"
+        self.reason = normalized
+        self.login_id = login_id or ""
+        self.reset_at = reset_at
+        self.code = f"login_unavailable:{normalized}"
+        super().__init__(
+            message
+            if message is not None
+            else _login_unavailable_message(normalized, self.login_id, reset_at)
+        )
+
+
+def _login_unavailable_message(reason: str, login_id: str, reset_at: str | None) -> str:
+    who = f"Antigravity login '{login_id}'" if login_id else "Antigravity login"
+    if reason == "signed_out":
+        return f"{who} is signed out. Sign in again with the official agy CLI, then retry."
+    if reason in ("weekly", "5h"):
+        window = "weekly" if reason == "weekly" else "5-hour"
+        suffix = f" Resets at {reset_at}." if reset_at else ""
+        return f"{who} {window} quota is exhausted.{suffix} Wait for the reset or switch models."
+    if reason == "quota":
+        return f"{who} is not currently eligible (quota or policy)."
+    if reason == "missing":
+        return (
+            f"Bound {who} is no longer configured or its directory changed; "
+            "refusing to fall back to the default login."
+        )
+    return _LOGIN_REFRESH_INSTRUCTIONS
+
+
+_WARNING_SIGN = "\u26a0"
+
+# Native Antigravity subscription-quota wall phrasing. A one-line warning that
+# carries one of these is an exhausted login window, never a model reply.
+_QUOTA_WALL_PHRASES = (
+    "individual quota reached",
+    "quota reached",
+    "quota exceeded",
+    "quota exhausted",
+    "quota limit reached",
+    "quota limit exceeded",
+    "usage limit reached",
+    "usage limit exceeded",
+    "usage quota exceeded",
+)
+_THROTTLE_PHRASES = (
+    "rate limit",
+    "rate-limit",
+    "ratelimit",
+    "limit reached",
+    "limit exceeded",
+    "too many requests",
+)
+# A generic throttle warning only counts as a wall when its reset is longer
+# than any in-turn retry chain could outlast.
+_NATIVE_WALL_MIN_RESET_SECONDS = 3600.0
+_RESET_IN_RE = re.compile(r"\bresets?\s+in\s+(.{1,120})", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(
+    r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)(?![a-z])",
+    re.IGNORECASE,
+)
+_DURATION_UNITS = {
+    "d": 86400.0, "day": 86400.0, "days": 86400.0,
+    "h": 3600.0, "hr": 3600.0, "hrs": 3600.0, "hour": 3600.0, "hours": 3600.0,
+    "m": 60.0, "min": 60.0, "mins": 60.0, "minute": 60.0, "minutes": 60.0,
+    "s": 1.0, "sec": 1.0, "secs": 1.0, "second": 1.0, "seconds": 1.0,
+}
+
+
+def native_warning_reset_seconds(text: object) -> float | None:
+    """Seconds reported after ``Resets in ...``, or ``None`` when absent or unparseable."""
+    if not isinstance(text, str) or not text:
+        return None
+    match = _RESET_IN_RE.search(text)
+    if match is None:
+        return None
+    total = 0.0
+    found = False
+    for number, unit in _DURATION_PART_RE.findall(match.group(1)):
+        multiplier = _DURATION_UNITS.get(unit.lower())
+        if multiplier is None:
+            continue
+        total += int(number) * multiplier
+        found = True
+    return total if found else None
+
+
+def _is_warning_line(text: object) -> bool:
+    """True when the whole message is one line starting with the warning sign."""
+    if not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped or "\n" in stripped or "\r" in stripped:
+        return False
+    return stripped.startswith(_WARNING_SIGN)
+
+
+_WARNING_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_RESET_SENTENCE_RE = re.compile(r"^resets?\s+in\s+\S.{0,80}$")
+# Genuine native notice leads: an explicit quota/usage-limit subject + verb at
+# the very start of the message, never a quoted phrase or advice sentence.
+_QUOTA_NOTICE_RE = re.compile(
+    r"^(?:(?:individual\s+)?quota(?:\s+limit)?|usage\s+(?:limit|quota)|subscription\s+quota)"
+    r"\s+(?:reached|exceeded|exhausted)$"
+)
+_THROTTLE_NOTICE_RE = re.compile(
+    r"^(?:rate[-\s]?limit(?:ed)?\s+(?:reached|exceeded)|too\s+many\s+requests"
+    r"|limit\s+(?:reached|exceeded))$"
+)
+_QUOTA_FOLLOWUP_PHRASES = frozenset(
+    {
+        "please upgrade your subscription to increase your limits",
+        "upgrade your subscription to increase your limits",
+    }
+)
+_AUTH_NOTICE_RE = re.compile(
+    r"^(?:you\s+are\s+not\s+logged\s+in|not\s+logged\s+in|unauthenticated"
+    r"|not\s+authenticated|authentication\s+(?:required|failed)"
+    r"|(?:please\s+)?(?:log\s+in|sign[-\s]in)(?:\s+(?:again|required|to\s+continue))?"
+    r"|(?:login|sign[-\s]in)\s+required|re-?authentication\s+required)$"
+)
+_AUTH_FOLLOWUP_RE = re.compile(r"^(?:run|please|sign|use|try|then)\b.{0,120}$")
+
+
+def _warning_body(text: object) -> str | None:
+    if not _is_warning_line(text):
+        return None
+    body = str(text).strip()[1:]
+    if body.startswith("\ufe0f"):
+        body = body[1:]
+    return body.strip() or None
+
+
+def _warning_sentences(body: str) -> list[str]:
+    return [part.strip() for part in _WARNING_SENTENCE_SPLIT_RE.split(body.strip()) if part.strip()]
+
+
+def _sentence_core(sentence: str) -> str:
+    return " ".join(sentence.rstrip(".!?").split()).casefold()
+
+
+def _quota_wall_phrase(lowered: str) -> bool:
+    if any(phrase in lowered for phrase in _QUOTA_WALL_PHRASES):
+        return True
+    if any(phrase in lowered for phrase in _THROTTLE_PHRASES):
+        seconds = native_warning_reset_seconds(lowered)
+        return seconds is not None and seconds >= _NATIVE_WALL_MIN_RESET_SECONDS
+    return False
+
+
+def classify_native_warning(text: object) -> str | None:
+    """``\"quota\"``, ``\"auth\"`` or ``None`` for a warning-only assistant turn.
+
+    Only a message that is itself one line beginning with the warning sign and
+    that reads as a genuine native notice (explicit quota/limit subject at the
+    start, optional native boilerplate or reset sentence only) counts. A reply
+    that quotes the warning inside prose, a blockquote, a code span, a
+    multi-line answer or starts with other warning advice is never misread as
+    exhaustion.
+    """
+    body = _warning_body(text)
+    if body is None:
+        return None
+    sentences = _warning_sentences(body)
+    if not sentences:
+        return None
+    first = _sentence_core(sentences[0])
+    rest = sentences[1:]
+    if _QUOTA_NOTICE_RE.match(first):
+        for sentence in rest:
+            core = _sentence_core(sentence)
+            if _RESET_SENTENCE_RE.match(core) or core in _QUOTA_FOLLOWUP_PHRASES:
+                continue
+            return None
+        return "quota"
+    if _THROTTLE_NOTICE_RE.match(first):
+        for sentence in rest:
+            if not _RESET_SENTENCE_RE.match(_sentence_core(sentence)):
+                return None
+        seconds = native_warning_reset_seconds(body)
+        if seconds is not None and seconds >= _NATIVE_WALL_MIN_RESET_SECONDS:
+            return "quota"
+        return None
+    if _AUTH_NOTICE_RE.match(first):
+        for sentence in rest:
+            if _AUTH_FOLLOWUP_RE.match(_sentence_core(sentence)):
+                continue
+            return None
+        return "auth"
+    return None
+
+
+def classify_native_failure_text(text: object) -> str | None:
+    """``\"quota\"``, ``\"auth\"`` or ``None`` for native RPC/stderr error text.
+
+    Looser than :func:`classify_native_warning`: an error body need not start
+    with the warning sign. Generic throttles without a long reset and plain
+    billing/congestion text stay ``None``.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    lowered = text.lower()
+    if _quota_wall_phrase(lowered):
+        return "quota"
+    if is_auth_failure_text(lowered):
+        return "auth"
+    return None
 
 
 def is_auth_failure_text(text: str) -> bool:

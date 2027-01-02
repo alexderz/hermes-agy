@@ -322,7 +322,7 @@ def test_steer_returns_false_and_interrupt_cancels(monkeypatch) -> None:
     release = threading.Event()
     cancelled: list[object] = []
 
-    def ensure(agent, model=None):
+    def ensure(agent, model=None, **_kwargs):
         started.set()
         assert release.wait(timeout=2)
         raise AgyNotFoundError()
@@ -513,7 +513,7 @@ def test_requeued_steers_stay_bounded(monkeypatch) -> None:
     started = threading.Event()
     release = threading.Event()
 
-    def ensure(agent, model=None):
+    def ensure(agent, model=None, **_kwargs):
         del agent, model
         started.set()
         assert release.wait(timeout=2)

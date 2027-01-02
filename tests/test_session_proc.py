@@ -524,12 +524,16 @@ def test_two_workers_and_cancel_write_one_result(monkeypatch) -> None:
         for thread in threads:
             thread.join(timeout=2)
             assert not thread.is_alive()
+        client.close_stdin()
+        peer._reader.join(timeout=2)
+        assert not peer._reader.is_alive()
         results = []
         for line in peer.snapshot():
             message = json.loads(line)
             if message.get("id") == 42:
                 results.append(message)
         assert len(results) == 1
+        assert results[0]["id"] == 42
         assert results[0]["result"] == {"outcome": {"outcome": "cancelled"}}
     finally:
         client.close()
@@ -1041,7 +1045,10 @@ def test_blank_session_ids_do_not_collide_or_bind(monkeypatch, tmp_path: Path) -
     assert key_kept in session_proc._LOCKS
 
 
-def test_persist_disabled_skips_binding_read_and_write(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("carrier", ["host_snapshot", "no_carrier"])
+def test_persist_disabled_skips_binding_read_and_write(
+    monkeypatch, tmp_path: Path, carrier: str
+) -> None:
     world = boot(monkeypatch, tmp_path, session_id="sess-fork")
     cwd = os.path.realpath(str(world.work))
     binding = {
@@ -1053,6 +1060,8 @@ def test_persist_disabled_skips_binding_read_and_write(monkeypatch, tmp_path: Pa
     world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] = dict(binding)
     world.agent.session_db.calls.clear()
     world.agent._persist_disabled = True
+    if carrier == "host_snapshot":
+        world.agent._inherited_model_config = {}
     world.write({"initialize": {"agentInfo": {"version": "1.5.21"}}, "session_id": "acp-new"})
     created = ensure(world.agent)
     assert created.is_new_session is True
@@ -1060,8 +1069,17 @@ def test_persist_disabled_skips_binding_read_and_write(monkeypatch, tmp_path: Pa
     assert "session/resume" not in names
     assert "session/load" not in names
     assert "session/new" in names
-    assert world.agent.session_db.calls == []
+    assert "acp-kept" not in json.dumps(world.report())
+    if carrier == "host_snapshot":
+        assert world.agent.session_db.calls == []
+    else:
+        assert world.agent.session_db.calls == [
+            ("get", world.agent.session_id, "hermes_agy_acp")
+        ]
+        assert all(call[0] != "patch" for call in world.agent.session_db.calls)
     assert world.agent.session_db.values[(world.agent.session_id, "hermes_agy_acp")] == binding
+    close_session(world.agent)
+    assert has_live(world.agent) is False
 
 
 class _Live:
@@ -1643,7 +1661,7 @@ def test_raw_mcp_forwarding_defaults_off_and_opts_in(monkeypatch, tmp_path: Path
     assert second.proc.mcp_fingerprint == "fp-docs"
     created_on = _params(world.report(), "session/new")
     assert [item["name"] for item in created_on["mcpServers"]][1:] == ["docs"]
-    assert session_proc._CLIENT_VERSION == "0.2.19"
+    assert session_proc._CLIENT_VERSION == "0.2.20"
 
 
 def test_tool_guidance_included_for_live_bridge_and_reused_without_retiring(

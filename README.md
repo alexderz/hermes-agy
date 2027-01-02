@@ -8,6 +8,13 @@ The plugin is standalone. `plugin.yaml` sits next to `__init__.py` at the reposi
 
 ## What 0.2.x adds
 
+- **Explicit named logins and timed reservations (0.2.20).** Optional operator-configured
+  `plugins.entries.hermes-agy.accounts` run sessions on separately signed-in named Antigravity
+  logins, assigned by declared priority/eligibility and persisted per session; `/agy-reserve`
+  provides explicit timed reservations to authorized owners. Sign-in stays in the unmodified
+  `agy` CLI; there is no automatic account switching, fallback, quota pooling, or credential
+  transfer between logins, and a removed login or changed directory fails closed. Named login
+  assignment and reservations require the companion Hermes fork update.
 - **Native background review and full-tip session branching (0.2.19).** A validated Hermes native background-review fork opens an isolated Antigravity `session/fork` with the granted review tools and expected model/effort, and `fork_session` branches a persisted or live ACP session at its full tip (a truncated `through_message_id` branch returns `None`). Native review and full-tip branching require the companion Hermes fork update.
 - **Delegated browser and computer-use MCP auto-allow (0.2.18).** ACP permissions auto-allow only the closed 3-tool `DELEGATED_WEB_CUA_MCP_TOOLS` set (`browser_exec`, `browser_vault`, `computer_use`) via one-shot `allow_once` when the process has a non-degraded `hermes-tools` UDS bridge attachment, the dispatch shape is exact (`call_mcp_tool` with `ServerName == "hermes-tools"` and allowed top-level keys only, or the legacy `mcp_hermes-tools_<tool>` name), no shell payload is present, and `Arguments` (when supplied) is a dict with a known `browser_vault` action or non-empty `computer_use` action. `browser_cdp` and `browser_dialog` stay behind the normal ACP approval gate. `HERMES_TOOL_GUIDANCE` adds a concise web/browser/desktop line covering `web_extract`, `browser_exec`/`browser_vault`, `computer_use`, and handing CAPTCHAs/Turnstile/MFA to the human on Live Screen.
 - **Remote-node MCP handoff and forwarded server name collision defense (0.2.17).** User-forwarded MCP servers whose stripped lowercase name equals the reserved `hermes-tools` bridge name are dropped in `session_config` and again in `mcp_attach` (entries, fingerprint, and forwarded secrets excluded). ACP permissions auto-allow only the closed 7-tool `REMOTE_NODE_MCP_TOOLS` set (`remote_machines`, `remote_exec`, `remote_read_file`, `remote_write_file`, `remote_patch`, `remote_search_files`, `remote_process`) via `allow_once` when the process has a non-degraded `hermes-tools` UDS bridge attachment, the dispatch shape is exact (`call_mcp_tool` with `ServerName == "hermes-tools"` and allowed top-level keys only, or the legacy `mcp_hermes-tools_<tool>` name), and no shell payload is present; anything else falls through to the normal approval gate (fail closed). `HERMES_TOOL_GUIDANCE` now points the model at the `remote_*` tools.
@@ -42,7 +49,7 @@ The plugin is standalone. `plugin.yaml` sits next to `__init__.py` at the reposi
 ## Prerequisites
 
 - **OS:** POSIX — Linux or macOS. The `delegated_mcp_uds` bridge uses POSIX `AF_UNIX` domain sockets and `session_proc.py` uses POSIX process-group reaping; Windows is not supported.
-- **Hermes Agent (fork-only for v0.2.19):** [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) `>=0.23.4` (`requires_hermes: ">=0.23.4"`). `v0.2.19` is a **fork-only** release: stock upstream [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) (including `v0.23.6`) does not yet ship `agent/delegated_runtime.py` or `agent/delegated_mcp_scope.py`, which this plugin imports unconditionally. Upstream Plugin Catalog submission remains blocked until both core PRs (`#163847` for `delegated_runtime` and `#163848` for `delegated_mcp_uds`) land in an upstream release and `requires_hermes` is bumped to that exact upstream release.
+- **Hermes Agent (fork-only for v0.2.20):** [`alexderz/hermes-agent`](https://github.com/alexderz/hermes-agent) `>=0.23.4` (`requires_hermes: ">=0.23.4"`). `v0.2.20` is a **fork-only** release: stock upstream [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent) (including `v0.23.6`) does not yet ship `agent/delegated_runtime.py` or `agent/delegated_mcp_scope.py`, which this plugin imports unconditionally. Upstream Plugin Catalog submission remains blocked until both core PRs (`#163847` for `delegated_runtime` and `#163848` for `delegated_mcp_uds`) land in an upstream release and `requires_hermes` is bumped to that exact upstream release.
 - **Python:** `>=3.11`.
 - **Antigravity CLI:** The official `agy` CLI on `PATH`, already signed in under your real `HOME` (`agy acp --login`).
 
@@ -154,6 +161,44 @@ The terms still prohibit token extraction or copying, modifying or bypassing the
 The plugin never reads, copies, or symlinks Antigravity OAuth tokens or macOS Keychains.
 
 `agy acp` and `agy models` receive an allow-listed child environment: unlisted host variables (such as third-party API keys and tokens) are not forwarded by default, while baseline OS, terminal, keyring/SSH-agent (`DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`), proxy, CA bundle, XDG, and display variables plus `LC_*`, `AGY_*`, and `HERMES_AGY_*` prefixes are permitted so `agy` can authenticate and operate normally. Operators who need specific extra environment variables inside `agy` can opt them in via `plugins.entries.hermes-agy.config.env_passthrough` (or `plugins.hermes-agy.env_passthrough`) as a list of variable names, or via the comma-separated `HERMES_AGY_ENV_ALLOWLIST` environment variable. `HERMES_HOME`, `HERMES_AGY_ENV_ALLOWLIST`, and all `HERMES_DELEGATED_MCP_*` variables are unconditionally denied even if listed in opt-in passthrough, and an empty resulting environment fails closed with `ChildEnvEmptyError` (subclass of `RuntimeError`; `fetch_picker_models` catches it to degrade cleanly to `None` while spawning still fails closed). `HOME` remains the operator's real home directory. The parent environment is left unchanged. Bridge socket and bootstrap values are placed only on the `hermes-tools` child when the local listener is held. They are not written to the shell environment, the session binding, or info logs.
+
+## Multiple logins (named data directories)
+
+By default the plugin uses one login: the unflagged real-`HOME` login created by `agy acp --login`. To use more than one separately signed-in Antigravity account, list them under `plugins.entries.hermes-agy.accounts`. Each entry is an operator-owned login the plugin may use for this workload; the mapping is ordered and `default` is never added implicitly. With no `accounts` (or an empty mapping) behavior is unchanged and no extra binding fields are written.
+
+```yaml
+plugins:
+  entries:
+    hermes-agy:
+      accounts:
+        ultra_a:                      # three equal-priority primaries (Ultra peers)
+          label: Ultra A
+          priority: 0
+          gemini_dir: /opt/agy-logins/ultra-a
+        ultra_b:
+          label: Ultra B
+          priority: 0
+          gemini_dir: /opt/agy-logins/ultra-b
+        ultra_c:
+          label: Ultra C
+          priority: 0
+          gemini_dir: /opt/agy-logins/ultra-c
+        pro_backup:                   # lower-priority backup
+          label: Pro backup
+          priority: 1
+          gemini_dir: /opt/agy-logins/pro-backup
+        default:                      # optional: the original unflagged login; never takes a directory
+          label: Original login
+          priority: 2
+```
+
+- **IDs and fields.** Login IDs match `[a-z][a-z0-9_-]{0,47}`. `label` is a short public alias (defaults to the ID; no email). `priority` is a nonnegative integer, default `0`, lower runs first. Named logins require a unique, normalized absolute `gemini_dir` that must not resolve to the unflagged `~/.gemini` root or another account's directory. `default` is the legacy real-`HOME` login (root identity literal `default`); if listed it must not supply `gemini_dir`. Malformed configuration fails closed instead of falling back to the unflagged login. No plan names, account counts, quota ratios or implicit catch-alls are assumed.
+- **Sign-in and flags.** Sign in each account with the unmodified CLI, for example `agy --gemini_dir=/opt/agy-logins/ultra-a login --no-browser`. The plugin never signs in, reads tokens or copies credentials between directories. ACP children receive `--gemini-dir <abs>` after `agy acp`; model discovery and other top-level commands receive `--gemini_dir=<abs>`. The legacy `default` login adds no flags. An unsupported or invalid flag never redirects to the default login. Each named directory is its own Gemini tree, so per-account customizations, skills and rules are separate too.
+- **New assignment and model switches.** A new session (or an actual base-model change) picks among fresh, eligible logins that list the requested base model and have data for that model's own quota pool (`gemini*` -> `agy-gemini`, `claude*`/`gpt*` -> `agy-3p`). Pools are never summed and one group is never assumed to cover the other. Choices rank by priority ascending first (an eligible priority-0 Ultra still outranks a healthy priority-1 backup, even while hot), then healthy (`ok`) before `hot`, then higher weekly pace, then higher bottleneck remaining (the smaller of the weekly and 5-hour readings), then a stable per-session tie spread among equals (rendezvous by session id, declaration order when no session id is supplied). A login known to be signed out, stale, missing its model list, or exhausted in a running 5-hour or weekly window is never chosen. There is no account rotation, automatic failover or aggregate quota across logins.
+- **Meter projection.** Selection reads only the usage meter's v1 projection in `<HERMES_HOME>/plugin-data/model-routing/state.json` (`agy_accounts`: `schema`, `stale_after_s`, per-login `label`/`priority`/`root_id`/`status`/`observed_at`/`models`/`pools`), never the meter's Python modules, provider endpoints or credentials. Refresh it with `hermes model-routing collect` or the meter's Refresh action. Freshness is judged per login with `stale_after_s`; readings more than 300 seconds in the future are rejected, and an expired weekly or 5-hour reset clears that window's old reading. When multi-login is configured but no trustworthy data exists, selection fails with actionable refresh instructions instead of falling back to the default login. The meter UI shows the active login label for a session and the pool/windows it draws from; it never exposes directories, root hashes or auth data.
+- **Picker catalog.** With `accounts` configured, the provider picker catalog is the ordered union of each configured login's fresh monitor inventory, falling back to model discovery on that login's own directory; it never shows default-only models, never requires the default login to be signed in, and keeps effort vocabularies isolated per account root. Pinned sessions keep working at any positive remaining balance; only sign-out or an actual zero balance in a running window stops them.
+- **Pinned sessions.** A session's first assignment is persisted in `model_config.hermes_agy_acp` with additive keys `login_id`, `login_root_id`, `login_model` (base model); older bindings without those fields remain the legacy `default` login forever. Pinned turns resolve that exact stored identity and never rank. A removed login ID or a changed directory (root identity mismatch) fails closed rather than falling back to the default. Pinned turns are not blocked by stale or missing meter readings (or by a global manual-only policy, or by a benched non-zero balance), but a fresh reading showing sign-out or an actual zero remaining balance in a running weekly or 5-hour window does fail and asks the operator whether to wait for the reset or switch models — account changes are never automatic.
+- **Cache caveats.** Treat any login or model change as a cold cache: the plugin makes no claim that provider prompt/context cache is shared between accounts or survives a switch. Keyring isolation was verified only on hosts without a usable keyring (file-backed storage); confirm identity separation on a desktop with an active keyring before relying on it there.
 
 ## Images, files, and streaming
 

@@ -33,6 +33,16 @@ except ImportError:
     )
 
 try:
+    from . import login_accounts as _login_accounts
+except ImportError:
+    import login_accounts as _login_accounts
+
+try:
+    from . import reservation_command
+except ImportError:
+    import reservation_command
+
+try:
     from .runtime import (
         activate_fallback,
         close_session as runtime_close_session,
@@ -52,9 +62,25 @@ except ImportError:
     )
 
 try:
-    from .session_proc import clear_viewer_prompts, close_all, note_viewer_prompt_opened, note_viewer_prompt_settled
+    from .session_proc import (
+        clear_viewer_prompts,
+        close_all,
+        make_host_turn_identity_resolver,
+        note_viewer_prompt_opened,
+        note_viewer_prompt_settled,
+        route_assignment,
+        set_verified_host_identity_resolver,
+    )
 except ImportError:
-    from session_proc import clear_viewer_prompts, close_all, note_viewer_prompt_opened, note_viewer_prompt_settled
+    from session_proc import (
+        clear_viewer_prompts,
+        close_all,
+        make_host_turn_identity_resolver,
+        note_viewer_prompt_opened,
+        note_viewer_prompt_settled,
+        route_assignment,
+        set_verified_host_identity_resolver,
+    )
 
 __all__ = ["AGY_ACCOUNT_CARD", "classify_api_error", "compact_session", "register"]
 
@@ -65,6 +91,59 @@ AGY_ACCOUNT_CARD = {
 }
 
 _PROFILE: ProviderProfile | None = None
+_AGY_BINDING_KEY = "hermes_agy_acp"
+_TURN_IDENTITY_INSTALLED = False
+
+
+def _install_turn_identity_adapter(ctx: Any) -> bool:
+    """Bind the host SDK turn-identity check to the runtime's one identity seam."""
+    global _TURN_IDENTITY_INSTALLED
+    try:
+        sessions = getattr(ctx, "sessions", None)
+        turn_identity = getattr(sessions, "turn_identity", None)
+    except Exception:
+        return False
+    if not callable(turn_identity):
+        return False
+    try:
+        profile_name = getattr(ctx, "profile_name", None)
+    except Exception:
+        profile_name = None
+    if isinstance(profile_name, str) and profile_name.strip():
+        resolver = make_host_turn_identity_resolver(
+            turn_identity, expected_profile_id=profile_name
+        )
+    else:
+        def resolver(_agent: Any) -> Any:
+            return None
+
+    set_verified_host_identity_resolver(resolver)
+    _TURN_IDENTITY_INSTALLED = True
+    return True
+
+
+def _clear_turn_identity_adapter() -> None:
+    global _TURN_IDENTITY_INSTALLED
+    if _TURN_IDENTITY_INSTALLED:
+        set_verified_host_identity_resolver(None)
+        _TURN_IDENTITY_INSTALLED = False
+
+
+def _unbound_reasoning_efforts(model: str | None) -> tuple[str, ...] | None:
+    """Effort vocabulary for unbound host calls that carry no login context.
+
+    Only the unambiguous legacy/default root answers; when named logins exist
+    (or the accounts configuration is invalid) the answer is unknown instead
+    of guessing the default or a union of accounts.
+    """
+    try:
+        if _login_accounts.accounts_configured():
+            logins = _login_accounts.configured_logins()
+            if any(login.gemini_dir is not None for login in logins):
+                return None
+    except Exception:
+        return None
+    return supported_reasoning_efforts(model)
 
 
 class _AgyProviderProfile(ProviderProfile):
@@ -73,7 +152,7 @@ class _AgyProviderProfile(ProviderProfile):
     def supported_reasoning_efforts(
         self, model: str | None
     ) -> tuple[str, ...] | None:
-        return supported_reasoning_efforts(model)
+        return _unbound_reasoning_efforts(model)
 
 
 def classify_api_error(
@@ -139,6 +218,12 @@ def _register_viewer_prompt_hooks(ctx: Any) -> None:
     register_hook("on_session_prompt_settled", _on_viewer_prompt_settled)
 
 
+def _register_reservation_command(ctx: Any) -> None:
+    """Register the direct-operator reservation command when the host supports it."""
+    if callable(getattr(ctx, "register_command", None)):
+        reservation_command.register_command(ctx)
+
+
 def register(ctx: Any) -> None:
     """Publish the provider and delegated runtime when the capability is granted.
 
@@ -172,7 +257,7 @@ def register(ctx: Any) -> None:
     if "model_capabilities" in profile_fields:
         extras["model_capabilities"] = _LazyModelCapabilities()
     if "setup_reasoning_efforts" in profile_fields:
-        extras["setup_reasoning_efforts"] = supported_reasoning_efforts
+        extras["setup_reasoning_efforts"] = _unbound_reasoning_efforts
     profile = _AgyProviderProfile(
         name="hermes-agy",
         api_mode="agy_acp_delegated",
@@ -216,10 +301,18 @@ def register(ctx: Any) -> None:
             spec_kwargs["list_commands"] = list_commands
         if "supports_forked_background_review" in spec_fields:
             spec_kwargs["supports_forked_background_review"] = True
+        if "route_assignment" in spec_fields:
+            spec_kwargs["route_assignment"] = route_assignment
+            if "route_assignment_key" in spec_fields:
+                spec_kwargs["route_assignment_key"] = _AGY_BINDING_KEY
         ctx.register_delegated_runtime(DelegatedRuntimeSpec(**spec_kwargs))
+        _register_reservation_command(ctx)
         ctx.on_unload(_unload)
         _register_viewer_prompt_hooks(ctx)
+        _install_turn_identity_adapter(ctx)
     except Exception:
+        reservation_command.uninstall()
+        _clear_turn_identity_adapter()
         _unregister_provider("hermes-agy", expected=profile)
         _PROFILE = None
         set_surface_fn(None)
@@ -228,6 +321,8 @@ def register(ctx: Any) -> None:
 
 def _unload() -> None:
     global _PROFILE
+    reservation_command.uninstall()
+    _clear_turn_identity_adapter()
     clear_viewer_prompts()
     close_all(defer_active=True)
     set_surface_fn(None)

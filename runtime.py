@@ -18,6 +18,7 @@ import copy
 import logging
 import math
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from agent.interrupt_control import register_delegated_interrupt_hooks
@@ -52,8 +53,13 @@ try:
         AgyPromptTimeoutError,
         AuthRequiredError,
         CallerKindRefusedError,
+        LoginBoundaryPersistenceError,
+        LoginUnavailable,
         classify_error_text,
+        classify_native_failure_text,
+        classify_native_warning,
         is_auth_failure_text,
+        native_warning_reset_seconds,
     )
 except ImportError:
     from errors import (
@@ -64,9 +70,21 @@ except ImportError:
         AgyPromptTimeoutError,
         AuthRequiredError,
         CallerKindRefusedError,
+        LoginBoundaryPersistenceError,
+        LoginUnavailable,
         classify_error_text,
+        classify_native_failure_text,
+        classify_native_warning,
         is_auth_failure_text,
+        native_warning_reset_seconds,
     )
+
+try:
+    from . import login_accounts as _login_accounts
+except ImportError:
+    import login_accounts as _login_accounts
+
+from agent.delegated_mcp_scope import derive_caller_kind
 
 try:
     from .history_seed import seed_turn
@@ -101,6 +119,7 @@ try:
         fork_session,
         get_session_tier,
         list_commands,
+        mark_login_history_crossed,
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
@@ -120,6 +139,7 @@ except ImportError:
         fork_session,
         get_session_tier,
         list_commands,
+        mark_login_history_crossed,
         persist_binding,
         prompt,
         resolve_configured_max_timeout,
@@ -163,6 +183,84 @@ _STOP_NOTICES = {
     "max_turn_requests": "Antigravity stopped this turn because it hit the request limit.",
     "refusal": "Antigravity refused to continue this turn.",
 }
+
+
+def _current_user_texts(user_message: Any, original_user_message: Any) -> set[str]:
+    """Normalized text candidates for the current user turn's trailing row."""
+    texts: set[str] = set()
+    if isinstance(user_message, (str, list)):
+        texts.add(_message_content_text(user_message))
+    if isinstance(original_user_message, list):
+        texts.add(_message_content_text(original_user_message))
+    elif isinstance(original_user_message, str) and original_user_message:
+        texts.add(_message_content_text(original_user_message))
+    if not texts:
+        texts.add("")
+    return texts
+
+
+def _prior_transcript_present(
+    messages: Any, user_message: Any, original_user_message: Any = ""
+) -> bool:
+    """True when ``messages`` carries rows older than the current user turn.
+
+    The current user row may trail ``messages`` with multimodal list content or
+    with notes appended to the effective message. It is trimmed only when the
+    last row is a ``user`` row whose normalized content matches the normalized
+    effective message or the normalized original message; older assistant,
+    tool, system or user rows are never discarded by text equality.
+    """
+    if not isinstance(messages, (list, tuple)):
+        return bool(messages)
+    rows = list(messages)
+    if not rows:
+        return False
+    last = rows[-1]
+    if (
+        isinstance(last, dict)
+        and str(last.get("role") or "").strip().lower() == "user"
+        and _message_content_text(last.get("content"))
+        in _current_user_texts(user_message, original_user_message)
+    ):
+        rows = rows[:-1]
+    return bool(rows)
+
+
+def _message_content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+        return "\n".join(parts)
+    return ""
+
+
+def _cold_boundary_notice(ensured: Any, reason: str) -> str:
+    proc = getattr(ensured, "proc", None)
+    label = str(getattr(proc, "login_label", "") or "")
+    target = label or "the selected login"
+    if reason == "login_root_changed":
+        return (
+            f"Login account changed for this session ({target}); starting cold "
+            "without carrying the prior transcript."
+        )
+    if reason == "history_crossed":
+        return (
+            f"Prior transcript was not carried into this new cold session on {target} "
+            "because this session's prior login history is unproven or belongs to "
+            "another login."
+        )
+    return (
+        "Prior transcript was not carried into this new cold session because its "
+        "login identity could not be verified."
+    )
 
 
 def _emit_public_warning(agent: Any, message: str) -> None:
@@ -255,14 +353,37 @@ def run_turn(
         with active_turn(agent, close_on_exit=ephemeral):
             try:
                 model = getattr(agent, "model", None)
-                ensured = ensure(agent, model=model)
+                prior_present = _prior_transcript_present(
+                    copied, user_message, original_user_message
+                )
+                ensured = ensure(
+                    agent, model=model, history_present=prior_present
+                )
                 turn_proc = ensured.proc
+                login_notice = str(getattr(ensured, "login_notice", "") or "")
+                if login_notice:
+                    _emit_public_warning(agent, login_notice)
                 plain, blocks = build_acp_prompt(user_message)
                 if ensured.is_new_session and not is_review:
-                    secrets = attachment_secrets(ensured.proc.attachment or {})
-                    seed = seed_turn(plain, list(copied), extra_secrets=secrets)
-                    if seed:
-                        blocks = apply_history_seed(blocks, seed)
+                    seed_allowed = (
+                        getattr(ensured, "history_seed_allowed", True) is not False
+                    )
+                    seed_reason = str(
+                        getattr(ensured, "seed_blocked_reason", "") or ""
+                    )
+                    if not seed_allowed and (
+                        seed_reason == "login_root_changed" or prior_present
+                    ):
+                        _emit_public_warning(
+                            agent, _cold_boundary_notice(ensured, seed_reason)
+                        )
+                        with suppress(Exception):
+                            mark_login_history_crossed(agent)
+                    if seed_allowed:
+                        secrets = attachment_secrets(ensured.proc.attachment or {})
+                        seed = seed_turn(plain, list(copied), extra_secrets=secrets)
+                        if seed:
+                            blocks = apply_history_seed(blocks, seed)
                 turn_timeout, from_config = _resolve_turn_timeout_info()
                 if prompt is _DEFAULT_PROMPT:
                     turn_max_timeout = (
@@ -277,6 +398,13 @@ def run_turn(
                     )
                 else:
                     outcome = prompt(agent, ensured.proc, blocks, timeout=turn_timeout)
+                # A warning-only "completed" turn whose whole reply is agy's own
+                # one-line ⚠ quota wall / sign-out notice is a failed turn, never
+                # an assistant answer.
+                warning = _native_warning_exception(outcome, ensured.proc, agent)
+                if warning is not None:
+                    warning._api_calls = 1
+                    return _failure(warning, copied, agent=agent, proc=ensured.proc)
                 live = messages if isinstance(messages, list) else copied
                 return _success(
                     live,
@@ -317,8 +445,21 @@ def activate_fallback(agent: Any, result: dict[str, Any]) -> bool:
     """
     if is_background_review_attempt(agent):
         return False
-    if isinstance(result, dict) and result.get("partial_tool_activity"):
-        return False
+    if isinstance(result, dict):
+        if result.get("partial_tool_activity"):
+            return False
+        # Login loss / quota exhaustion is the operator's call (wait or switch
+        # explicitly), never a cold automatic model switch. Structural: the
+        # error text of login_unavailable:quota itself contains "quota".
+        if result.get("login_recovery") is not None:
+            return False
+        error = result.get("error")
+        if isinstance(error, str):
+            code = error.strip()
+            if code.startswith("login_unavailable:") or code == "login_accounts_invalid":
+                return False
+            if code == "login_boundary_unpersisted":
+                return False
     return bool(activate_delegated_runtime_fallback(agent, result))
 
 
@@ -652,7 +793,7 @@ def _failure(
     had_tool_activity = bool(getattr(exc, "had_tool_activity", False)) or _has_tool_activity(
         partial_rows
     )
-    result = _error_result(exc, messages_out)
+    result = _error_result(exc, messages_out, agent=agent, proc=proc)
     if had_tool_activity:
         result["partial_tool_activity"] = True
     if user_interrupted:
@@ -731,7 +872,427 @@ def _transport_final_response(reason: str) -> str:
     return f"Antigravity returned a transport error ({reason})."
 
 
-def _error_result(exc: BaseException, messages: list) -> dict:
+_LOGIN_REASONS = frozenset({"signed_out", "weekly", "5h", "quota", "missing", "unknown"})
+_LOGIN_FAILURE_REASONS = {
+    "signed_out": "auth",
+    "weekly": "rate_limit",
+    "5h": "rate_limit",
+    "quota": "rate_limit",
+    "missing": "host_error",
+    "unknown": "host_error",
+}
+# Native transport signals that can be a pinned login's exhaustion. Overload
+# and unrelated congestion stay untouched.
+_LOGIN_SIGNAL_REASONS = frozenset({"rate_limit", "billing", "upstream_rate_limit"})
+
+
+def _is_foreground_failure(agent: Any) -> bool:
+    """True only for an interactive operator turn (never a hidden fork/child)."""
+    if agent is None:
+        return False
+    try:
+        if is_background_review_attempt(agent) or is_native_background_review(agent):
+            return False
+        if is_ephemeral_turn(agent):
+            return False
+        return derive_caller_kind(agent) == "operator"
+    except Exception:
+        return False
+
+
+def _accounts_configured() -> bool:
+    try:
+        return bool(_login_accounts.accounts_configured())
+    except Exception:
+        return False
+
+
+def _proc_login_id(proc: Any) -> str:
+    login = getattr(proc, "login", None)
+    if login is not None:
+        login_id = getattr(login, "id", None)
+        if isinstance(login_id, str):
+            return login_id.strip()
+    login_id = getattr(proc, "login_id", None)
+    return login_id.strip() if isinstance(login_id, str) else ""
+
+
+def _login_identity_scoped(
+    proc: Any = None, *, exc: Any = None, agent: Any = None
+) -> bool:
+    """True only when a configured or named login identity applies.
+
+    Unconfigured single-login sessions keep their full existing behaviour:
+    baseline error mapping, fallback and warning-only replies. A signal that
+    carries a named login id (or a stored named binding) stays scoped even if
+    configuration disappears before the turn starts.
+    """
+    if _accounts_configured():
+        return True
+    lid = _proc_login_id(proc)
+    if not lid and exc is not None:
+        raw = getattr(exc, "login_id", None)
+        if isinstance(raw, str) and raw.strip():
+            lid = raw.strip()
+    if not lid and agent is not None:
+        binding = _session_binding(agent)
+        if isinstance(binding, dict):
+            raw = binding.get("login_id")
+            if isinstance(raw, str) and raw.strip():
+                lid = raw.strip()
+    return bool(lid and lid != "default")
+
+
+def _login_recovery_scoped(login_id: str, proc: Any = None) -> bool:
+    """True when a configured or named login identity is in play."""
+    if login_id and login_id != "default":
+        return True
+    return _login_identity_scoped(proc)
+
+
+def _login_recovery_label(login_id: str, proc: Any = None, *, code: str = "") -> str:
+    """Safe display alias for a login: never a directory, hash, or e-mail."""
+    if code == "login_accounts_invalid":
+        return ""
+    login = getattr(proc, "login", None)
+    label = getattr(login, "label", None)
+    if isinstance(label, str) and label.strip():
+        return label.strip()
+    if proc is not None:
+        label = getattr(proc, "login_label", None)
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+        if not login_id:
+            login_id = _proc_login_id(proc)
+    lookup = getattr(_login_accounts, "login_label", None)
+    if callable(lookup) and login_id:
+        try:
+            label = lookup(login_id)
+        except Exception:
+            label = ""
+        if isinstance(label, str) and label.strip():
+            return label.strip()
+    if login_id:
+        return login_id
+    return "" if _accounts_configured() else "default"
+
+
+def _reset_at_epoch(value: Any) -> float | None:
+    """Epoch seconds from an ISO-8601 reset string (or numeric epoch)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        parsed = float(value)
+        return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        moment = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    return moment.timestamp()
+
+
+def _format_reset(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+_COLD_CACHE_NOTE = (
+    "switching models starts a cold cache, so the next reply re-reads the "
+    "conversation uncached"
+)
+_SWITCH_CHOICE = (
+    "or switch to another model with the model picker or /model "
+    f"({_COLD_CACHE_NOTE})"
+)
+
+
+def _login_recovery_response(
+    reason: str, label: str, reset_epoch: float | None, *, detail: str = ""
+) -> str:
+    """Operator sentence: what ran out, when it resets, and the explicit choice."""
+    who = (
+        f"Antigravity login '{label}'"
+        if label and label != "default"
+        else "This Antigravity login"
+    )
+    reset_line = f" It resets at {_format_reset(reset_epoch)}." if reset_epoch else ""
+    if reason == "weekly":
+        return (
+            f"{who} has reached its weekly Antigravity usage limit for this model."
+            f"{reset_line} Wait for the reset (this login stays bound to the session and "
+            f"nothing changes), {_SWITCH_CHOICE}."
+        )
+    if reason == "5h":
+        return (
+            f"{who} has reached its 5-hour Antigravity usage limit for this model."
+            f"{reset_line} Wait for the reset (this login stays bound to the session and "
+            f"nothing changes), {_SWITCH_CHOICE}."
+        )
+    if reason == "quota":
+        return (
+            f"{who} has no Antigravity usage allowance left for this model."
+            f"{reset_line} Wait for the reset (this login stays bound to the session and "
+            f"nothing changes), {_SWITCH_CHOICE}."
+        )
+    if reason == "signed_out":
+        return (
+            f"{who} is signed out. Sign in again with the official agy CLI for this login, "
+            f"{_SWITCH_CHOICE}."
+        )
+    if reason == "missing":
+        return (
+            f"The login bound to this session ('{label or 'unnamed'}') is no longer configured "
+            "or its directory changed. Restore it in the plugin's accounts settings, "
+            f"{_SWITCH_CHOICE}. The default login was not used."
+        )
+    lead = detail.strip() if detail.strip() else (
+        f"{who} has no fresh Antigravity usage reading."
+    )
+    return f"{lead} Refresh the usage meter and retry, {_SWITCH_CHOICE}."
+
+
+def _login_recovery_result(
+    *,
+    reason: str,
+    login_id: str,
+    reset_at: Any,
+    messages: list,
+    agent: Any = None,
+    proc: Any = None,
+    api_calls: int = 0,
+    code: str = "",
+    detail: str = "",
+) -> dict:
+    normalized = reason if reason in _LOGIN_REASONS else "unknown"
+    label = _login_recovery_label(login_id, proc, code=code)
+    reset_epoch = _reset_at_epoch(reset_at)
+    result = _fail(
+        code or f"login_unavailable:{normalized}",
+        messages,
+        api_calls=api_calls,
+        failure_reason=_LOGIN_FAILURE_REASONS.get(normalized, "host_error"),
+        failure_retryable=False,
+        final_response=_login_recovery_response(
+            normalized, label, reset_epoch, detail=detail
+        ),
+    )
+    if _is_foreground_failure(agent):
+        if reset_epoch is not None:
+            result["failure_resets_at"] = reset_epoch
+        if code == "login_accounts_invalid" or _login_recovery_scoped(login_id, proc):
+            result["login_recovery"] = {"reason": normalized, "label": label}
+    return result
+
+
+def _login_unavailable_result(
+    exc: LoginUnavailable, messages: list, *, agent: Any = None, proc: Any = None
+) -> dict:
+    reason = getattr(exc, "reason", "unknown")
+    code = str(getattr(exc, "code", "") or "")
+    detail = str(exc) if code == "login_accounts_invalid" else ""
+    return _login_recovery_result(
+        reason=reason,
+        login_id=str(getattr(exc, "login_id", "") or ""),
+        reset_at=getattr(exc, "reset_at", None),
+        messages=messages,
+        agent=agent,
+        proc=proc,
+        api_calls=int(getattr(exc, "_api_calls", 0) or 0),
+        code=code if code in ("login_accounts_invalid",) else "",
+        detail=detail,
+    )
+
+
+def _native_warning_exception(
+    outcome: Any, proc: Any, agent: Any = None
+) -> LoginUnavailable | None:
+    """Login failure carried by a warning-only "completed" turn, else ``None``."""
+    if not isinstance(outcome, dict):
+        return None
+    if not _login_identity_scoped(proc, agent=agent):
+        return None
+    text = outcome.get("final_response")
+    kind = classify_native_warning(text)
+    if kind is None:
+        return None
+    login_id = _proc_login_id(proc)
+    if kind == "auth":
+        return LoginUnavailable("signed_out", login_id=login_id)
+    seconds = native_warning_reset_seconds(text)
+    reset_at = None
+    if seconds is not None:
+        reset_at = (datetime.now(UTC) + timedelta(seconds=seconds)).isoformat()
+    return LoginUnavailable("quota", login_id=login_id, reset_at=reset_at)
+
+
+def _cause_text(exc: BaseException) -> str:
+    cause = getattr(exc, "__cause__", None)
+    if cause is None:
+        return ""
+    parts: list[str] = []
+    for attr in ("rpc_message", "message"):
+        value = getattr(cause, attr, None)
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    parts.append(str(cause))
+    return "\n".join(part for part in parts if part)
+
+
+def _seconds_to_iso(seconds: Any) -> str | None:
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    value = float(seconds)
+    if not math.isfinite(value) or value <= 0.0:
+        return None
+    return (datetime.now(UTC) + timedelta(seconds=value)).isoformat()
+
+
+def _countdown_iso(text: str) -> str | None:
+    return _seconds_to_iso(native_warning_reset_seconds(text))
+
+
+def _failure_login_id(exc: Any = None, agent: Any = None, proc: Any = None) -> str:
+    """Login ID for a failure result: proc, then sanitized signal, then binding."""
+    login_id = _proc_login_id(proc)
+    if not login_id and exc is not None:
+        raw = getattr(exc, "login_id", None)
+        if isinstance(raw, str) and raw.strip():
+            login_id = raw.strip()
+    if not login_id:
+        binding = _session_binding(agent)
+        if isinstance(binding, dict):
+            raw = binding.get("login_id")
+            if isinstance(raw, str) and raw.strip():
+                login_id = raw.strip()
+    return login_id
+
+
+def _session_binding(agent: Any) -> dict | None:
+    if agent is None:
+        return None
+    try:
+        try:
+            from . import session_proc as session_proc_module
+        except ImportError:
+            import session_proc as session_proc_module
+        reader = getattr(session_proc_module, "_read_binding", None)
+        if not callable(reader):
+            return None
+        stored = reader(agent)
+        return dict(stored) if isinstance(stored, dict) else None
+    except Exception:
+        return None
+
+
+def _confirmed_pinned_login_unavailable(agent: Any, proc: Any) -> LoginUnavailable | None:
+    """Fresh monitor state says the pinned login is exhausted or signed out."""
+    login = getattr(proc, "login", None)
+    binding: dict | None = None
+    if login is not None:
+        binding = {
+            "login_id": getattr(login, "id", "") or "",
+            "login_root_id": getattr(login, "root_id", "") or "",
+        }
+    else:
+        binding = _session_binding(agent)
+    if binding is None and not _accounts_configured():
+        return None
+    model = getattr(agent, "model", None) if agent is not None else None
+    try:
+        _login_accounts.select_login(model or "", binding=binding, pinned=True)
+    except LoginUnavailable as exc:
+        return exc
+    except Exception:
+        return None
+    return None
+
+
+def _turn_api_calls(proc: Any) -> int:
+    """One only once an ensured child existed; startup failures never prompted."""
+    return 1 if proc is not None else 0
+
+
+def _transport_signal_login_recovery(
+    exc: TransportSignal, messages: list, *, agent: Any = None, proc: Any = None
+) -> dict | None:
+    reason = getattr(exc, "reason", "")
+    if reason not in _LOGIN_SIGNAL_REASONS:
+        return None
+    if not _login_identity_scoped(proc, exc=exc, agent=agent):
+        return None
+    login_id = _failure_login_id(exc, agent, proc)
+    native_kind = getattr(exc, "native_kind", None)
+    native_reset = getattr(exc, "native_reset_seconds", None)
+    api_calls = _turn_api_calls(proc)
+    if native_kind == "auth":
+        return _login_recovery_result(
+            reason="signed_out",
+            login_id=login_id,
+            reset_at=None,
+            messages=messages,
+            agent=agent,
+            proc=proc,
+            api_calls=api_calls,
+        )
+    if native_kind == "quota":
+        return _login_recovery_result(
+            reason="quota",
+            login_id=login_id,
+            reset_at=_seconds_to_iso(native_reset),
+            messages=messages,
+            agent=agent,
+            proc=proc,
+            api_calls=api_calls,
+        )
+    text = _cause_text(exc)
+    kind = classify_native_failure_text(text)
+    if kind == "quota":
+        return _login_recovery_result(
+            reason="quota",
+            login_id=login_id,
+            reset_at=_countdown_iso(text),
+            messages=messages,
+            agent=agent,
+            proc=proc,
+            api_calls=api_calls,
+        )
+    if kind == "auth":
+        return _login_recovery_result(
+            reason="signed_out",
+            login_id=login_id,
+            reset_at=None,
+            messages=messages,
+            agent=agent,
+            proc=proc,
+            api_calls=api_calls,
+        )
+    confirmed = _confirmed_pinned_login_unavailable(agent, proc)
+    if confirmed is not None:
+        confirmed._api_calls = api_calls
+        return _login_unavailable_result(confirmed, messages, agent=agent, proc=proc)
+    return None
+
+
+def _error_result(
+    exc: BaseException, messages: list, *, agent: Any = None, proc: Any = None
+) -> dict:
+    if isinstance(exc, LoginUnavailable):
+        return _login_unavailable_result(exc, messages, agent=agent, proc=proc)
+    if isinstance(exc, LoginBoundaryPersistenceError):
+        return _fail(
+            "login_boundary_unpersisted",
+            messages,
+            api_calls=0,
+            failure_reason="host_error",
+            failure_retryable=False,
+            final_response=str(exc),
+        )
     if isinstance(exc, AgyNotFoundError):
         return _fail(
             "agy_not_found",
@@ -745,7 +1306,18 @@ def _error_result(exc: BaseException, messages: list) -> dict:
             ),
         )
     if isinstance(exc, AuthRequiredError):
-        return _fail(
+        login_id = _failure_login_id(exc, agent, proc)
+        if _login_identity_scoped(proc, exc=exc, agent=agent):
+            return _login_recovery_result(
+                reason="signed_out",
+                login_id=login_id,
+                reset_at=None,
+                messages=messages,
+                agent=agent,
+                proc=proc,
+                api_calls=0,
+            )
+        result = _fail(
             "auth_required",
             messages,
             api_calls=0,
@@ -753,6 +1325,7 @@ def _error_result(exc: BaseException, messages: list) -> dict:
             failure_retryable=False,
             final_response=str(exc),
         )
+        return result
     if isinstance(exc, AcpRejectedError):
         classified, _eligible = classify_error_text(str(exc))
         if classified == "timeout":
@@ -803,10 +1376,15 @@ def _error_result(exc: BaseException, messages: list) -> dict:
             final_response=_timeout_final_response(exc),
         )
     if isinstance(exc, TransportSignal):
+        login_failure = _transport_signal_login_recovery(
+            exc, messages, agent=agent, proc=proc
+        )
+        if login_failure is not None:
+            return login_failure
         return _fail(
             exc.reason,
             messages,
-            api_calls=1,
+            api_calls=_turn_api_calls(proc),
             failure_reason=exc.reason,
             failure_retryable=(exc.reason != "billing"),
             final_response=_transport_final_response(exc.reason),
@@ -843,7 +1421,7 @@ def _error_result(exc: BaseException, messages: list) -> dict:
         return _fail(
             reason,
             messages,
-            api_calls=1,
+            api_calls=_turn_api_calls(proc),
             failure_reason=reason,
             failure_retryable=(reason != "billing"),
             final_response=_transport_final_response(reason),
@@ -904,6 +1482,7 @@ def _fail(
         "api_calls": api_calls,
         "interrupted": False,
         "completed": False,
+        "failed": True,
         "partial": True,
     }
 
